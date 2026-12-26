@@ -1,0 +1,398 @@
+import type {
+  DshDisposable,
+  DshEventOptions,
+  DshHostContextLike,
+  DshLoggerLike,
+  DshPluginInventoryLike,
+  DshPluginManagerLike,
+  DshToolsServiceLike,
+  DshWebServerLike,
+  PreflightService,
+  TransactionService,
+} from '../core/contracts.js';
+import type { UpgradeExecutionState } from '../core/types.js';
+import { type HostRuntimeState, createHostRuntimeState, registerHostHttpApi } from './httpApi.js';
+import { type ToolApprovalHook, registerModelTools } from './modelTools.js';
+
+export const name = 'dsh-update-helper' as const;
+
+export const inject = {
+  optional: ['webserver', 'tools', 'pluginManager', 'pluginInventory', 'loader'] as const,
+} as const;
+
+export interface DshUpdateHelperServices {
+  readonly preflight: PreflightService;
+  readonly tx: TransactionService;
+}
+
+export interface DshUpdateHelperPluginConfig {
+  readonly services?: Partial<DshUpdateHelperServices>;
+  readonly autoResumeDesktopPlan?: boolean;
+  readonly resumeCheckDelayMs?: number;
+  readonly allowedOrigins?: readonly string[];
+  readonly approvalHook?: ToolApprovalHook;
+  readonly onDesktopPlanResumed?: (state: UpgradeExecutionState | null) => void;
+}
+
+export interface DshUpdateHelperPluginHandle {
+  readonly degraded: boolean;
+  readonly runtimeState: HostRuntimeState;
+  readonly dispose: () => void;
+  readonly waitForStartupTasks: () => Promise<void>;
+}
+
+const DEFAULT_EVENT_OPTIONS: DshEventOptions = { prepend: false };
+
+function invokeDisposable(disposable: unknown): void {
+  if (typeof disposable === 'function') {
+    (disposable as () => void)();
+  } else if (
+    disposable &&
+    typeof disposable === 'object' &&
+    'dispose' in disposable &&
+    typeof (disposable as { dispose?: unknown }).dispose === 'function'
+  ) {
+    (disposable as { dispose: () => void }).dispose();
+  }
+}
+
+/**
+ * Probes a host service across DSH v0.2.x / v0.3.x / v0.4.x naming conventions:
+ * direct property (`ctx[key]`), colon-prefixed (`ctx["remote:" + key]`),
+ * and dot-prefixed (`ctx["remote." + key]`).
+ */
+export function probeHostService<T>(
+  ctx: DshHostContextLike | undefined,
+  serviceKey: string,
+): T | undefined {
+  if (!ctx || typeof ctx !== 'object') {
+    return undefined;
+  }
+  const candidates = [serviceKey, `remote:${serviceKey}`, `remote.${serviceKey}`];
+  for (const key of candidates) {
+    const value = ctx[key];
+    if (value !== undefined && value !== null) {
+      return value as T;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Resolves optional plugin manager and inventory handles across 0.2.x / 0.3.x / 0.4.x contexts.
+ */
+export function resolveOptionalHostAdapters(ctx: DshHostContextLike): {
+  readonly pluginManager?: DshPluginManagerLike;
+  readonly pluginInventory?: DshPluginInventoryLike;
+} {
+  return {
+    pluginManager: probeHostService<DshPluginManagerLike>(ctx, 'pluginManager'),
+    pluginInventory: probeHostService<DshPluginInventoryLike>(ctx, 'pluginInventory'),
+  };
+}
+
+/**
+ * Cordis host plugin entrypoint for `dsh-update-helper`.
+ * - Zero hard dependency on any DSH internal package (soft `ctx.inject` + structural types).
+ * - Uses v0.2/v0.3/v0.4-safe `EventOptions` objects for all event subscriptions.
+ * - Gracefully degrades to read-only hints if `PreflightService` / `TransactionService` are absent.
+ * - Automatically resumes `pending-plan.json` on Desktop first boot when detected.
+ * - Cleans up all routes, model tools, event listeners, and timers on unload (including scoped hot-reload).
+ */
+export function apply(
+  ctx: DshHostContextLike,
+  config: DshUpdateHelperPluginConfig = {},
+): DshUpdateHelperPluginHandle {
+  const logger: DshLoggerLike | undefined =
+    typeof ctx.logger === 'function' ? ctx.logger(name) : undefined;
+  const runtimeState = createHostRuntimeState();
+  const disposables: unknown[] = [];
+  const timers = new Map<ReturnType<typeof setTimeout>, () => void>();
+  const startupPromises: Promise<void>[] = [];
+
+  const preflight = config.services?.preflight;
+  const tx = config.services?.tx;
+  const degraded = !preflight || !tx;
+
+  let disposed = false;
+  let httpApiDispose: (() => void) | null = null;
+  let modelToolsDispose: (() => void) | null = null;
+
+  const trackDisposable = (handle: unknown): void => {
+    if (handle === undefined || handle === null) {
+      return;
+    }
+    if (disposed) {
+      invokeDisposable(handle);
+      return;
+    }
+    disposables.push(handle as DshDisposable);
+  };
+
+  const attachScopedDispose = (
+    scopedCtx: DshHostContextLike | undefined,
+    teardown: () => void,
+  ): (() => void) => {
+    let offScoped: unknown;
+    let done = false;
+    const wrapped = (): void => {
+      if (done) {
+        return;
+      }
+      done = true;
+      if (offScoped !== undefined && offScoped !== null) {
+        const handle = offScoped;
+        offScoped = undefined;
+        try {
+          invokeDisposable(handle);
+        } catch {
+          // Ignore scoped listener cleanup error.
+        }
+      }
+      teardown();
+    };
+
+    if (scopedCtx && typeof scopedCtx.on === 'function' && scopedCtx !== ctx) {
+      offScoped = scopedCtx.on('dispose', wrapped, DEFAULT_EVENT_OPTIONS);
+    }
+    return wrapped;
+  };
+
+  const mountWebserver = (
+    webserver: DshWebServerLike | undefined,
+    scopedCtx?: DshHostContextLike,
+  ): (() => void) | undefined => {
+    if (!webserver || disposed || httpApiDispose) {
+      return undefined;
+    }
+    const teardown = registerHostHttpApi(webserver, {
+      preflight,
+      tx,
+      state: runtimeState,
+      logger,
+      allowedOrigins: config.allowedOrigins,
+    });
+    const release = attachScopedDispose(scopedCtx, () => {
+      if (httpApiDispose === release) {
+        httpApiDispose = null;
+      }
+      teardown();
+    });
+    httpApiDispose = release;
+    return release;
+  };
+
+  const mountTools = (
+    tools: DshToolsServiceLike | undefined,
+    scopedCtx?: DshHostContextLike,
+  ): (() => void) | undefined => {
+    if (!tools || disposed || modelToolsDispose) {
+      return undefined;
+    }
+    const teardown = registerModelTools(tools, {
+      preflight,
+      tx,
+      state: runtimeState,
+      logger,
+      approvalHook: config.approvalHook,
+    });
+    const release = attachScopedDispose(scopedCtx, () => {
+      if (modelToolsDispose === release) {
+        modelToolsDispose = null;
+      }
+      teardown();
+    });
+    modelToolsDispose = release;
+    return release;
+  };
+
+  if (degraded) {
+    logger?.warn(
+      '[dsh-update-helper] Started in read-only degraded mode: PreflightService and/or TransactionService were not injected. Host endpoints and tools will stay safe without mutating the host.',
+    );
+  }
+
+  // Soft-inject webserver (with fallback probing for remote:webserver / remote.webserver).
+  if (typeof ctx.inject === 'function') {
+    const injectWebHandle = ctx.inject(['webserver'], (scopedCtx) => {
+      const server =
+        probeHostService<DshWebServerLike>(scopedCtx, 'webserver') ??
+        probeHostService<DshWebServerLike>(ctx, 'webserver');
+      return mountWebserver(server, scopedCtx);
+    });
+    trackDisposable(injectWebHandle);
+  }
+  if (!httpApiDispose) {
+    const directOrRemoteWebserver = probeHostService<DshWebServerLike>(ctx, 'webserver');
+    if (directOrRemoteWebserver) {
+      trackDisposable(mountWebserver(directOrRemoteWebserver));
+    }
+  }
+
+  // Soft-inject model tools service (with fallback probing for remote:tools / remote.tools).
+  if (typeof ctx.inject === 'function') {
+    const injectToolsHandle = ctx.inject(['tools'], (scopedCtx) => {
+      const toolsService =
+        probeHostService<DshToolsServiceLike>(scopedCtx, 'tools') ??
+        probeHostService<DshToolsServiceLike>(ctx, 'tools');
+      return mountTools(toolsService, scopedCtx);
+    });
+    trackDisposable(injectToolsHandle);
+  }
+  if (!modelToolsDispose) {
+    const directOrRemoteTools = probeHostService<DshToolsServiceLike>(ctx, 'tools');
+    if (directOrRemoteTools) {
+      trackDisposable(mountTools(directOrRemoteTools));
+    }
+  }
+
+  // Probe optional pluginManager / pluginInventory without hard requirements.
+  const optionalAdapters = resolveOptionalHostAdapters(ctx);
+  if (!optionalAdapters.pluginManager && !optionalAdapters.pluginInventory) {
+    logger?.debug?.(
+      '[dsh-update-helper] pluginManager/pluginInventory not exposed on host context; relying on injected services.',
+    );
+  }
+
+  // Desktop first-boot pending-plan.json automatic resume check.
+  if (tx && config.autoResumeDesktopPlan !== false) {
+    const runDesktopResumeCheck = async (): Promise<void> => {
+      if (disposed) {
+        return;
+      }
+      try {
+        const pendingPlan = await tx.checkPendingDesktopPlan();
+        if (disposed || !pendingPlan) {
+          return;
+        }
+        if (
+          pendingPlan.status === 'awaiting-desktop-restart' ||
+          pendingPlan.status === 'resuming'
+        ) {
+          logger?.info(
+            `[dsh-update-helper] Detected pending Desktop upgrade plan ${pendingPlan.planId} (${pendingPlan.fromDshVersion} -> ${pendingPlan.targetDshVersion}); resuming post-boot steps.`,
+          );
+          const resumedState = await tx.resumePendingDesktopPlan();
+          if (!disposed) {
+            runtimeState.invalidateReports(pendingPlan.profile);
+            config.onDesktopPlanResumed?.(resumedState);
+          }
+        }
+      } catch (error) {
+        logger?.error(
+          '[dsh-update-helper] Failed while checking/resuming pending Desktop plan:',
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    };
+
+    const delayMs = config.resumeCheckDelayMs ?? 0;
+    if (delayMs > 0) {
+      const deferred = new Promise<void>((resolve) => {
+        let settled = false;
+        const finish = (): void => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          timers.delete(timer);
+          void runDesktopResumeCheck().finally(finish);
+        }, delayMs);
+        timer.unref?.();
+        timers.set(timer, finish);
+      });
+      startupPromises.push(deferred);
+    } else {
+      startupPromises.push(runDesktopResumeCheck());
+    }
+  }
+
+  const dispose = (): void => {
+    if (disposed) {
+      return;
+    }
+    disposed = true;
+
+    for (const [timer, resolveTimer] of timers.entries()) {
+      clearTimeout(timer);
+      resolveTimer();
+    }
+    timers.clear();
+
+    if (httpApiDispose) {
+      try {
+        httpApiDispose();
+      } catch {
+        // Ignore teardown errors during unload.
+      }
+    }
+    if (modelToolsDispose) {
+      try {
+        modelToolsDispose();
+      } catch {
+        // Ignore teardown errors during unload.
+      }
+    }
+
+    while (disposables.length > 0) {
+      const handle = disposables.pop();
+      try {
+        invokeDisposable(handle);
+      } catch {
+        // Ignore teardown errors during unload.
+      }
+    }
+
+    runtimeState.clear();
+  };
+
+  // Subscribe to host dispose event strictly using EventOptions object (never boolean 3rd arg).
+  if (typeof ctx.on === 'function') {
+    const offDispose = ctx.on('dispose', dispose, DEFAULT_EVENT_OPTIONS);
+    trackDisposable(offDispose);
+  }
+
+  return {
+    degraded,
+    runtimeState,
+    dispose,
+    waitForStartupTasks: async (): Promise<void> => {
+      await Promise.allSettled(startupPromises);
+    },
+  };
+}
+
+/**
+ * Convenience factory used by Stage 2 `bootstrap.ts` to bind concrete `PreflightService` and
+ * `TransactionService` implementations into a Cordis-compatible plugin object.
+ */
+export function createUpdateHelperPlugin(defaultConfig: DshUpdateHelperPluginConfig = {}): {
+  readonly name: typeof name;
+  readonly inject: typeof inject;
+  readonly apply: (
+    ctx: DshHostContextLike,
+    overrideConfig?: DshUpdateHelperPluginConfig,
+  ) => DshUpdateHelperPluginHandle;
+} {
+  return {
+    name,
+    inject,
+    apply(ctx: DshHostContextLike, overrideConfig?: DshUpdateHelperPluginConfig) {
+      const mergedServices =
+        defaultConfig.services || overrideConfig?.services
+          ? {
+              ...defaultConfig.services,
+              ...overrideConfig?.services,
+            }
+          : undefined;
+      return apply(ctx, {
+        ...defaultConfig,
+        ...overrideConfig,
+        services: mergedServices,
+      });
+    },
+  };
+}

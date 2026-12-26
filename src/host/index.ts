@@ -1,16 +1,44 @@
-import type { DshHostContextLike } from '../core/contracts.js';
+import { apply, inject, name } from './plugin.js';
 
-export const name = 'dsh-update-helper';
-
-/**
- * Stage 0 placeholder host entrypoint.
- * Stage 1 Lane C replaces this with the full Cordis plugin, HTTP API, and Model Tools.
- */
-export function apply(_ctx: DshHostContextLike): void {
-  // Intentionally minimal in Stage 0 contract-freeze milestone.
-}
+export {
+  assertSameOriginRequest,
+  buildUpgradeTargetInfo,
+  createHostHttpRoutes,
+  createHostRuntimeState,
+  dispatchHostHttpRequest,
+  type HostHttpApiDependencies,
+  type HostRuntimeState,
+  HttpApiError,
+  MAX_BODY_BYTES,
+  MAX_JSON_DEPTH,
+  MAX_JSON_NODES,
+  registerHostHttpApi,
+  safeOptionalHttpsUrl,
+  sanitizeErrorMessage,
+} from './httpApi.js';
+export {
+  createModelTools,
+  type ModelToolsDependencies,
+  type PreflightToolCardPayload,
+  registerModelTools,
+  type RollbackDiffSummary,
+  type ToolApprovalHook,
+  type ToolApprovalRequest,
+} from './modelTools.js';
+export {
+  apply,
+  createUpdateHelperPlugin,
+  type DshUpdateHelperPluginConfig,
+  type DshUpdateHelperPluginHandle,
+  type DshUpdateHelperServices,
+  inject,
+  name,
+  probeHostService,
+  resolveOptionalHostAdapters,
+} from './plugin.js';
 
 export default {
   name,
+  inject,
   apply,
 };
