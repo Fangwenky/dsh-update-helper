@@ -149,7 +149,7 @@ describe('Cordis Host plugin (soft dependencies, cross-version compat & teardown
     expect(probeHostService(ctxDot, 'tools')).toBe(mockTools);
 
     // Mounts routes and tools when services are exposed only via remote.webserver / remote.tools
-    const handle = apply(ctxDot);
+    const handle = apply(ctxDot, { services: { preflight: undefined, tx: undefined } });
     expect(mockWeb.registerRoute).toHaveBeenCalledTimes(11);
     expect(mockTools.registerTool).toHaveBeenCalledTimes(6);
     handle.dispose();

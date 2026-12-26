@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { main, runCli } from '../../src/cli/bin.js';
+import { main, resolveCliBinPath, runCli } from '../../src/cli/bin.js';
 import type { PreflightService, TransactionService } from '../../src/core/contracts.js';
 import {
   CLI_EXIT_CODES,
@@ -705,5 +705,55 @@ describe('CLI commands & all 6 exit codes (0/1/2/3/4/5)', () => {
       await runCli(['check', '--version'], { preflight, tx, streams: capVersion.streams }),
     ).toBe(CLI_EXIT_CODES.OK);
     expect(capVersion.getStdout()).toContain('dsh-update-helper 0.1.0');
+  });
+
+  it('fills missing default services and cliBinPath for partial deps in main() while preserving explicit degraded-mode undefined overrides', async () => {
+    const sandboxHome = createTempDir();
+    const prevDshHome = process.env.DSH_HOME;
+    process.env.DSH_HOME = sandboxHome;
+
+    try {
+      // Partial deps ({ streams }) lazily receives default services & resolveCliBinPath()
+      const capPartial = createCaptureStreams();
+      const partialExit = await main(['doctor', '--generate-rescue-scripts', '--json'], {
+        streams: capPartial.streams,
+      });
+      expect(partialExit).toBe(CLI_EXIT_CODES.OK);
+      const doctorOut = JSON.parse(capPartial.getStdout()) as {
+        healthy: boolean;
+        rescueScripts?: { sh: string };
+      };
+      expect(doctorOut.healthy).toBe(true);
+      expect(doctorOut.rescueScripts?.sh).toBeDefined();
+      const shContent = fs.readFileSync(doctorOut.rescueScripts?.sh ?? '', 'utf8');
+      expect(shContent).toContain(resolveCliBinPath());
+
+      // Explicit degraded-mode injection ({ preflight: undefined, tx: undefined }) stays unwired
+      const capDegradedDoctor = createCaptureStreams();
+      expect(
+        await main(['doctor', '--json'], {
+          preflight: undefined,
+          tx: undefined,
+          streams: capDegradedDoctor.streams,
+        }),
+      ).toBe(CLI_EXIT_CODES.RUNTIME_ERROR);
+      expect(capDegradedDoctor.getStderr()).toContain('TransactionService');
+
+      const capDegradedCheck = createCaptureStreams();
+      expect(
+        await main(['check', '--json'], {
+          preflight: undefined,
+          tx: undefined,
+          streams: capDegradedCheck.streams,
+        }),
+      ).toBe(CLI_EXIT_CODES.RUNTIME_ERROR);
+      expect(capDegradedCheck.getStderr()).toContain('PreflightService');
+    } finally {
+      if (prevDshHome === undefined) {
+        Reflect.deleteProperty(process.env, 'DSH_HOME');
+      } else {
+        process.env.DSH_HOME = prevDshHome;
+      }
+    }
   });
 });

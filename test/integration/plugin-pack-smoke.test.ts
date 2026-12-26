@@ -14,22 +14,22 @@ const rootDir = path.resolve(testDir, '..', '..');
 
 const REQUIRED_BUILT_FILES = [
   'lib/host/index.js',
+  'lib/host/index.d.ts',
   'lib/host/bootstrap.js',
   'lib/cli/bin.js',
   'lib/cli/bootstrap.js',
   'lib/client.js',
 ] as const;
 
-const SOURCE_SENTINELS = [
-  'src/host/index.ts',
-  'src/host/bootstrap.ts',
-  'src/cli/bin.ts',
-  'src/cli/bootstrap.ts',
-  'src/client/index.tsx',
-] as const;
+const PACKAGE_VERSION = (
+  JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8')) as {
+    readonly version: string;
+  }
+).version;
 
 const BARE_ESM_RE =
   /^\s*(?:import\s+(?:[\w*{}\s,]+\s+from\s+)?['"]|export\s+(?:default|const|let|var|function|class|type|interface|\{|\*))/m;
+const ENV_LEAK_RE = /(?:^|\/)\.env(?:\.|$)/i;
 
 const tempDirs: string[] = [];
 
@@ -48,6 +48,27 @@ afterEach(() => {
   }
 });
 
+function getNewestMtimeMs(targetPath: string): number {
+  if (!fs.existsSync(targetPath)) {
+    return 0;
+  }
+  const stat = fs.statSync(targetPath);
+  if (!stat.isDirectory()) {
+    return stat.mtimeMs;
+  }
+  let newest = 0;
+  for (const entry of fs.readdirSync(targetPath, { withFileTypes: true })) {
+    if (entry.name === 'node_modules' || entry.name === '.git') {
+      continue;
+    }
+    const entryNewest = getNewestMtimeMs(path.join(targetPath, entry.name));
+    if (entryNewest > newest) {
+      newest = entryNewest;
+    }
+  }
+  return newest;
+}
+
 function needsFreshBuild(): boolean {
   let oldestBuiltMtime = Number.POSITIVE_INFINITY;
   for (const rel of REQUIRED_BUILT_FILES) {
@@ -57,13 +78,23 @@ function needsFreshBuild(): boolean {
     }
     oldestBuiltMtime = Math.min(oldestBuiltMtime, fs.statSync(abs).mtimeMs);
   }
-  for (const rel of SOURCE_SENTINELS) {
-    const abs = path.join(rootDir, ...rel.split('/'));
-    if (fs.existsSync(abs) && fs.statSync(abs).mtimeMs > oldestBuiltMtime) {
-      return true;
+
+  const inputPaths: string[] = [
+    path.join(rootDir, 'src'),
+    path.join(rootDir, 'scripts'),
+    path.join(rootDir, 'package.json'),
+  ];
+  for (const entry of fs.readdirSync(rootDir, { withFileTypes: true })) {
+    if (entry.isFile() && /^tsconfig.*\.json$/.test(entry.name)) {
+      inputPaths.push(path.join(rootDir, entry.name));
     }
   }
-  return false;
+
+  let newestSourceMtime = 0;
+  for (const inputPath of inputPaths) {
+    newestSourceMtime = Math.max(newestSourceMtime, getNewestMtimeMs(inputPath));
+  }
+  return newestSourceMtime > oldestBuiltMtime;
 }
 
 async function ensureBuiltArtifacts(): Promise<void> {
@@ -240,7 +271,7 @@ describe('Build, Runtime & Distribution Packaging Smoke', () => {
       timeoutMs: 30_000,
     });
     expect(versionRes.exitCode).toBe(0);
-    expect(versionRes.stdout).toContain('dsh-update-helper 0.1.0');
+    expect(versionRes.stdout).toContain(`dsh-update-helper ${PACKAGE_VERSION}`);
 
     const helpRes = await safeExecFile(process.execPath, [builtCliBin, '--help'], {
       env: childEnv,
@@ -262,7 +293,7 @@ describe('Build, Runtime & Distribution Packaging Smoke', () => {
     };
     expect(doctorReport.healthy).toBe(true);
     expect(doctorReport.staleLockDetected).toBe(false);
-  });
+  }, 60_000);
 
   it('produces a clean npm pack --json --dry-run manifest with all required files and zero leaked test/src/secret files', async () => {
     const npmInv = resolvePackageManagerInvocation('npm');
@@ -286,6 +317,7 @@ describe('Build, Runtime & Distribution Packaging Smoke', () => {
     const requiredFiles = [
       'package.json',
       'lib/host/index.js',
+      'lib/host/index.d.ts',
       'lib/host/bootstrap.js',
       'lib/cli/bin.js',
       'lib/cli/bootstrap.js',
@@ -304,10 +336,7 @@ describe('Build, Runtime & Distribution Packaging Smoke', () => {
       expect(packed.startsWith('test/'), `Unexpected test file in pack: ${packed}`).toBe(false);
       expect(packed.startsWith('src/'), `Unexpected src file in pack: ${packed}`).toBe(false);
       expect(packed.endsWith('.node'), `Forbidden native binary in pack: ${packed}`).toBe(false);
-      expect(
-        packed.endsWith('.env') || packed.includes('/.env'),
-        `Secret leak in pack: ${packed}`,
-      ).toBe(false);
+      expect(ENV_LEAK_RE.test(packed), `Secret leak in pack: ${packed}`).toBe(false);
       expect(packed.endsWith('.tgz'), `Unexpected tarball in pack: ${packed}`).toBe(false);
     }
   }, 60_000);

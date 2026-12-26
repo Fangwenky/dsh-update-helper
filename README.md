@@ -121,7 +121,7 @@ All 7 commands respect `DSH_HOME` (default `~/.dsh`) and support `--json` for sc
 
 ```bash
 # 1. Run preflight compatibility audit (exits 0 if compatible, 2 if blocking issues exist)
-dsh-update-helper check [--target <semver>] [--profile <name>] [--channel <latest|next|alpha|nightly|custom>] [--offline] [--json]
+dsh-update-helper check [--target <semver>] [--profile <name>] [--channel <latest|next|alpha|nightly|custom>] [--force-refresh] [--offline] [--json]
 
 # 2. Generate a Dry-Run UpgradePlan JSON file without mutating the host
 dsh-update-helper plan --target <semver> [--profile <name>] [--out <file>] [--no-snapshot] [--no-auto-rollback] [--json]

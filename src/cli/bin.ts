@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { CLI_EXIT_CODES, type CliExitCode } from '../core/types.js';
-import { createDefaultCliDependencies } from './bootstrap.js';
+import { createDefaultCliDependencies, resolveCliBinPath } from './bootstrap.js';
 import { type CliDependencies, runCli } from './commands.js';
 
 export {
@@ -15,18 +15,42 @@ export * from './formatters.js';
 export * from './rescueScripts.js';
 
 /**
- * Main CLI entrypoint supporting dependency injection and automatic Stage 2 bootstrap wiring
- * when invoked directly or called with `deps === undefined`.
+ * Main CLI entrypoint supporting dependency injection and automatic Stage 2 bootstrap wiring.
+ * When `deps` is omitted or omits `'preflight'` / `'tx'`, missing services are lazily filled from
+ * `createDefaultCliDependencies()`, while explicit degraded-mode injection
+ * (`{ preflight: undefined, tx: undefined }`) is strictly preserved.
  */
 export async function main(
   argv: readonly string[] = process.argv.slice(2),
   deps?: CliDependencies,
 ): Promise<CliExitCode> {
-  const resolvedDeps: CliDependencies = deps ?? createDefaultCliDependencies();
-  const cliBinPath = resolvedDeps.cliBinPath ?? fileURLToPath(import.meta.url);
+  let resolvedDeps: CliDependencies;
+  if (deps === undefined) {
+    resolvedDeps = createDefaultCliDependencies();
+  } else {
+    const hasPreflight = 'preflight' in deps;
+    const hasTx = 'tx' in deps;
+    const defaults =
+      !hasPreflight || !hasTx
+        ? createDefaultCliDependencies({
+            ...(deps.dshHomeDir !== undefined ? { dshHomeDir: deps.dshHomeDir } : {}),
+            ...(deps.cliBinPath !== undefined ? { cliBinPath: deps.cliBinPath } : {}),
+            ...(deps.streams !== undefined ? { streams: deps.streams } : {}),
+          })
+        : undefined;
+
+    resolvedDeps = {
+      ...defaults,
+      ...deps,
+      preflight: hasPreflight ? deps.preflight : defaults?.preflight,
+      tx: hasTx ? deps.tx : defaults?.tx,
+      cliBinPath: deps.cliBinPath ?? defaults?.cliBinPath ?? resolveCliBinPath(),
+    };
+  }
+
   return await runCli(argv, {
     ...resolvedDeps,
-    cliBinPath,
+    cliBinPath: resolvedDeps.cliBinPath ?? resolveCliBinPath(),
   });
 }
 

@@ -523,6 +523,9 @@ describe('E2E Host API, Model Tools & Client UI Integration (Lanes A+B+C+D)', ()
       body: {},
     });
     expect(crossOriginRes.status).toBe(403);
+    expect((crossOriginRes.body as { error: { code: string } }).error.code).toBe(
+      'CROSS_ORIGIN_FORBIDDEN',
+    );
 
     handle.dispose();
   });

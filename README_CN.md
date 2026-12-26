@@ -121,7 +121,7 @@ dsh-update-helper doctor
 
 ```bash
 # 1. 执行更新前兼容性体检（全兼容退出码 0；存在阻塞项退出码 2）
-dsh-update-helper check [--target <semver>] [--profile <name>] [--channel <latest|next|alpha|nightly|custom>] [--offline] [--json]
+dsh-update-helper check [--target <semver>] [--profile <name>] [--channel <latest|next|alpha|nightly|custom>] [--force-refresh] [--offline] [--json]
 
 # 2. 生成 Dry-Run 升级计划 JSON 文件（不修改任何宿主文件）
 dsh-update-helper plan --target <semver> [--profile <name>] [--out <file>] [--no-snapshot] [--no-auto-rollback] [--json]
