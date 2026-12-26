@@ -67,24 +67,24 @@ flowchart TD
 
 | 暗色主题（Dark） | 亮色主题（Light） |
 | --- | --- |
-| ![暗色主题更新与插件管理面板](docs/screenshots/01-dashboard-dark.png) | ![亮色主题更新与插件管理面板](docs/screenshots/02-dashboard-light.png) |
+| ![暗色主题更新与插件管理面板](https://raw.githubusercontent.com/Fangwenky/dsh-update-helper/main/docs/screenshots/01-dashboard-dark.png) | ![亮色主题更新与插件管理面板](https://raw.githubusercontent.com/Fangwenky/dsh-update-helper/main/docs/screenshots/02-dashboard-light.png) |
 | *原生暗色面板：展示当前检测到的 Desktop 升级版本（`v0.3.2 → v0.4.0-alpha.1`）、破坏性 API 变更数量、历史快照入口、状态筛选栏及各插件兼容性徽标。* | *完整亮色主题适配：全部颜色均严格来自 DSH `--dsw-alias-*` 主题变量，零硬编码色值。* |
 
 ### 四级更新前兼容性体检与静态源码扫描
 
-![四级更新前兼容性体检与静态源码扫描](docs/screenshots/03-preflight-4tier-dark.png)
+![四级更新前兼容性体检与静态源码扫描](https://raw.githubusercontent.com/Fangwenky/dsh-update-helper/main/docs/screenshots/03-preflight-4tier-dark.png)
 
 *更新前安全升级方案视图：在修改任何文件前集中呈现主机安检门禁（如 `ACTIVE_LONG_CONNECTIONS`）、目标版本破坏性变更摘要与 4 级插件分类——**明确不兼容**（支持展开查看静态扫描源码文件/行号命中与迁移指南）、**有新版可协同升级**、**未知风险**与**已验证兼容**。*
 
 ### Desktop 交接进度与 436px 快照回滚/隔离恢复抽屉
 
-![Desktop 交接进度与 436px 快照回滚抽屉](docs/screenshots/04-snapshot-drawer-and-progress.png)
+![Desktop 交接进度与 436px 快照回滚抽屉](https://raw.githubusercontent.com/Fangwenky/dsh-update-helper/main/docs/screenshots/04-snapshot-drawer-and-progress.png)
 
 *轨道 B Electron Desktop 分步交接进度（原子快照 → 冲突预隔离 → 写入 `pending-plan.json` 待新版首启续跑 → 移交官方签名更新器），右侧叠加 436px **快照回滚与隔离恢复**抽屉，支持一键恢复已隔离插件及查看/回滚 `<100 KB` 零密钥控制面快照。*
 
 ### 主对话 `update_helper_preflight` 工具体检摘要卡
 
-![主对话 update_helper_preflight 工具体检摘要卡](docs/screenshots/05-chat-preflight-toolcard.png)
+![主对话 update_helper_preflight 工具体检摘要卡](https://raw.githubusercontent.com/Fangwenky/dsh-update-helper/main/docs/screenshots/05-chat-preflight-toolcard.png)
 
 *在主对话中调用只读工具 `update_helper_preflight` 后通过 `tool.call.toolview` 原生渲染的结构化体检摘要卡，直观展示四级兼容计数、静态扫描风险命中详情，并提供一键直达设置页完整体检方案的入口。*
 
@@ -106,7 +106,7 @@ dsh plugin add dsh-update-helper
 
 **`设置 → 插件与扩展 → 更新与插件管理`**（英文界面：`Settings → Plugins → Update & Plugin Manager`）
 
-- 通过官方 `settings.section`（`id: 'dsh-update-helper'`、`group: 'plugins'`、`order: 18`）原生挂载，100% 消费 DSH `--dsw-alias-*` 主题变量，无缝适配明/暗双主题且零硬编码色值。
+- 通过官方 `settings.section`（`id: 'dsh-update-helper'`、`order: 120`、导航标题「DSH 更新助手」）、`settings.section.icon` 与 `plugins.tab`（`order: 5`）原生挂载，100% 消费 DSH `--dsw-alias-*` 主题变量，无缝适配明/暗双主题且零硬编码色值。
 - 通过 `tool.call.toolview`（`key: 'update_helper_preflight'`）在主对话内渲染结构化体检摘要卡，点击即可直达设置页完整体检方案。
 
 ### 2. 安装局外急救 CLI

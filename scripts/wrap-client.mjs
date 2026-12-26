@@ -37,22 +37,13 @@ async function main() {
 
   const cjsBody = output.text.trimEnd();
   const wrapped = [
-    '/* dsh-update-helper client bundle — wrapped for DSH classic <script> ModuleLoader */',
-    '(() => {',
-    "  if (typeof window === 'undefined' || !window.__ModuleLoader__ || typeof window.__ModuleLoader__.load !== 'function') {",
-    '    return;',
-    '  }',
-    '  window.__ModuleLoader__.load({',
-    "    id: 'dsh-update-helper',",
-    '    factory: (require) => {',
-    "      'use strict';",
-    '      const module = { exports: {} };',
-    '      const exports = module.exports;',
+    'window.__ModuleLoader__.load({ id: "dsh-update-helper", factory: (require) => {',
+    "  'use strict';",
+    '  const module = { exports: {} };',
+    '  const exports = module.exports;',
     cjsBody,
-    '      return module.exports;',
-    '    },',
-    '  });',
-    '})();',
+    '  return module.exports;',
+    '}});',
     '',
   ].join('\n');
 

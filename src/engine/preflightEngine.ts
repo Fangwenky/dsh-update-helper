@@ -3,11 +3,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import semver from 'semver';
 import { parseDocument } from 'yaml';
-import type {
-  DshHostContextLike,
-  IssueExplanation,
-  PreflightOptions,
-  PreflightService,
+import {
+  type DshHostContextLike,
+  type DshPluginInventoryLike,
+  type IssueExplanation,
+  type PreflightOptions,
+  type PreflightService,
+  safeGetOptionalService,
 } from '../core/contracts.js';
 import {
   resolveProfileControlFiles,
@@ -303,11 +305,11 @@ async function readHostInventoryMap(
   hostContext?: DshHostContextLike,
 ): Promise<ReadonlyMap<string, { readonly id: string; readonly state: PluginFiberState }>> {
   const map = new Map<string, { readonly id: string; readonly state: PluginFiberState }>();
-  if (!hostContext?.pluginInventory) {
+  const inv = safeGetOptionalService<DshPluginInventoryLike>(hostContext, 'pluginInventory', true);
+  if (!inv) {
     return map;
   }
   try {
-    const inv = hostContext.pluginInventory;
     const items = inv.listPlugins ? await inv.listPlugins() : inv.entries ? [...inv.entries()] : [];
     for (const item of items) {
       const key = item.packageName ?? item.name ?? item.id;

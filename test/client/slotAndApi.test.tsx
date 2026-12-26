@@ -35,7 +35,7 @@ afterEach(() => {
 });
 
 describe('DSH dual slot registration & styles isolation', () => {
-  it('registers both settings.section (order 18) and tool.call.toolview slots, cleans up idempotently, and clears pending intent', () => {
+  it('registers both settings.section (order 120) and tool.call.toolview slots, cleans up idempotently, and clears pending intent', () => {
     const injected: Array<{ slotName: string; entry: Readonly<Record<string, unknown>> }> = [];
     const disposeFirst = vi.fn(() => {
       throw new Error('slot dispose failure should not break remaining cleanups');
@@ -65,11 +65,12 @@ describe('DSH dual slot registration & styles isolation', () => {
     expect(settingsSlot?.entry).toMatchObject({
       id: DSH_SLOT_IDS.SETTINGS_SECTION_ID,
       group: DSH_SLOT_IDS.SETTINGS_SECTION_GROUP,
-      order: 18,
+      order: 120,
       registrant: 'dsh-update-helper',
-      title: SETTINGS_SECTION_TITLE,
+      title: 'DSH 更新助手',
       component: SettingsPanel,
     });
+    expect(SETTINGS_SECTION_TITLE).toBe('DSH 更新助手');
 
     const toolSlot = injected[1];
     expect(toolSlot?.slotName).toBe('tool.call.toolview');
@@ -217,20 +218,35 @@ describe('DSH dual slot registration & styles isolation', () => {
 
     apply(effectCtx);
     expect(effectCtx.effect).toHaveBeenCalledTimes(1);
-    expect(registeredViaEffect).toEqual(['settings.section', 'tool.call.toolview']);
-    expect(delayedFactories).toHaveLength(2);
+    expect(registeredViaEffect).toEqual([
+      'settings.section',
+      'settings.section.icon',
+      'plugins.tab',
+      'tool.call.toolview',
+    ]);
+    expect(delayedFactories).toHaveLength(4);
 
     // Trigger hot-reload unload via ctx.effect cleanup
     for (const cleanupFn of effectCleanups) {
       cleanupFn();
     }
-    expect(disposedViaEffect).toEqual(['settings.section', 'tool.call.toolview']);
+    expect(disposedViaEffect).toEqual([
+      'settings.section',
+      'settings.section.icon',
+      'plugins.tab',
+      'tool.call.toolview',
+    ]);
 
     // Replaying delayed slots.inject factories after unload must return undefined and never register
     for (const factory of delayedFactories) {
       expect(factory()).toBeUndefined();
     }
-    expect(registeredViaEffect).toEqual(['settings.section', 'tool.call.toolview']);
+    expect(registeredViaEffect).toEqual([
+      'settings.section',
+      'settings.section.icon',
+      'plugins.tab',
+      'tool.call.toolview',
+    ]);
 
     // Part 2: Fallback to ctx.on('dispose', ..., { prepend: false }) when ctx.effect is absent
     const registeredViaOn: string[] = [];
@@ -266,14 +282,29 @@ describe('DSH dual slot registration & styles isolation', () => {
     expect(onCalls[0]?.event).toBe('dispose');
     expect(onCalls[0]?.options).toEqual({ prepend: false });
     expect(typeof onCalls[0]?.options).toBe('object');
-    expect(registeredViaOn).toEqual(['settings.section', 'tool.call.toolview']);
+    expect(registeredViaOn).toEqual([
+      'settings.section',
+      'settings.section.icon',
+      'plugins.tab',
+      'tool.call.toolview',
+    ]);
 
     onCalls[0]?.listener();
-    expect(disposedViaOn).toEqual(['settings.section', 'tool.call.toolview']);
+    expect(disposedViaOn).toEqual([
+      'settings.section',
+      'settings.section.icon',
+      'plugins.tab',
+      'tool.call.toolview',
+    ]);
     for (const factory of delayedOnFactories) {
       expect(factory()).toBeUndefined();
     }
-    expect(registeredViaOn).toEqual(['settings.section', 'tool.call.toolview']);
+    expect(registeredViaOn).toEqual([
+      'settings.section',
+      'settings.section.icon',
+      'plugins.tab',
+      'tool.call.toolview',
+    ]);
   });
 
   it('prevents stale hot-reload cleanup from clobbering newer host settings opener', () => {

@@ -1,15 +1,16 @@
-import type {
-  DshDefineToolFn,
-  DshDisposable,
-  DshEventOptions,
-  DshHostContextLike,
-  DshLoggerLike,
-  DshPluginInventoryLike,
-  DshPluginManagerLike,
-  DshToolsServiceLike,
-  DshWebServerLike,
-  PreflightService,
-  TransactionService,
+import {
+  type DshDefineToolFn,
+  type DshDisposable,
+  type DshEventOptions,
+  type DshHostContextLike,
+  type DshLoggerLike,
+  type DshPluginInventoryLike,
+  type DshPluginManagerLike,
+  type DshToolsServiceLike,
+  type DshWebServerLike,
+  type PreflightService,
+  type TransactionService,
+  safeGetOptionalService,
 } from '../core/contracts.js';
 import type { UpgradeExecutionState } from '../core/types.js';
 import { type HostRuntimeState, createHostRuntimeState, registerHostHttpApi } from './httpApi.js';
@@ -63,37 +64,15 @@ function invokeDisposable(disposable: unknown): void {
 }
 
 /**
- * Probes a host service across DSH v0.2.x / v0.3.x / v0.4.x naming conventions:
- * direct property (`ctx[key]`), colon-prefixed (`ctx["remote:" + key]`),
- * dot-prefixed (`ctx["remote." + key]`), and Cordis v4 `ctx.get(key)`.
+ * Probes an optional host service safely across DSH v0.2.x / v0.3.x / v0.4.x contexts:
+ * prefers Cordis v4 `ctx.get(key)` (with `remote:*` / `remote.*` aliases) inside `try/catch`
+ * and falls back to `ctx[key]` inside `try/catch` ONLY when `ctx.get` is absent.
  */
 export function probeHostService<T>(
   ctx: DshHostContextLike | undefined,
   serviceKey: string,
 ): T | undefined {
-  if (!ctx || typeof ctx !== 'object') {
-    return undefined;
-  }
-  const candidates = [serviceKey, `remote:${serviceKey}`, `remote.${serviceKey}`];
-  for (const key of candidates) {
-    const value = ctx[key];
-    if (value !== undefined && value !== null) {
-      return value as T;
-    }
-  }
-  if (typeof ctx.get === 'function') {
-    for (const key of candidates) {
-      try {
-        const value = ctx.get(key);
-        if (value !== undefined && value !== null) {
-          return value as T;
-        }
-      } catch {
-        // Ignore dynamic service lookup errors for absent services.
-      }
-    }
-  }
-  return undefined;
+  return safeGetOptionalService<T>(ctx, serviceKey, true);
 }
 
 function probeWebServer(ctx: DshHostContextLike | undefined): DshWebServerLike | undefined {
@@ -128,8 +107,12 @@ export function apply(
   ctx: DshHostContextLike,
   config: DshUpdateHelperPluginConfig = {},
 ): DshUpdateHelperPluginHandle {
-  const logger: DshLoggerLike | undefined =
-    typeof ctx.logger === 'function' ? ctx.logger(name) : undefined;
+  let logger: DshLoggerLike | undefined;
+  try {
+    logger = typeof ctx.logger === 'function' ? ctx.logger(name) : undefined;
+  } catch {
+    logger = undefined;
+  }
   const runtimeState = createHostRuntimeState();
   const disposables: unknown[] = [];
   const timers = new Map<ReturnType<typeof setTimeout>, () => void>();
