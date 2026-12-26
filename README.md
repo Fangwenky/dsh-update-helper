@@ -67,24 +67,24 @@ Native dual-theme Settings panel (`Settings → Plugins → Update & Plugin Mana
 
 | Dark Theme | Light Theme |
 | --- | --- |
-| ![Dark Mode Dashboard](docs/screenshots/01-dashboard-dark.png) | ![Light Mode Dashboard](docs/screenshots/02-dashboard-light.png) |
+| ![Dark Mode Dashboard](https://raw.githubusercontent.com/Fangwenky/dsh-update-helper/main/docs/screenshots/01-dashboard-dark.png) | ![Light Mode Dashboard](https://raw.githubusercontent.com/Fangwenky/dsh-update-helper/main/docs/screenshots/02-dashboard-light.png) |
 | *Native dark-theme dashboard displaying the detected Desktop release (`v0.3.2 → v0.4.0-alpha.1`), breaking API change count, snapshot entry point, filter tabs, and per-plugin compatibility badges.* | *Full light-theme parity driven strictly by `--dsw-alias-*` semantic design tokens with zero hardcoded colors.* |
 
 ### 4-Tier Preflight Compatibility & Static Scan
 
-![4-Tier Preflight Compatibility & Static Scan](docs/screenshots/03-preflight-4tier-dark.png)
+![4-Tier Preflight Compatibility & Static Scan](https://raw.githubusercontent.com/Fangwenky/dsh-update-helper/main/docs/screenshots/03-preflight-4tier-dark.png)
 
 *Pre-upgrade safety plan surfacing host gates (`ACTIVE_LONG_CONNECTIONS`), release breaking-change summary, and 4-tier plugin classification—**Blocking** (with expandable static AST/regex file:line hits and migration links), **Co-Upgradeable**, **Unknown Risk**, and **Verified Compatible**—before any file is modified.*
 
 ### Desktop Handoff Progress & 436px Snapshot Drawer
 
-![Desktop Handoff Progress & 436px Snapshot Drawer](docs/screenshots/04-snapshot-drawer-and-progress.png)
+![Desktop Handoff Progress & 436px Snapshot Drawer](https://raw.githubusercontent.com/Fangwenky/dsh-update-helper/main/docs/screenshots/04-snapshot-drawer-and-progress.png)
 
 *Track B Electron Desktop step-by-step handoff (atomic snapshot → pre-quarantine → `pending-plan.json` first-boot resume → official signed Desktop updater) alongside the 436px **Snapshot Rollback & Quarantine Restore** drawer listing quarantined plugins and `<100 KB` control-plane snapshots.*
 
 ### Main-Chat `update_helper_preflight` Tool Summary Card
 
-![Main-Chat update_helper_preflight Tool Summary Card](docs/screenshots/05-chat-preflight-toolcard.png)
+![Main-Chat update_helper_preflight Tool Summary Card](https://raw.githubusercontent.com/Fangwenky/dsh-update-helper/main/docs/screenshots/05-chat-preflight-toolcard.png)
 
 *Read-only `update_helper_preflight` invocation rendered inline in DeepSeek Harness chat via `tool.call.toolview`, summarizing 4-tier compatibility counts, static-scan hits, and a direct button to open the full preflight view in Settings.*
 
@@ -106,7 +106,7 @@ Once enabled, open the native dual-theme panel in DeepSeek Harness:
 
 **`Settings → Plugins → Update & Plugin Manager`**
 
-- Mounted natively via `settings.section` (`id: 'dsh-update-helper'`, `group: 'plugins'`, `order: 18`) using DSH `--dsw-alias-*` design tokens (zero hardcoded colors, full Light/Dark parity).
+- Mounted natively via `settings.section` (`id: 'dsh-update-helper'`, `order: 120`, label `DSH 更新助手`), `settings.section.icon`, and `plugins.tab` (`order: 5`) using DSH `--dsw-alias-*` design tokens (zero hardcoded colors, full Light/Dark parity).
 - Renders structured inline preflight summary cards in main chat via `tool.call.toolview` (`key: 'update_helper_preflight'`).
 
 ### 2. Install the Out-of-Band Emergency CLI

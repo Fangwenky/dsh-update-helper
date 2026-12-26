@@ -139,6 +139,9 @@ describe('Build, Runtime & Distribution Packaging Smoke', () => {
     const code = fs.readFileSync(clientPath, 'utf8');
 
     expect(BARE_ESM_RE.test(code)).toBe(false);
+    expect(code.split(/\r?\n/, 1)[0]).toBe(
+      'window.__ModuleLoader__.load({ id: "dsh-update-helper", factory: (require) => {',
+    );
     expect(() => new vm.Script(code, { filename: 'lib/client.js' })).not.toThrow();
 
     let loadedModule:
@@ -190,7 +193,8 @@ describe('Build, Runtime & Distribution Packaging Smoke', () => {
 
     expect(settingsSlot?.entry.id).toBe(DSH_SLOT_IDS.SETTINGS_SECTION_ID);
     expect(settingsSlot?.entry.group).toBe(DSH_SLOT_IDS.SETTINGS_SECTION_GROUP);
-    expect(settingsSlot?.entry.order).toBe(18);
+    expect(settingsSlot?.entry.order).toBe(120);
+    expect(settingsSlot?.entry.title).toBe('DSH 更新助手');
     expect(settingsSlot?.entry.registrant).toBe(DSH_SLOT_IDS.REGISTRANT);
 
     expect(toolviewSlot?.entry.key).toBe('update_helper_preflight');
