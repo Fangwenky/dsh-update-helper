@@ -1250,7 +1250,7 @@ function tryResolveDshDefineToolSync(): DefineToolResolution {
       return { kind: 'absent' };
     } catch (error) {
       const code = (error as { readonly code?: unknown } | null)?.code;
-      if (code === 'ERR_REQUIRE_ESM') {
+      if (code === 'ERR_REQUIRE_ESM' || code === 'ERR_REQUIRE_ASYNC_MODULE') {
         return { kind: 'esm-async' };
       }
       return { kind: 'absent' };

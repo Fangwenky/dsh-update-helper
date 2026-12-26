@@ -1,8 +1,15 @@
+import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  API_BASE_PATH,
   API_ROUTES,
+  type DshConnectionLike,
+  type DshHostContextLike,
   type DshHttpRequestLike,
+  type DshNodeHttpRequestLike,
+  type DshNodeHttpResponseLike,
   type DshWebRouteDefinition,
+  type DshWebServerPrefixRouteDefinition,
   type PreflightService,
   type TransactionService,
 } from '../../src/core/contracts.js';
@@ -23,6 +30,7 @@ import {
   createHostHttpRoutes,
   createHostRuntimeState,
   dispatchHostHttpRequest,
+  parseQueryRecord,
   registerHostHttpApi,
   sanitizeErrorMessage,
 } from '../../src/host/httpApi.js';
@@ -1086,5 +1094,508 @@ describe('Host HTTP API routes & auth contract', () => {
       reportId: 'rep-blocked-01',
       hostBlockersAcknowledged: true,
     });
+  });
+
+  it('preserves `this` binding on class-based connection.requestRejection and supports connection.admit (P1-1)', async () => {
+    const { preflight, tx } = createMockServices();
+    let capturedHandler: DshWebServerPrefixRouteDefinition['handler'] | undefined;
+
+    class PolicyConnection implements DshConnectionLike {
+      readonly #secret: string;
+      policy:
+        | 'allow'
+        | 'reject-via-rejection'
+        | 'admit-false'
+        | 'admit-ok-false'
+        | 'admit-obj-false';
+
+      constructor(
+        secret: string,
+        policy:
+          | 'allow'
+          | 'reject-via-rejection'
+          | 'admit-false'
+          | 'admit-ok-false'
+          | 'admit-obj-false',
+      ) {
+        this.#secret = secret;
+        this.policy = policy;
+      }
+
+      async requestRejection(req: DshNodeHttpRequestLike) {
+        // Accessing private field `#secret` and `this.policy` would throw TypeError if unbound!
+        if (this.#secret !== 'guard-secret') {
+          throw new Error('Lost receiver binding');
+        }
+        if (this.policy === 'reject-via-rejection' && req.url?.includes('/status')) {
+          return {
+            status: 429,
+            code: 'RATE_LIMITED',
+            message: 'Too many requests from host policy',
+          };
+        }
+        return null;
+      }
+
+      async admit(_req: DshNodeHttpRequestLike) {
+        if (this.#secret !== 'guard-secret') {
+          throw new Error('Lost receiver binding');
+        }
+        if (this.policy === 'admit-false') {
+          return false;
+        }
+        if (this.policy === 'admit-ok-false') {
+          return { ok: false, status: 401, code: 'TOKEN_EXPIRED', message: 'Session expired' };
+        }
+        if (this.policy === 'admit-obj-false') {
+          return { admitted: false, statusCode: 451, reason: 'Blocked by policy' };
+        }
+        return { admitted: true };
+      }
+    }
+
+    const connection = new PolicyConnection('guard-secret', 'reject-via-rejection');
+    const hostContext: DshHostContextLike = {
+      inject: vi.fn(),
+      get: (name: string) => (name === 'connection' ? connection : undefined),
+    };
+
+    const teardown = registerHostHttpApi(
+      {
+        register(route) {
+          capturedHandler = route.handler;
+          return () => undefined;
+        },
+      },
+      { preflight, tx, hostContext },
+    );
+
+    const invoke = async (url = `${API_ROUTES.STATUS}?profile=web`) => {
+      let status = 0;
+      let rawBody = '';
+      const headers: Record<string, string> = {};
+      const res: DshNodeHttpResponseLike = {
+        writeHead(code, hdrs) {
+          status = code;
+          if (hdrs) {
+            for (const [k, v] of Object.entries(hdrs)) {
+              headers[k.toLowerCase()] = Array.isArray(v) ? v.join(', ') : v;
+            }
+          }
+        },
+        end(chunk) {
+          rawBody = chunk ? String(chunk) : '';
+        },
+      };
+      const req: DshNodeHttpRequestLike = {
+        method: 'GET',
+        url,
+        headers: {
+          host: '127.0.0.1:3000',
+          origin: 'http://127.0.0.1:3000',
+          'sec-fetch-site': 'same-origin',
+        },
+      };
+      await capturedHandler?.(req, res, { id: 'peer-1' });
+      return {
+        status,
+        headers,
+        body: rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : null,
+      };
+    };
+
+    // 1. Bound requestRejection rejects with 429 RATE_LIMITED (not 500 TypeError)
+    const r1 = await invoke();
+    expect(r1.status).toBe(429);
+    expect((r1.body?.error as { code: string }).code).toBe('RATE_LIMITED');
+
+    // 2. Bound admit returning false -> 403 CONNECTION_REJECTED
+    connection.policy = 'admit-false';
+    const r2 = await invoke();
+    expect(r2.status).toBe(403);
+    expect((r2.body?.error as { code: string }).code).toBe('CONNECTION_REJECTED');
+
+    // 3. Bound admit returning { ok: false, status: 401, code: 'TOKEN_EXPIRED' } -> 401
+    connection.policy = 'admit-ok-false';
+    const r3 = await invoke();
+    expect(r3.status).toBe(401);
+    expect((r3.body?.error as { code: string }).code).toBe('TOKEN_EXPIRED');
+
+    // 4. Bound admit returning { admitted: false, statusCode: 451, reason: ... } -> 451
+    connection.policy = 'admit-obj-false';
+    const r4 = await invoke();
+    expect(r4.status).toBe(451);
+    expect((r4.body?.error as { message: string }).message).toBe('Blocked by policy');
+
+    // 5. Bound admit returning { admitted: true } -> 200 OK
+    connection.policy = 'allow';
+    const r5 = await invoke();
+    expect(r5.status).toBe(200);
+
+    // 6. Connection exposing ONLY `admit` (no `requestRejection`) still enforces `admit`
+    class AdmitOnlyConnection implements DshConnectionLike {
+      readonly #allowed = false;
+      admit() {
+        return this.#allowed;
+      }
+    }
+    let admitOnlyHandler: DshWebServerPrefixRouteDefinition['handler'] | undefined;
+    const teardownAdmitOnly = registerHostHttpApi(
+      {
+        register(route) {
+          admitOnlyHandler = route.handler;
+          return () => undefined;
+        },
+      },
+      {
+        preflight,
+        tx,
+        hostContext: {
+          inject: vi.fn(),
+          connection: new AdmitOnlyConnection(),
+        },
+      },
+    );
+    let admitOnlyStatus = 0;
+    await admitOnlyHandler?.(
+      {
+        method: 'GET',
+        url: API_ROUTES.STATUS,
+        headers: {
+          host: '127.0.0.1:3000',
+          origin: 'http://127.0.0.1:3000',
+          'sec-fetch-site': 'same-origin',
+        },
+      },
+      {
+        writeHead(code) {
+          admitOnlyStatus = code;
+        },
+        end() {
+          return undefined;
+        },
+      },
+    );
+    expect(admitOnlyStatus).toBe(403);
+
+    teardownAdmitOnly();
+    teardown();
+  });
+
+  it('handles already-ended streams immediately, pauses + closes connection on 413/408 without unhandled errors, and skips destroyed responses (P1-2)', async () => {
+    const { preflight, tx } = createMockServices();
+    let capturedHandler: DshWebServerPrefixRouteDefinition['handler'] | undefined;
+
+    const teardown = registerHostHttpApi(
+      {
+        register(route) {
+          capturedHandler = route.handler;
+          return () => undefined;
+        },
+      },
+      { preflight, tx, bodyReadTimeoutMs: 40 },
+    );
+
+    const makeRes = (overrides: Partial<DshNodeHttpResponseLike> = {}) => {
+      let status = 0;
+      const headers: Record<string, string> = {};
+      let rawBody = '';
+      const writeHead = vi.fn(
+        (code: number, hdrs?: Readonly<Record<string, string | string[]>>) => {
+          status = code;
+          if (hdrs) {
+            for (const [k, v] of Object.entries(hdrs)) {
+              headers[k.toLowerCase()] = Array.isArray(v) ? v.join(', ') : v;
+            }
+          }
+        },
+      );
+      const end = vi.fn((chunk?: string | Uint8Array) => {
+        rawBody = chunk ? String(chunk) : '';
+      });
+      const res: DshNodeHttpResponseLike = {
+        writeHead,
+        end,
+        ...overrides,
+      };
+      return {
+        res,
+        writeHead,
+        end,
+        getStatus: () => status,
+        getHeaders: () => headers,
+        getJson: () => (rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : null),
+      };
+    };
+
+    // 1. Already-ended stream (`readableEnded: true`) returns immediately without timing out (408)
+    const endedEmitter = new EventEmitter();
+    const endedReq = Object.assign(endedEmitter, {
+      method: 'POST',
+      url: API_ROUTES.PREFLIGHT,
+      readableEnded: true,
+      headers: {
+        host: '127.0.0.1:3000',
+        origin: 'http://127.0.0.1:3000',
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+      },
+    }) as unknown as DshNodeHttpRequestLike;
+    const endedRes = makeRes();
+    await capturedHandler?.(endedReq, endedRes.res);
+    expect(endedRes.getStatus()).toBe(200);
+
+    // 2. Complete stream (`complete: true`, no buffered bytes) returns immediately without timing out
+    const completeEmitter = new EventEmitter();
+    const completeReq = Object.assign(completeEmitter, {
+      method: 'POST',
+      url: API_ROUTES.PREFLIGHT,
+      complete: true,
+      headers: {
+        host: '127.0.0.1:3000',
+        origin: 'http://127.0.0.1:3000',
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+      },
+    }) as unknown as DshNodeHttpRequestLike;
+    const completeRes = makeRes();
+    await capturedHandler?.(completeReq, completeRes.res);
+    expect(completeRes.getStatus()).toBe(200);
+
+    // 3. Oversized streaming body (413) calls req.pause(), swallows subsequent error event, and emits connection: close
+    const oversizeEmitter = new EventEmitter();
+    const pauseSpy = vi.fn();
+    const oversizeReq = Object.assign(oversizeEmitter, {
+      method: 'POST',
+      url: API_ROUTES.PREFLIGHT,
+      pause: pauseSpy,
+      headers: {
+        host: '127.0.0.1:3000',
+        origin: 'http://127.0.0.1:3000',
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+      },
+    }) as unknown as DshNodeHttpRequestLike;
+    const oversizeRes = makeRes();
+    const oversizePromise = capturedHandler?.(oversizeReq, oversizeRes.res);
+    await Promise.resolve();
+    oversizeEmitter.emit('data', Buffer.alloc(MAX_BODY_BYTES + 32, 0x61));
+    await oversizePromise;
+    expect(oversizeRes.getStatus()).toBe(413);
+    expect(oversizeRes.getHeaders().connection).toBe('close');
+    expect(pauseSpy).toHaveBeenCalledTimes(1);
+    expect(() => oversizeEmitter.emit('error', new Error('late socket reset'))).not.toThrow();
+
+    // 4. Slow body read timeout (408) calls req.pause(), swallows late error, and emits connection: close
+    const timeoutEmitter = new EventEmitter();
+    const timeoutPauseSpy = vi.fn();
+    const timeoutReq = Object.assign(timeoutEmitter, {
+      method: 'POST',
+      url: API_ROUTES.PREFLIGHT,
+      pause: timeoutPauseSpy,
+      headers: {
+        host: '127.0.0.1:3000',
+        origin: 'http://127.0.0.1:3000',
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+      },
+    }) as unknown as DshNodeHttpRequestLike;
+    const timeoutRes = makeRes();
+    await capturedHandler?.(timeoutReq, timeoutRes.res);
+    expect(timeoutRes.getStatus()).toBe(408);
+    expect(timeoutRes.getHeaders().connection).toBe('close');
+    expect(timeoutPauseSpy).toHaveBeenCalledTimes(1);
+    expect(() => timeoutEmitter.emit('error', new Error('late socket reset'))).not.toThrow();
+
+    // 5. Destroyed response (`destroyed: true`) is a safe no-op
+    const destroyedRes = makeRes({ destroyed: true });
+    await capturedHandler?.(
+      {
+        method: 'GET',
+        url: API_ROUTES.STATUS,
+        headers: {
+          host: '127.0.0.1:3000',
+          origin: 'http://127.0.0.1:3000',
+          'sec-fetch-site': 'same-origin',
+        },
+      },
+      destroyedRes.res,
+    );
+    expect(destroyedRes.writeHead).not.toHaveBeenCalled();
+    expect(destroyedRes.end).not.toHaveBeenCalled();
+
+    teardown();
+  });
+
+  it('auto-trusts dsh-app:// and app:// origins ONLY on loopback hosts unless explicitly listed in allowedOrigins (P1-3)', async () => {
+    const { preflight, tx } = createMockServices();
+    const defaultRoutes = createHostHttpRoutes({ preflight, tx });
+
+    // 1. Loopback hosts -> auto-trusted
+    for (const host of ['127.0.0.1:3000', 'localhost:3000', '[::1]:3000', '::1']) {
+      const allowedRes = await dispatchHostHttpRequest(defaultRoutes, {
+        method: 'POST',
+        path: API_ROUTES.PREFLIGHT,
+        headers: {
+          host,
+          origin: 'dsh-app://desktop',
+          'sec-fetch-site': 'cross-site',
+          'content-type': 'application/json',
+        },
+        body: {},
+      });
+      expect(allowedRes.status).toBe(200);
+    }
+
+    // 2. Non-loopback host without allowedOrigins -> 403 CROSS_ORIGIN_FORBIDDEN
+    for (const headers of [
+      {
+        host: 'dsh.corp.example',
+        origin: 'dsh-app://desktop',
+        'sec-fetch-site': 'cross-site',
+        'content-type': 'application/json',
+      },
+      {
+        host: 'dsh.corp.example:8080',
+        origin: 'app://dsh-client',
+        'sec-fetch-site': 'cross-site',
+        'content-type': 'application/json',
+      },
+      {
+        host: 'dsh.corp.example',
+        referer: 'dsh-app://desktop/settings',
+        'sec-fetch-site': 'cross-site',
+        'content-type': 'application/json',
+      },
+    ]) {
+      const rejectedRes = await dispatchHostHttpRequest(defaultRoutes, {
+        method: 'POST',
+        path: API_ROUTES.PREFLIGHT,
+        headers,
+        body: {},
+      });
+      expect(rejectedRes.status).toBe(403);
+      expect((rejectedRes.body as { error: { code: string } }).error.code).toBe(
+        'CROSS_ORIGIN_FORBIDDEN',
+      );
+    }
+
+    // 3. Non-loopback host WITH explicit allowedOrigins: ['dsh-app://desktop'] -> allowed
+    const explicitRoutes = createHostHttpRoutes({
+      preflight,
+      tx,
+      allowedOrigins: ['dsh-app://desktop'],
+    });
+    const explicitAllowedRes = await dispatchHostHttpRequest(explicitRoutes, {
+      method: 'POST',
+      path: API_ROUTES.PREFLIGHT,
+      headers: {
+        host: 'dsh.corp.example',
+        origin: 'dsh-app://desktop',
+        'sec-fetch-site': 'cross-site',
+        'content-type': 'application/json',
+      },
+      body: {},
+    });
+    expect(explicitAllowedRes.status).toBe(200);
+  });
+
+  it('uses null-prototype query records, filters prototype pollution keys, and rejects api-evil, traversal, and HEAD/OPTIONS cleanly (P1-4, P2-1)', async () => {
+    // P1-4: Direct parseQueryRecord assertions
+    const parsed = parseQueryRecord(
+      '__proto__=polluted&constructor=evil&prototype=bad&toString=override&profile=web',
+    );
+    expect(Object.getPrototypeOf(parsed)).toBeNull();
+    expect('__proto__' in parsed).toBe(false);
+    expect('constructor' in parsed).toBe(false);
+    expect('prototype' in parsed).toBe(false);
+    expect(parsed.toString).toBe('override');
+    expect(parsed.profile).toBe('web');
+    expect(({} as { polluted?: unknown }).polluted).toBeUndefined();
+
+    // End-to-end prefix handler checks for P1-4 & P2-1
+    const { preflight, tx } = createMockServices();
+    let capturedHandler: DshWebServerPrefixRouteDefinition['handler'] | undefined;
+    const teardown = registerHostHttpApi(
+      {
+        register(route) {
+          capturedHandler = route.handler;
+          return () => undefined;
+        },
+      },
+      { preflight, tx },
+    );
+
+    const callPrefix = async (
+      method: string,
+      url: string,
+      extraHeaders: Record<string, string> = {},
+    ) => {
+      let status = 0;
+      let rawBody = '';
+      await capturedHandler?.(
+        {
+          method,
+          url,
+          readableEnded: true,
+          headers: {
+            host: '127.0.0.1:3000',
+            origin: 'http://127.0.0.1:3000',
+            'sec-fetch-site': 'same-origin',
+            ...extraHeaders,
+          },
+        },
+        {
+          writeHead(code) {
+            status = code;
+          },
+          end(chunk) {
+            rawBody = chunk ? String(chunk) : '';
+          },
+        },
+      );
+      return { status, body: rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : null };
+    };
+
+    // P1-4: Poisoned query params do not pollute or fail valid profile=web status request
+    const poisonedStatus = await callPrefix(
+      'GET',
+      `${API_ROUTES.STATUS}?__proto__=polluted&constructor=evil&toString=override&profile=web`,
+    );
+    expect(poisonedStatus.status).toBe(200);
+    expect((poisonedStatus.body?.env as { activeProfile: string }).activeProfile).toBe('web');
+
+    // P2-1: /dsh-update-helper/api-evil returns 404 WITHOUT double-prefixing API_BASE_PATH
+    const apiEvil = await callPrefix('GET', `${API_BASE_PATH}-evil`);
+    expect(apiEvil.status).toBe(404);
+    expect((apiEvil.body?.error as { code: string; message: string }).code).toBe('ROUTE_NOT_FOUND');
+    expect((apiEvil.body?.error as { message: string }).message).toBe(
+      `Unknown endpoint: GET ${API_BASE_PATH}-evil`,
+    );
+
+    // P2-1: /dsh-update-helper/api/../etc/passwd returns 404 ROUTE_NOT_FOUND
+    const traversal = await callPrefix('GET', `${API_BASE_PATH}/../etc/passwd`);
+    expect(traversal.status).toBe(404);
+    expect((traversal.body?.error as { code: string }).code).toBe('ROUTE_NOT_FOUND');
+
+    // P2-1: HEAD and same-origin OPTIONS return 404 cleanly without hanging; cross-origin OPTIONS returns 403
+    const headRes = await callPrefix('HEAD', API_ROUTES.STATUS);
+    expect(headRes.status).toBe(404);
+    expect((headRes.body?.error as { code: string }).code).toBe('ROUTE_NOT_FOUND');
+
+    const sameOriginOptions = await callPrefix('OPTIONS', API_ROUTES.STATUS);
+    expect(sameOriginOptions.status).toBe(404);
+    expect((sameOriginOptions.body?.error as { code: string }).code).toBe('ROUTE_NOT_FOUND');
+
+    const crossOriginOptions = await callPrefix('OPTIONS', API_ROUTES.STATUS, {
+      origin: 'https://evil.example',
+      'sec-fetch-site': 'cross-site',
+    });
+    expect(crossOriginOptions.status).toBe(403);
+    expect((crossOriginOptions.body?.error as { code: string }).code).toBe(
+      'CROSS_ORIGIN_FORBIDDEN',
+    );
+
+    teardown();
   });
 });

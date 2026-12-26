@@ -228,6 +228,14 @@ describe('check-distribution Cordis v4 inject contract validation', () => {
     expect(regressed).toHaveLength(4);
     expect(regressed[0]).toContain('empty array []');
     expect(regressed[2]).toContain("containing 'slots'");
+
+    const malformedClientInject = validateCordisInjectContracts(
+      { inject: [], default: { inject: [] } },
+      { inject: ['slots', ''], default: { inject: ['slots', 123] } },
+    );
+    expect(malformedClientInject).toHaveLength(2);
+    expect(malformedClientInject[0]).toContain('non-empty string array');
+    expect(malformedClientInject[1]).toContain('non-empty string array');
   });
 });
 

@@ -29,6 +29,9 @@ afterEach(() => {
   for (const el of document.head.querySelectorAll(`style[${DU_STYLE_ATTRIBUTE}]`)) {
     el.remove();
   }
+  for (const baseEl of document.head.querySelectorAll('base')) {
+    baseEl.remove();
+  }
 });
 
 describe('DSH dual slot registration & styles isolation', () => {
@@ -149,6 +152,128 @@ describe('DSH dual slot registration & styles isolation', () => {
     expect(resolveDefaultApiBasePath('http://localhost:3000/', 'http://localhost:3000')).toBe(
       '/dsh-update-helper/api',
     );
+  });
+
+  it('prevents SPA deep-route 404 when no <base href> exists while honoring explicit <base href="/app/"> (P0-2)', () => {
+    // 1. Deep SPA route on http:// with NO <base href> element -> root-relative /dsh-update-helper/api
+    const baseUriSpy = vi
+      .spyOn(document, 'baseURI', 'get')
+      .mockReturnValue('http://127.0.0.1:3000/settings/dsh-update-helper');
+    expect(document.querySelector('base[href]')).toBeNull();
+    expect(resolveDefaultApiBasePath()).toBe('/dsh-update-helper/api');
+
+    // 2. Deep Electron route dsh-app://desktop/settings/dsh-update-helper with NO <base href> -> origin-rooted
+    baseUriSpy.mockReturnValue('dsh-app://desktop/settings/dsh-update-helper');
+    expect(resolveDefaultApiBasePath()).toBe('dsh-app://desktop/dsh-update-helper/api');
+
+    baseUriSpy.mockReturnValue('app://dsh-client/settings/dsh-update-helper');
+    expect(resolveDefaultApiBasePath()).toBe('app://dsh-client/dsh-update-helper/api');
+
+    baseUriSpy.mockRestore();
+
+    // 3. Page WITH explicit <base href="/app/"> inherits /app/ subpath cleanly
+    const baseEl = document.createElement('base');
+    baseEl.setAttribute('href', '/app/');
+    document.head.appendChild(baseEl);
+    try {
+      const expected = new URL('/app/dsh-update-helper/api', document.baseURI)
+        .toString()
+        .replace(/\/+$/, '');
+      expect(resolveDefaultApiBasePath()).toBe(expected);
+      expect(resolveDefaultApiBasePath()).toMatch(/^https?:\/\/.+\/app\/dsh-update-helper\/api$/);
+    } finally {
+      baseEl.remove();
+    }
+  });
+
+  it('binds client dispose to ctx.effect / ctx.on("dispose") and guards delayed slots.inject callbacks against ghost registrations (P1-5)', () => {
+    // Part 1: Cordis v4 ctx.effect hot-reload unload
+    const registeredViaEffect: string[] = [];
+    const disposedViaEffect: string[] = [];
+    const delayedFactories: Array<() => unknown> = [];
+    const effectCleanups: Array<() => void> = [];
+
+    const effectCtx: DshHostContextLike = {
+      inject: vi.fn(),
+      effect: vi.fn((cb: () => (() => void) | undefined) => {
+        const cleanupFn = cb();
+        if (typeof cleanupFn === 'function') {
+          effectCleanups.push(cleanupFn);
+        }
+        return () => undefined;
+      }),
+      slots: {
+        register(options) {
+          registeredViaEffect.push(options.name);
+          return () => disposedViaEffect.push(options.name);
+        },
+        inject(_slotName, factory) {
+          const fn = factory as () => unknown;
+          delayedFactories.push(fn);
+          return fn();
+        },
+      },
+    };
+
+    apply(effectCtx);
+    expect(effectCtx.effect).toHaveBeenCalledTimes(1);
+    expect(registeredViaEffect).toEqual(['settings.section', 'tool.call.toolview']);
+    expect(delayedFactories).toHaveLength(2);
+
+    // Trigger hot-reload unload via ctx.effect cleanup
+    for (const cleanupFn of effectCleanups) {
+      cleanupFn();
+    }
+    expect(disposedViaEffect).toEqual(['settings.section', 'tool.call.toolview']);
+
+    // Replaying delayed slots.inject factories after unload must return undefined and never register
+    for (const factory of delayedFactories) {
+      expect(factory()).toBeUndefined();
+    }
+    expect(registeredViaEffect).toEqual(['settings.section', 'tool.call.toolview']);
+
+    // Part 2: Fallback to ctx.on('dispose', ..., { prepend: false }) when ctx.effect is absent
+    const registeredViaOn: string[] = [];
+    const disposedViaOn: string[] = [];
+    const delayedOnFactories: Array<() => unknown> = [];
+    const onCalls: Array<{
+      event: string;
+      listener: (...args: unknown[]) => unknown;
+      options: unknown;
+    }> = [];
+
+    const onCtx: DshHostContextLike = {
+      inject: vi.fn(),
+      on: vi.fn((event, listener, options) => {
+        onCalls.push({ event, listener, options });
+        return () => undefined;
+      }),
+      slots: {
+        register(options) {
+          registeredViaOn.push(options.name);
+          return () => disposedViaOn.push(options.name);
+        },
+        inject(_slotName, factory) {
+          const fn = factory as () => unknown;
+          delayedOnFactories.push(fn);
+          return fn();
+        },
+      },
+    };
+
+    apply(onCtx);
+    expect(onCalls).toHaveLength(1);
+    expect(onCalls[0]?.event).toBe('dispose');
+    expect(onCalls[0]?.options).toEqual({ prepend: false });
+    expect(typeof onCalls[0]?.options).toBe('object');
+    expect(registeredViaOn).toEqual(['settings.section', 'tool.call.toolview']);
+
+    onCalls[0]?.listener();
+    expect(disposedViaOn).toEqual(['settings.section', 'tool.call.toolview']);
+    for (const factory of delayedOnFactories) {
+      expect(factory()).toBeUndefined();
+    }
+    expect(registeredViaOn).toEqual(['settings.section', 'tool.call.toolview']);
   });
 
   it('prevents stale hot-reload cleanup from clobbering newer host settings opener', () => {

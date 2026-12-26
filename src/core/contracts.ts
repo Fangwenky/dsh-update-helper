@@ -342,9 +342,14 @@ export interface DshNodeHttpRequestLike {
   readonly method?: string;
   readonly url?: string;
   readonly headers: Readonly<Record<string, string | string[] | undefined>>;
+  readonly readableEnded?: boolean;
+  readonly complete?: boolean;
+  readonly readableLength?: number;
   on?(event: string, listener: (...args: unknown[]) => void): unknown;
+  once?(event: string, listener: (...args: unknown[]) => void): unknown;
   off?(event: string, listener: (...args: unknown[]) => void): unknown;
   removeListener?(event: string, listener: (...args: unknown[]) => void): unknown;
+  pause?(): unknown;
   resume?(): unknown;
   destroy?(error?: Error): unknown;
 }
@@ -352,6 +357,7 @@ export interface DshNodeHttpRequestLike {
 export interface DshNodeHttpResponseLike {
   readonly headersSent?: boolean;
   readonly writableEnded?: boolean;
+  readonly destroyed?: boolean;
   statusCode?: number;
   setHeader?(name: string, value: string | number | readonly string[]): unknown;
   writeHead?(statusCode: number, headers?: Readonly<Record<string, string | string[]>>): unknown;
@@ -388,6 +394,11 @@ export interface DshConnectionRejectionLike {
   readonly reason?: string;
 }
 
+export interface DshConnectionAdmitResultLike extends DshConnectionRejectionLike {
+  readonly ok?: boolean;
+  readonly admitted?: boolean;
+}
+
 export interface DshConnectionLike {
   readonly requestRejection?:
     | DshConnectionRejectionLike
@@ -404,6 +415,15 @@ export interface DshConnectionLike {
         | null
         | undefined
         | Promise<DshConnectionRejectionLike | string | boolean | null | undefined>);
+  readonly admit?: (
+    req: DshNodeHttpRequestLike,
+    peer?: unknown,
+  ) =>
+    | boolean
+    | DshConnectionAdmitResultLike
+    | null
+    | undefined
+    | Promise<boolean | DshConnectionAdmitResultLike | null | undefined>;
 }
 
 export interface DshToolParameterDefinition {

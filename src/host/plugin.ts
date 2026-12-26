@@ -423,9 +423,13 @@ export function apply(
     runtimeState.clear();
   };
 
-  // Subscribe to host dispose event strictly using EventOptions object (never boolean 3rd arg).
+  // Subscribe to host dispose event strictly using EventOptions object (never boolean 3rd arg),
+  // falling back to Cordis v4 ctx.effect when ctx.on is absent.
   if (typeof ctx.on === 'function') {
     const offDispose = ctx.on('dispose', dispose, DEFAULT_EVENT_OPTIONS);
+    trackDisposable(offDispose);
+  } else if (typeof ctx.effect === 'function') {
+    const offDispose = ctx.effect(() => dispose);
     trackDisposable(offDispose);
   }
 

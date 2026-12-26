@@ -15,7 +15,7 @@ import {
   toSafeHttpsUrl,
 } from './api.js';
 import { DashboardView } from './components/DashboardView.js';
-import { PreflightToolCard } from './components/PreflightToolCard.js';
+import { PreflightToolCard, type PreflightToolCardProps } from './components/PreflightToolCard.js';
 import { PreflightView } from './components/PreflightView.js';
 import { SnapshotDrawer } from './components/SnapshotDrawer.js';
 import { UpgradeProgressView } from './components/UpgradeProgressView.js';
@@ -86,6 +86,16 @@ export function apply(ctx: DshHostContextLike): () => void {
     }
   };
 
+  const dispose = (): void => {
+    if (disposed) {
+      return;
+    }
+    disposed = true;
+    cleanupHostOpener();
+    clearPendingNavigationIntent();
+    rollbackDisposables();
+  };
+
   const registerSlots = (slots: DshSlotsLike): void => {
     if (disposed || slotsRegistered) {
       return;
@@ -96,8 +106,11 @@ export function apply(ctx: DshHostContextLike): () => void {
       if (typeof slots.register === 'function') {
         const registerSlot = slots.register.bind(slots);
 
-        const settingsHandle = slots.inject('settings.section', () =>
-          registerSlot(
+        const settingsHandle = slots.inject('settings.section', () => {
+          if (disposed) {
+            return undefined;
+          }
+          return registerSlot(
             {
               name: 'settings.section',
               id: DSH_SLOT_IDS.SETTINGS_SECTION_ID,
@@ -107,20 +120,23 @@ export function apply(ctx: DshHostContextLike): () => void {
               registrant: DSH_SLOT_IDS.REGISTRANT,
             },
             () => React.createElement(SettingsPanel),
-          ),
-        );
+          );
+        });
         disposables.push(settingsHandle);
 
-        const toolHandle = slots.inject('tool.call.toolview', () =>
-          registerSlot(
+        const toolHandle = slots.inject('tool.call.toolview', () => {
+          if (disposed) {
+            return undefined;
+          }
+          return registerSlot(
             {
               name: 'tool.call.toolview',
               key: DSH_SLOT_IDS.TOOLVIEW_KEY,
               registrant: DSH_SLOT_IDS.REGISTRANT,
             },
-            PreflightToolCard,
-          ),
-        );
+            (props: PreflightToolCardProps) => React.createElement(PreflightToolCard, props),
+          );
+        });
         disposables.push(toolHandle);
       } else {
         const settingsHandle = slots.inject('settings.section', {
@@ -170,21 +186,24 @@ export function apply(ctx: DshHostContextLike): () => void {
         disposables.push(injectHandle);
       }
     }
+    if (typeof ctx.effect === 'function') {
+      const effectHandle = ctx.effect(() => dispose);
+      if (effectHandle !== undefined) {
+        disposables.push(effectHandle);
+      }
+    } else if (typeof ctx.on === 'function') {
+      const offDispose = ctx.on('dispose', dispose, { prepend: false });
+      if (offDispose !== undefined) {
+        disposables.push(offDispose);
+      }
+    }
   } catch (err) {
     console.error('[dsh-update-helper] client apply failed:', err);
     rollbackDisposables();
     cleanupHostOpener();
   }
 
-  return () => {
-    if (disposed) {
-      return;
-    }
-    disposed = true;
-    cleanupHostOpener();
-    clearPendingNavigationIntent();
-    rollbackDisposables();
-  };
+  return dispose;
 }
 
 export {

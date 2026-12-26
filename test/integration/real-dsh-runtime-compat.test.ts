@@ -750,31 +750,30 @@ describe('Real DSH Runtime Compatibility Suite (Cordis v4 inject, webServer, too
       registrant: DSH_SLOT_IDS.REGISTRANT,
     });
 
-    const ToolViewComponent = toolviewEntry?.render as React.ComponentType<Record<string, unknown>>;
-
-    // 4a. Real DSH ToolCallOwnerProps with phase: 'preparing' -> lightweight scanning state
-    const { rerender } = render(
-      React.createElement(ToolViewComponent, {
-        phase: 'preparing',
-        toolName: MODEL_TOOL_NAMES.PREFLIGHT,
-        callId: 'call-real-01',
-        block: {},
-      }),
-    );
+    // 4a. Invoke toolviewEntry.render(props) directly as a plain function (real DSH runtime contract,
+    // NOT JSX <Comp />) to prove React.createElement wrapping prevents React Hooks violation crashes.
+    const preparingElement = toolviewEntry?.render({
+      phase: 'preparing',
+      toolName: MODEL_TOOL_NAMES.PREFLIGHT,
+      callId: 'call-real-01',
+      block: {},
+    });
+    expect(React.isValidElement(preparingElement)).toBe(true);
+    const { rerender } = render(preparingElement as React.ReactElement);
     expect(screen.getByText('正在运行安全体检')).toBeTruthy();
     expect(screen.queryByText(/暂未返回结构化结果/)).toBeNull();
 
     // 4b. Real DSH ToolCallOwnerProps with phase: 'result' & block.content from output.render
-    rerender(
-      React.createElement(ToolViewComponent, {
-        phase: 'result',
-        toolName: MODEL_TOOL_NAMES.PREFLIGHT,
-        callId: 'call-real-01',
-        block: {
-          content: renderedBlocks,
-        },
-      }),
-    );
+    const resultElement = toolviewEntry?.render({
+      phase: 'result',
+      toolName: MODEL_TOOL_NAMES.PREFLIGHT,
+      callId: 'call-real-01',
+      block: {
+        content: renderedBlocks,
+      },
+    });
+    expect(React.isValidElement(resultElement)).toBe(true);
+    rerender(resultElement as React.ReactElement);
     expect(screen.getByText('安全更新体检摘要')).toBeTruthy();
     expect(screen.getAllByText(/v0\.3\.5 → v0\.4\.0-alpha\.1/).length).toBeGreaterThan(0);
     expect(screen.getByText(/plugin-conflicting/)).toBeTruthy();

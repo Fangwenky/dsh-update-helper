@@ -344,4 +344,39 @@ describe('Cordis Host plugin (soft dependencies, cross-version compat & teardown
     // Idempotent: second dispose does not re-invoke already disposed route
     expect(disposedPrefixRoutes).toEqual([1]);
   });
+
+  it('falls back to root ctx.effect(() => dispose) when root ctx.on is absent (P2-4)', () => {
+    const disposedRoutes: string[] = [];
+    const disposedTools: string[] = [];
+    const rootEffectCleanups: Array<() => void> = [];
+
+    const rootCtx: DshHostContextLike = {
+      webserver: {
+        registerRoute(route: DshWebRouteDefinition) {
+          return () => disposedRoutes.push(`${route.method} ${route.path}`);
+        },
+      },
+      tools: {
+        registerTool(tool: DshModelToolDefinition) {
+          return () => disposedTools.push(tool.name);
+        },
+      },
+      inject: vi.fn(() => () => undefined),
+      effect: vi.fn((cb: () => (() => void) | undefined) => {
+        const cleanup = cb();
+        if (typeof cleanup === 'function') {
+          rootEffectCleanups.push(cleanup);
+        }
+        return () => undefined;
+      }),
+    };
+
+    apply(rootCtx, { services: { preflight: undefined, tx: undefined } });
+    expect(rootCtx.effect).toHaveBeenCalledTimes(1);
+    expect(rootEffectCleanups).toHaveLength(1);
+
+    rootEffectCleanups[0]?.();
+    expect(disposedRoutes).toHaveLength(11);
+    expect(disposedTools).toHaveLength(6);
+  });
 });

@@ -288,15 +288,20 @@ export function validateCordisInjectContracts(hostModule, clientModule) {
   if (!clientModule || typeof clientModule !== 'object') {
     injectErrors.push('lib/client.js did not evaluate to a valid module object');
   } else {
-    if (!Array.isArray(clientModule.inject) || !clientModule.inject.includes('slots')) {
+    const isValidClientInject = (value) =>
+      Array.isArray(value) &&
+      value.includes('slots') &&
+      value.every((entry) => typeof entry === 'string' && entry.length > 0);
+
+    if (!isValidClientInject(clientModule.inject)) {
       injectErrors.push(
-        `lib/client.js export 'inject' MUST be an array containing 'slots' (never { optional: [...] }), got: ${JSON.stringify(clientModule.inject)}`,
+        `lib/client.js export 'inject' MUST be a non-empty string array containing 'slots' (never { optional: [...] }), got: ${JSON.stringify(clientModule.inject)}`,
       );
     }
     const defaultClientInject = clientModule.default?.inject;
-    if (!Array.isArray(defaultClientInject) || !defaultClientInject.includes('slots')) {
+    if (!isValidClientInject(defaultClientInject)) {
       injectErrors.push(
-        `lib/client.js default.inject MUST be an array containing 'slots', got: ${JSON.stringify(defaultClientInject)}`,
+        `lib/client.js default.inject MUST be a non-empty string array containing 'slots', got: ${JSON.stringify(defaultClientInject)}`,
       );
     }
   }

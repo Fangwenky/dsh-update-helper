@@ -115,12 +115,19 @@ function normalizeError(error: unknown, fallbackStatus = 0): UpdateHelperApiErro
 const SUPPORTED_BASE_URI_PROTOCOLS = new Set(['http:', 'https:', 'dsh-app:', 'app:']);
 
 /**
- * Resolves the default API base path against `document.baseURI` for subpath-hosted DSH Web
- * and custom-protocol Electron (`dsh-app://`, `app://`) deployments, while falling back cleanly
- * to `/dsh-update-helper/api` for `about:blank`, non-hierarchical URIs, missing DOM, or
- * root-mounted same-origin pages.
+ * Resolves the default API base path for subpath-hosted DSH Web (when an explicit `<base href>`
+ * or `baseUri` argument is present) and custom-protocol Electron (`dsh-app://`, `app://`)
+ * deployments, while keeping root-relative `/dsh-update-helper/api` on SPA deep routes without
+ * `<base href>`, `about:blank`, non-hierarchical URIs, or missing DOM.
  */
 export function resolveDefaultApiBasePath(baseUri?: string, locationOrigin?: string): string {
+  const hasExplicitBaseUri = baseUri !== undefined;
+  const hasDocumentBaseElement =
+    !hasExplicitBaseUri &&
+    typeof document !== 'undefined' &&
+    typeof document.querySelector === 'function' &&
+    document.querySelector('base[href]') !== null;
+
   const rawBaseUri =
     baseUri ??
     (typeof document !== 'undefined' && typeof document.baseURI === 'string'
@@ -140,6 +147,19 @@ export function resolveDefaultApiBasePath(baseUri?: string, locationOrigin?: str
   const protocol = baseParsed.protocol.toLowerCase();
   if (!SUPPORTED_BASE_URI_PROTOCOLS.has(protocol) || !baseParsed.host) {
     return API_BASE_PATH;
+  }
+
+  // Without an explicit caller `baseUri` or a DOM `<base href>` element, never inherit SPA deep
+  // route path segments (e.g. `/settings/dsh-update-helper` -> `/settings/dsh-update-helper/api`).
+  if (!hasExplicitBaseUri && !hasDocumentBaseElement) {
+    if (protocol === 'http:' || protocol === 'https:') {
+      return API_BASE_PATH;
+    }
+    try {
+      return new URL(API_BASE_PATH, baseParsed).toString().replace(/\/+$/, '');
+    } catch {
+      return API_BASE_PATH;
+    }
   }
 
   let resolved: URL;

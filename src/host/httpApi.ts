@@ -431,6 +431,26 @@ function isBuiltInElectronOrigin(rawValue: string): boolean {
   return lower.startsWith('dsh-app://') || lower.startsWith('app://');
 }
 
+function isLoopbackHostHeader(hostHeader: string | undefined): boolean {
+  if (!hostHeader) {
+    return false;
+  }
+  const trimmed = hostHeader.trim().toLowerCase();
+  if (trimmed === '::1') {
+    return true;
+  }
+  const normalizedHost = normalizeHostForProtocol(trimmed, 'http:');
+  if (!normalizedHost) {
+    return false;
+  }
+  try {
+    const hostname = new URL(`http://${normalizedHost}`).hostname.toLowerCase();
+    return LOOPBACK_HOSTNAMES.has(hostname);
+  } catch {
+    return false;
+  }
+}
+
 function matchesHostHeader(parsed: ParsedOrigin, hostHeader: string | undefined): boolean {
   if (!parsed.isHttp || !hostHeader) {
     return false;
@@ -536,12 +556,15 @@ export function assertSameOriginRequest(
     );
   }
 
+  const isLoopbackDeployment = isLoopbackHostHeader(hostHeader);
+
   let matchedExplicitAllowedOrigin = false;
   let verifiedOriginOrReferer = false;
 
   if (originHeader !== undefined) {
     const parsedOrigin = parseOriginHeader(originHeader, {
-      allowCustomProtocol: hasAllowedOrigins || isBuiltInElectronOrigin(originHeader),
+      allowCustomProtocol:
+        hasAllowedOrigins || (isLoopbackDeployment && isBuiltInElectronOrigin(originHeader)),
     });
     if (!parsedOrigin) {
       throw new HttpApiError(
@@ -552,7 +575,7 @@ export function assertSameOriginRequest(
     }
     if (
       normalizedAllowed.has(parsedOrigin.origin) ||
-      ELECTRON_APP_PROTOCOLS.has(parsedOrigin.protocol)
+      (isLoopbackDeployment && ELECTRON_APP_PROTOCOLS.has(parsedOrigin.protocol))
     ) {
       matchedExplicitAllowedOrigin = true;
       verifiedOriginOrReferer = true;
@@ -571,7 +594,8 @@ export function assertSameOriginRequest(
     }
   } else if (refererHeader !== undefined) {
     const parsedReferer = parseRefererOrigin(refererHeader, {
-      allowCustomProtocol: hasAllowedOrigins || isBuiltInElectronOrigin(refererHeader),
+      allowCustomProtocol:
+        hasAllowedOrigins || (isLoopbackDeployment && isBuiltInElectronOrigin(refererHeader)),
     });
     if (!parsedReferer) {
       throw new HttpApiError(
@@ -582,7 +606,7 @@ export function assertSameOriginRequest(
     }
     if (
       normalizedAllowed.has(parsedReferer.origin) ||
-      ELECTRON_APP_PROTOCOLS.has(parsedReferer.protocol)
+      (isLoopbackDeployment && ELECTRON_APP_PROTOCOLS.has(parsedReferer.protocol))
     ) {
       matchedExplicitAllowedOrigin = true;
       verifiedOriginOrReferer = true;
@@ -954,7 +978,7 @@ function parsePlanActions(value: unknown): readonly UpgradePlanPluginAction[] {
 }
 
 function getQueryParam(req: DshHttpRequestLike, key: string): string | undefined {
-  if (req.query && key in req.query) {
+  if (req.query && Object.prototype.hasOwnProperty.call(req.query, key)) {
     const raw = req.query[key];
     if (Array.isArray(raw)) {
       throw new HttpApiError(400, 'INVALID_REQUEST', `Duplicate query parameter: ${key}`);
@@ -1644,31 +1668,7 @@ function resolveHostConnection(
   return null;
 }
 
-async function evaluateConnectionRejection(
-  hostContext: DshHostContextLike | undefined,
-  nodeReq: DshNodeHttpRequestLike,
-  peer: unknown,
-): Promise<DshHttpResponseLike | null> {
-  const connection = resolveHostConnection(hostContext);
-  if (
-    !connection ||
-    connection.requestRejection === undefined ||
-    connection.requestRejection === null
-  ) {
-    return null;
-  }
-
-  let rejection: unknown = connection.requestRejection;
-  if (typeof rejection === 'function') {
-    rejection = await (
-      rejection as (req: DshNodeHttpRequestLike, peer?: unknown) => unknown | Promise<unknown>
-    )(nodeReq, peer);
-  }
-
-  if (rejection === null || rejection === undefined || rejection === false) {
-    return null;
-  }
-
+function formatConnectionRejection(rejection: unknown): DshHttpResponseLike {
   if (typeof rejection === 'string') {
     return jsonError(
       403,
@@ -1677,7 +1677,7 @@ async function evaluateConnectionRejection(
     );
   }
 
-  if (typeof rejection === 'object') {
+  if (typeof rejection === 'object' && rejection !== null) {
     const detail = rejection as DshConnectionRejectionLike;
     const rawStatus =
       typeof detail.status === 'number'
@@ -1697,19 +1697,76 @@ async function evaluateConnectionRejection(
         : typeof detail.reason === 'string' && detail.reason.trim().length > 0
           ? detail.reason
           : 'Request rejected by host connection policy.';
-    return jsonError(status, code, sanitizeErrorMessage(rawMsg));
+    return jsonError(
+      status,
+      code,
+      sanitizeErrorMessage(rawMsg) || 'Request rejected by host connection policy.',
+    );
   }
 
   return jsonError(403, 'CONNECTION_REJECTED', 'Request rejected by host connection policy.');
 }
 
-function parseQueryRecord(rawSearch: string): Record<string, string | string[]> {
-  const query: Record<string, string | string[]> = {};
+async function evaluateConnectionRejection(
+  hostContext: DshHostContextLike | undefined,
+  nodeReq: DshNodeHttpRequestLike,
+  peer: unknown,
+): Promise<DshHttpResponseLike | null> {
+  const connection = resolveHostConnection(hostContext);
+  if (!connection) {
+    return null;
+  }
+
+  if (connection.requestRejection !== undefined && connection.requestRejection !== null) {
+    let rejection: unknown = connection.requestRejection;
+    if (typeof rejection === 'function') {
+      rejection = await (
+        rejection as (
+          this: DshConnectionLike,
+          req: DshNodeHttpRequestLike,
+          peer?: unknown,
+        ) => unknown | Promise<unknown>
+      ).call(connection, nodeReq, peer);
+    }
+
+    if (rejection !== null && rejection !== undefined && rejection !== false) {
+      return formatConnectionRejection(rejection);
+    }
+  }
+
+  if (typeof connection.admit === 'function') {
+    const admitResult: unknown = await (
+      connection.admit as (
+        this: DshConnectionLike,
+        req: DshNodeHttpRequestLike,
+        peer?: unknown,
+      ) => unknown | Promise<unknown>
+    ).call(connection, nodeReq, peer);
+
+    if (admitResult === false) {
+      return jsonError(403, 'CONNECTION_REJECTED', 'Request rejected by host connection policy.');
+    }
+    if (typeof admitResult === 'object' && admitResult !== null) {
+      const outcome = admitResult as { readonly ok?: unknown; readonly admitted?: unknown };
+      if (outcome.ok === false || outcome.admitted === false) {
+        return formatConnectionRejection(admitResult);
+      }
+    }
+  }
+
+  return null;
+}
+
+export function parseQueryRecord(rawSearch: string): Record<string, string | string[]> {
+  const query = Object.create(null) as Record<string, string | string[]>;
   if (!rawSearch) {
     return query;
   }
   const params = new URLSearchParams(rawSearch);
   for (const [key, value] of params.entries()) {
+    if (PROTOTYPE_POLLUTION_KEYS.has(key)) {
+      continue;
+    }
     const existing = query[key];
     if (existing === undefined) {
       query[key] = value;
@@ -1750,6 +1807,8 @@ function normalizeIncomingPathname(rawUrl: string | undefined): {
   let normalizedPath: string;
   if (pathnamePart === API_BASE_PATH || pathnamePart.startsWith(`${API_BASE_PATH}/`)) {
     normalizedPath = pathnamePart;
+  } else if (pathnamePart.startsWith(API_BASE_PATH)) {
+    normalizedPath = pathnamePart;
   } else if (pathnamePart === '' || pathnamePart === '/') {
     normalizedPath = API_BASE_PATH;
   } else if (pathnamePart.startsWith('/')) {
@@ -1781,6 +1840,8 @@ function detachStreamListener(
   }
 }
 
+const noopStreamErrorListener = (): void => undefined;
+
 function readNodeHttpBody(
   req: DshNodeHttpRequestLike,
   maxBytes: number,
@@ -1788,6 +1849,10 @@ function readNodeHttpBody(
 ): Promise<Buffer | undefined> {
   const method = (req.method || 'GET').toUpperCase();
   if (method === 'GET' || method === 'HEAD' || typeof req.on !== 'function') {
+    return Promise.resolve(undefined);
+  }
+  const hasBufferedReadableData = typeof req.readableLength === 'number' && req.readableLength > 0;
+  if (req.readableEnded || (req.complete && !hasBufferedReadableData)) {
     return Promise.resolve(undefined);
   }
 
@@ -1811,6 +1876,21 @@ function readNodeHttpBody(
       }
       settled = true;
       cleanup();
+      if (error.status === 413 || error.status === 408) {
+        try {
+          req.pause?.();
+        } catch {
+          // Ignore pause errors on closed or half-closed request streams.
+        }
+        if (typeof req.once === 'function') {
+          req.once('error', noopStreamErrorListener);
+        } else if (typeof req.on === 'function') {
+          const silentOnce = (): void => {
+            detachStreamListener(req, 'error', silentOnce);
+          };
+          req.on('error', silentOnce);
+        }
+      }
       reject(error);
     };
 
@@ -1878,13 +1958,14 @@ function writeNodeHttpJsonResponse(
   res: DshNodeHttpResponseLike,
   response: DshHttpResponseLike,
 ): void {
-  if (res.writableEnded || res.headersSent) {
+  if (res.writableEnded || res.headersSent || res.destroyed) {
     return;
   }
   const status = response.status ?? 200;
   const headers: Record<string, string> = {
     ...JSON_SECURITY_HEADERS,
     ...(response.headers ?? {}),
+    ...(status === 413 || status === 408 ? { connection: 'close' } : {}),
   };
   const serialized = response.body !== undefined ? JSON.stringify(response.body) : '';
 
