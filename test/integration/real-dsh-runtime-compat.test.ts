@@ -473,6 +473,33 @@ describe('Real DSH Runtime Compatibility Suite (Cordis v4 inject, webServer, too
     });
     expect(electronRes.status).toBe(200);
 
+    // 2d-bis. Real Electron `forwardWebRequest` loopback POST with stripped `origin`, `referer`, and `sec-fetch-site` + admitted `peer` -> 200
+    const electronStrippedProxyRes = await sendLoopbackHttpRequest({
+      port,
+      method: 'POST',
+      path: '/dsh-update-helper/api/preflight',
+      headers: {
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ targetDshVersion: '0.4.0-alpha.1', profile: 'web' }),
+    });
+    expect(electronStrippedProxyRes.status).toBe(200);
+
+    // Stripped POST with simple CSRF `text/plain` content-type MUST STILL be rejected with 403!
+    const electronSimpleCsrfRes = await sendLoopbackHttpRequest({
+      port,
+      method: 'POST',
+      path: '/dsh-update-helper/api/preflight',
+      headers: {
+        'content-type': 'text/plain',
+      },
+      body: JSON.stringify({ targetDshVersion: '0.4.0-alpha.1', profile: 'web' }),
+    });
+    expect(electronSimpleCsrfRes.status).toBe(403);
+    expect((electronSimpleCsrfRes.json as { error: { code: string } }).error.code).toBe(
+      'CROSS_ORIGIN_FORBIDDEN',
+    );
+
     // 2e. Cross-origin Origin: https://evil.example -> 403 CROSS_ORIGIN_FORBIDDEN
     const crossOriginRes = await sendLoopbackHttpRequest({
       port,
@@ -959,8 +986,12 @@ describe('Cordis v4 Strict Proxy Regression Suite (DSH 0.3.0-rc.5 parity)', () =
         },
       ]),
     };
+    const admitSpy = vi.fn(() => {
+      throw new Error('cannot get property "connection.authentication" without inject');
+    });
     let activeConnection: DshConnectionLike | undefined = {
       requestRejection: null,
+      admit: admitSpy,
     };
 
     const availableServices: Record<string, unknown> = {
@@ -1037,6 +1068,32 @@ describe('Cordis v4 Strict Proxy Regression Suite (DSH 0.3.0-rc.5 parity)', () =
     expect(registeredRoutes).toHaveLength(1);
     expect(registeredTools).toHaveLength(6);
 
+    // 1a. Verify without-peer invocation when `connection.admit` throws Cordis missing-inject error -> 200 (never 500)
+    let noPeerStatus = 0;
+    await registeredRoutes[0]?.handler(
+      {
+        method: 'GET',
+        url: '/dsh-update-helper/api/status?profile=web',
+        headers: {
+          host: `127.0.0.1:${port}`,
+          origin: `http://127.0.0.1:${port}`,
+          'sec-fetch-site': 'same-origin',
+        },
+      },
+      {
+        writeHead(code) {
+          noPeerStatus = code;
+        },
+        end() {
+          return undefined;
+        },
+      },
+      undefined,
+    );
+    expect(noPeerStatus).toBe(200);
+    expect(admitSpy).toHaveBeenCalledTimes(1);
+    admitSpy.mockClear();
+
     const statusRes = await sendLoopbackHttpRequest({
       port,
       method: 'GET',
@@ -1048,6 +1105,23 @@ describe('Cordis v4 Strict Proxy Regression Suite (DSH 0.3.0-rc.5 parity)', () =
     });
     expect(statusRes.status).toBe(200);
     expect(pluginInventory.listPlugins).toHaveBeenCalled();
+    // Real webServer passes `peer` after authenticating -> connection.admit MUST NOT be re-called!
+    expect(admitSpy).not.toHaveBeenCalled();
+
+    // Even when `connection.admit()` would throw Cordis v4 missing-inject error, POST /preflight -> 200
+    const preflightWithCrashingAdmitRes = await sendLoopbackHttpRequest({
+      port,
+      method: 'POST',
+      path: '/dsh-update-helper/api/preflight',
+      headers: {
+        origin: `http://127.0.0.1:${port}`,
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ targetDshVersion: '0.4.0-alpha.1', profile: 'web' }),
+    });
+    expect(preflightWithCrashingAdmitRes.status).toBe(200);
+    expect(admitSpy).not.toHaveBeenCalled();
 
     // Even when optional `connection` is absent (ctx.get('connection') === undefined),
     // resolveHostConnection must NEVER fall through to direct hostContext['connection']!

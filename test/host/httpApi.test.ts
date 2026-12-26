@@ -26,6 +26,7 @@ import {
   MAX_BODY_BYTES,
   MAX_JSON_DEPTH,
   MAX_JSON_NODES,
+  assertSameOriginRequest,
   buildUpgradeTargetInfo,
   createHostHttpRoutes,
   createHostRuntimeState,
@@ -1170,7 +1171,7 @@ describe('Host HTTP API routes & auth contract', () => {
       { preflight, tx, hostContext },
     );
 
-    const invoke = async (url = `${API_ROUTES.STATUS}?profile=web`) => {
+    const invoke = async (url = `${API_ROUTES.STATUS}?profile=web`, peer?: unknown) => {
       let status = 0;
       let rawBody = '';
       const headers: Record<string, string> = {};
@@ -1196,7 +1197,7 @@ describe('Host HTTP API routes & auth contract', () => {
           'sec-fetch-site': 'same-origin',
         },
       };
-      await capturedHandler?.(req, res, { id: 'peer-1' });
+      await capturedHandler?.(req, res, peer);
       return {
         status,
         headers,
@@ -1204,16 +1205,20 @@ describe('Host HTTP API routes & auth contract', () => {
       };
     };
 
-    // 1. Bound requestRejection rejects with 429 RATE_LIMITED (not 500 TypeError)
-    const r1 = await invoke();
+    // 1. Bound requestRejection rejects with 429 RATE_LIMITED (even when peer is already supplied)
+    const r1 = await invoke(`${API_ROUTES.STATUS}?profile=web`, { id: 'peer-1' });
     expect(r1.status).toBe(429);
     expect((r1.body?.error as { code: string }).code).toBe('RATE_LIMITED');
 
-    // 2. Bound admit returning false -> 403 CONNECTION_REJECTED
+    // 2. Bound admit returning false (when peer is omitted) -> 403 CONNECTION_REJECTED
     connection.policy = 'admit-false';
     const r2 = await invoke();
     expect(r2.status).toBe(403);
     expect((r2.body?.error as { code: string }).code).toBe('CONNECTION_REJECTED');
+
+    // 2b. When webServer already admitted request and passed `peer`, admit is skipped -> 200 OK
+    const r2Admitted = await invoke(`${API_ROUTES.STATUS}?profile=web`, { id: 'peer-1' });
+    expect(r2Admitted.status).toBe(200);
 
     // 3. Bound admit returning { ok: false, status: 401, code: 'TOKEN_EXPIRED' } -> 401
     connection.policy = 'admit-ok-false';
@@ -1655,6 +1660,426 @@ describe('Host HTTP API routes & auth contract', () => {
     expect((crossOriginOptions.body?.error as { code: string }).code).toBe(
       'CROSS_ORIGIN_FORBIDDEN',
     );
+
+    teardown();
+  });
+
+  it('skips connection.admit when peer is supplied and safely catches Cordis v4 missing-inject errors without HTTP 500', async () => {
+    const { preflight, tx } = createMockServices();
+    const logger = {
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+      debug: vi.fn(),
+    };
+
+    const admitSpy = vi.fn(() => {
+      throw new Error('cannot get property "connection.authentication" without inject');
+    });
+    const requestRejectionSpy = vi.fn(() => {
+      throw new Error('cannot get property "connection.authentication" without inject');
+    });
+
+    const crashingConnection: DshConnectionLike = {
+      admit: admitSpy,
+    };
+
+    let capturedHandler: DshWebServerPrefixRouteDefinition['handler'] | undefined;
+    const teardown = registerHostHttpApi(
+      {
+        register(route) {
+          capturedHandler = route.handler;
+          return () => undefined;
+        },
+      },
+      {
+        preflight,
+        tx,
+        logger,
+        hostContext: {
+          inject: vi.fn(),
+          get: (key: string) => (key === 'connection' ? crashingConnection : undefined),
+        },
+      },
+    );
+
+    const callEndpoint = async (
+      method: 'GET' | 'POST',
+      url: string,
+      peer?: unknown,
+      body?: string,
+    ) => {
+      let status = 0;
+      let rawBody = '';
+      const emitter = new EventEmitter();
+      const req = Object.assign(emitter, {
+        method,
+        url,
+        readableEnded: body === undefined,
+        headers: {
+          host: '127.0.0.1:3000',
+          origin: 'http://127.0.0.1:3000',
+          'sec-fetch-site': 'same-origin',
+          'content-type': 'application/json',
+        },
+      }) as unknown as DshNodeHttpRequestLike;
+
+      const promise = capturedHandler?.(
+        req,
+        {
+          writeHead(code) {
+            status = code;
+          },
+          end(chunk) {
+            rawBody = chunk ? String(chunk) : '';
+          },
+        },
+        peer,
+      );
+
+      if (body !== undefined) {
+        await Promise.resolve();
+        emitter.emit('data', Buffer.from(body, 'utf8'));
+        emitter.emit('end');
+      }
+      await promise;
+      return { status, body: rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : null };
+    };
+
+    // 1. With peer provided (real DSH `auth: 'required'` webServer callback): admit() is NOT called
+    const getWithPeer = await callEndpoint('GET', `${API_ROUTES.STATUS}?profile=web`, {
+      remoteAddress: '127.0.0.1',
+    });
+    expect(getWithPeer.status).toBe(200);
+    expect(admitSpy).not.toHaveBeenCalled();
+
+    const postWithPeer = await callEndpoint(
+      'POST',
+      API_ROUTES.PREFLIGHT,
+      { remoteAddress: '127.0.0.1' },
+      JSON.stringify({ targetDshVersion: '0.4.0-alpha.1', profile: 'web' }),
+    );
+    expect(postWithPeer.status).toBe(200);
+    expect(admitSpy).not.toHaveBeenCalled();
+
+    // 2. Without peer provided: Cordis missing-inject error is safely caught/warned (never 500)
+    const getWithoutPeer = await callEndpoint('GET', `${API_ROUTES.STATUS}?profile=web`, undefined);
+    expect(getWithoutPeer.status).toBe(200);
+    expect(admitSpy).toHaveBeenCalledTimes(1);
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.stringContaining('missing Cordis inject'),
+      expect.stringContaining('connection.authentication'),
+    );
+
+    // 3. Cordis missing-inject error inside requestRejection is also safely caught/warned
+    let rejectionHandler: DshWebServerPrefixRouteDefinition['handler'] | undefined;
+    const teardownRej = registerHostHttpApi(
+      {
+        register(route) {
+          rejectionHandler = route.handler;
+          return () => undefined;
+        },
+      },
+      {
+        preflight,
+        tx,
+        logger,
+        hostContext: {
+          inject: vi.fn(),
+          get: (key: string) =>
+            key === 'connection' ? { requestRejection: requestRejectionSpy } : undefined,
+        },
+      },
+    );
+    let rejStatus = 0;
+    await rejectionHandler?.(
+      {
+        method: 'GET',
+        url: API_ROUTES.STATUS,
+        headers: {
+          host: '127.0.0.1:3000',
+          origin: 'http://127.0.0.1:3000',
+          'sec-fetch-site': 'same-origin',
+        },
+      },
+      {
+        writeHead(code) {
+          rejStatus = code;
+        },
+        end() {
+          return undefined;
+        },
+      },
+      { remoteAddress: '127.0.0.1' },
+    );
+    expect(rejStatus).toBe(200);
+    expect(requestRejectionSpy).toHaveBeenCalledTimes(1);
+
+    // 4. With peer === undefined and admit() returning false or { admitted: false }: still strictly 403
+    for (const rejectValue of [false, { admitted: false, reason: 'Unauthenticated peer' }]) {
+      let strictHandler: DshWebServerPrefixRouteDefinition['handler'] | undefined;
+      const teardownStrict = registerHostHttpApi(
+        {
+          register(route) {
+            strictHandler = route.handler;
+            return () => undefined;
+          },
+        },
+        {
+          preflight,
+          tx,
+          hostContext: {
+            inject: vi.fn(),
+            get: (key: string) => (key === 'connection' ? { admit: () => rejectValue } : undefined),
+          },
+        },
+      );
+      let strictStatus = 0;
+      await strictHandler?.(
+        {
+          method: 'GET',
+          url: API_ROUTES.STATUS,
+          headers: {
+            host: '127.0.0.1:3000',
+            origin: 'http://127.0.0.1:3000',
+            'sec-fetch-site': 'same-origin',
+          },
+        },
+        {
+          writeHead(code) {
+            strictStatus = code;
+          },
+          end() {
+            return undefined;
+          },
+        },
+        undefined,
+      );
+      expect(strictStatus).toBe(403);
+      teardownStrict();
+    }
+
+    teardownRej();
+    teardown();
+  });
+
+  it('allows Electron forwardWebRequest loopback mutations ONLY when admittedPeer is true and all anti-CSRF gates pass', async () => {
+    const { preflight, tx } = createMockServices();
+    const routes = createHostHttpRoutes({ preflight, tx });
+
+    // 1. Positive unit checks for POST / PUT / PATCH / DELETE across loopback hosts and valid content-types
+    for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
+      for (const host of ['127.0.0.1:41234', 'localhost:41234', '[::1]:41234', '::1']) {
+        for (const extraHeaders of [
+          { 'content-type': 'application/json' },
+          { 'content-type': 'application/json; charset=utf-8' },
+          {},
+          { 'sec-fetch-site': 'none', 'content-type': 'application/json' },
+          { 'sec-fetch-site': 'same-origin', 'content-type': 'application/json' },
+        ]) {
+          expect(() =>
+            assertSameOriginRequest(
+              {
+                method,
+                path: API_ROUTES.PREFLIGHT,
+                headers: { host, ...extraHeaders },
+              },
+              undefined,
+              { admittedPeer: true },
+            ),
+          ).not.toThrow();
+        }
+      }
+    }
+
+    // 2. End-to-end prefix webServer.register handler: stripped Origin/Referer/Sec-Fetch-Site POST with peer -> 200
+    let capturedHandler: DshWebServerPrefixRouteDefinition['handler'] | undefined;
+    const teardown = registerHostHttpApi(
+      {
+        register(route) {
+          capturedHandler = route.handler;
+          return () => undefined;
+        },
+      },
+      { preflight, tx },
+    );
+
+    const invokePost = async (
+      headers: Record<string, string>,
+      peer?: unknown,
+      body = JSON.stringify({ targetDshVersion: '0.4.0-alpha.1', profile: 'web' }),
+    ) => {
+      let status = 0;
+      let rawBody = '';
+      const emitter = new EventEmitter();
+      const req = Object.assign(emitter, {
+        method: 'POST',
+        url: API_ROUTES.PREFLIGHT,
+        headers,
+      }) as unknown as DshNodeHttpRequestLike;
+
+      const p = capturedHandler?.(
+        req,
+        {
+          writeHead(code) {
+            status = code;
+          },
+          end(chunk) {
+            rawBody = chunk ? String(chunk) : '';
+          },
+        },
+        peer,
+      );
+      await Promise.resolve();
+      emitter.emit('data', Buffer.from(body, 'utf8'));
+      emitter.emit('end');
+      await p;
+      return { status, body: rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : null };
+    };
+
+    const allowedElectronProxy = await invokePost(
+      { host: '127.0.0.1:41234', 'content-type': 'application/json' },
+      { remoteAddress: '127.0.0.1' },
+    );
+    expect(allowedElectronProxy.status).toBe(200);
+
+    // 3. Negative checks: ALL MUST return 403 CROSS_ORIGIN_FORBIDDEN
+    const rejectedWithoutPeer = await invokePost(
+      { host: '127.0.0.1:41234', 'content-type': 'application/json' },
+      undefined,
+    );
+    expect(rejectedWithoutPeer.status).toBe(403);
+    expect((rejectedWithoutPeer.body?.error as { code: string }).code).toBe(
+      'CROSS_ORIGIN_FORBIDDEN',
+    );
+
+    const rejectedNullPeer = await invokePost(
+      { host: '127.0.0.1:41234', 'content-type': 'application/json' },
+      null,
+    );
+    expect(rejectedNullPeer.status).toBe(403);
+
+    const negativeCases: Array<{
+      readonly name: string;
+      readonly headers: Record<string, string>;
+      readonly admittedPeer?: boolean;
+    }> = [
+      {
+        name: 'admittedPeer false',
+        headers: { host: '127.0.0.1:41234', 'content-type': 'application/json' },
+        admittedPeer: false,
+      },
+      {
+        name: 'admittedPeer undefined',
+        headers: { host: '127.0.0.1:41234', 'content-type': 'application/json' },
+        admittedPeer: undefined,
+      },
+      {
+        name: 'non-loopback Host',
+        headers: { host: 'dsh.corp.example', 'content-type': 'application/json' },
+        admittedPeer: true,
+      },
+      {
+        name: 'missing Host header',
+        headers: { 'content-type': 'application/json' },
+        admittedPeer: true,
+      },
+      {
+        name: 'cross-site Origin',
+        headers: {
+          host: '127.0.0.1:41234',
+          origin: 'https://evil.example',
+          'content-type': 'application/json',
+        },
+        admittedPeer: true,
+      },
+      {
+        name: 'null Origin',
+        headers: {
+          host: '127.0.0.1:41234',
+          origin: 'null',
+          'content-type': 'application/json',
+        },
+        admittedPeer: true,
+      },
+      {
+        name: 'cross-site Referer',
+        headers: {
+          host: '127.0.0.1:41234',
+          referer: 'https://evil.example/form.html',
+          'content-type': 'application/json',
+        },
+        admittedPeer: true,
+      },
+      {
+        name: 'Sec-Fetch-Site cross-site',
+        headers: {
+          host: '127.0.0.1:41234',
+          'sec-fetch-site': 'cross-site',
+          'content-type': 'application/json',
+        },
+        admittedPeer: true,
+      },
+      {
+        name: 'Sec-Fetch-Site same-site',
+        headers: {
+          host: '127.0.0.1:41234',
+          'sec-fetch-site': 'same-site',
+          'content-type': 'application/json',
+        },
+        admittedPeer: true,
+      },
+      {
+        name: 'Sec-Fetch-Mode no-cors',
+        headers: {
+          host: '127.0.0.1:41234',
+          'sec-fetch-mode': 'no-cors',
+          'content-type': 'application/json',
+        },
+        admittedPeer: true,
+      },
+      {
+        name: 'simple CSRF form application/x-www-form-urlencoded',
+        headers: {
+          host: '127.0.0.1:41234',
+          'content-type': 'application/x-www-form-urlencoded',
+        },
+        admittedPeer: true,
+      },
+      {
+        name: 'simple CSRF multipart/form-data',
+        headers: {
+          host: '127.0.0.1:41234',
+          'content-type': 'multipart/form-data; boundary=----abc',
+        },
+        admittedPeer: true,
+      },
+      {
+        name: 'simple CSRF text/plain',
+        headers: {
+          host: '127.0.0.1:41234',
+          'content-type': 'text/plain; charset=utf-8',
+        },
+        admittedPeer: true,
+      },
+    ];
+
+    for (const testCase of negativeCases) {
+      const res = await dispatchHostHttpRequest(
+        routes,
+        {
+          method: 'POST',
+          path: API_ROUTES.PREFLIGHT,
+          headers: testCase.headers,
+          body: {},
+        },
+        { admittedPeer: testCase.admittedPeer },
+      );
+      expect(res.status, `Expected 403 for ${testCase.name}`).toBe(403);
+      expect((res.body as { error: { code: string } }).error.code, testCase.name).toBe(
+        'CROSS_ORIGIN_FORBIDDEN',
+      );
+    }
 
     teardown();
   });

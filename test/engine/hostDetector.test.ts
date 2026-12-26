@@ -438,4 +438,80 @@ describe('hostDetector', () => {
       ),
     ).rejects.toThrow();
   });
+
+  it('reads DSH_CLIENT_VERSION (with DSH_VERSION precedence), extracts outermost macOS .app installDir, and filters node_modules & dotfiles from availableProfiles', async () => {
+    const macFs = createMemoryFs(
+      {
+        '/Users/alice/.dsh/profiles/acp/package.json': '{}',
+        '/Users/alice/.dsh/profiles/desktop/package.json': '{}',
+        '/Users/alice/.dsh/profiles/web/package.json': '{}',
+        '/Users/alice/.dsh/profiles/.DS_Store': '',
+      },
+      [
+        '/Users/alice/.dsh/profiles/acp',
+        '/Users/alice/.dsh/profiles/desktop',
+        '/Users/alice/.dsh/profiles/web',
+        '/Users/alice/.dsh/profiles/node_modules',
+        '/Users/alice/.dsh/profiles/.cache',
+      ],
+    );
+
+    // 1. Real macOS Electron main binary + DSH_CLIENT_VERSION=0.3.0-rc.5 + installDir omitted
+    const mainBinaryEnv = await detectHostEnvironment(
+      {},
+      {
+        platform: 'darwin',
+        arch: 'arm64',
+        homeDir: '/Users/alice',
+        env: { DSH_CLIENT_VERSION: '0.3.0-rc.5', PATH: '' },
+        execPath: '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness',
+        versions: { node: '22.14.0', electron: '35.0.0' },
+        fs: macFs,
+        resolveDshPackageJsonPath: () => null,
+      },
+    );
+    expect(mainBinaryEnv.dshVersion).toBe('0.3.0-rc.5');
+    expect(mainBinaryEnv.dshChannel).toBe('next');
+    expect(mainBinaryEnv.installDir).toBe('/Applications/DeepSeek Harness.app');
+    expect(mainBinaryEnv.distribution).toBe('electron-desktop');
+    expect(mainBinaryEnv.canSelfUpgradeHostBinary).toBe(false);
+    expect(mainBinaryEnv.availableProfiles).toEqual(['acp', 'desktop', 'web']);
+
+    // 2. Nested macOS Helper .app inside Contents/Frameworks resolves OUTERMOST .app root
+    const helperBinaryEnv = await detectHostEnvironment(
+      {},
+      {
+        platform: 'darwin',
+        arch: 'arm64',
+        homeDir: '/Users/alice',
+        env: { DSH_CLIENT_VERSION: '0.3.0-rc.5', PATH: '' },
+        execPath:
+          '/Applications/DeepSeek Harness.app/Contents/Frameworks/DeepSeek Harness Helper.app/Contents/MacOS/DeepSeek Harness Helper',
+        versions: { node: '22.14.0' },
+        fs: macFs,
+        resolveDshPackageJsonPath: () => null,
+      },
+    );
+    expect(helperBinaryEnv.installDir).toBe('/Applications/DeepSeek Harness.app');
+    expect(helperBinaryEnv.distribution).toBe('electron-desktop');
+    expect(helperBinaryEnv.canSelfUpgradeHostBinary).toBe(false);
+    expect(helperBinaryEnv.dshVersion).toBe('0.3.0-rc.5');
+
+    // 3. DSH_VERSION still takes precedence over DSH_CLIENT_VERSION
+    const precedenceEnv = await detectHostEnvironment(
+      {},
+      {
+        platform: 'darwin',
+        arch: 'arm64',
+        homeDir: '/Users/alice',
+        env: { DSH_VERSION: '0.3.2', DSH_CLIENT_VERSION: '0.3.0-rc.5', PATH: '' },
+        execPath: '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness',
+        versions: { node: '22.14.0', electron: '35.0.0' },
+        fs: macFs,
+        resolveDshPackageJsonPath: () => null,
+      },
+    );
+    expect(precedenceEnv.dshVersion).toBe('0.3.2');
+    expect(precedenceEnv.dshChannel).toBe('latest');
+  });
 });

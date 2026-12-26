@@ -29,6 +29,7 @@ export {
   MAX_JSON_NODES,
   registerHostHttpApi,
   safeOptionalHttpsUrl,
+  type SameOriginOptions,
   sanitizeErrorMessage,
 } from './httpApi.js';
 export {
