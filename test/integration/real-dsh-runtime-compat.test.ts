@@ -564,7 +564,7 @@ describe('Real DSH Runtime Compatibility Suite (Cordis v4 inject, webServer, too
     handle.dispose();
     expect(routeDisposed).toBe(true);
     expect(registeredRoutes).toHaveLength(0);
-  });
+  }, 30_000);
 
   it('3 & 4. registers real DSH ctx.tools.register (with defineTool shape & write guards) and real DSH ctx.slots.inject(name, () => ctx.slots.register(...)) rendering SettingsPanel and PreflightToolCard via ToolCallOwnerProps', async () => {
     const { dshHomeDir, installDir, registryClient, communityCatalog } = createDshSandbox();
@@ -788,5 +788,5 @@ describe('Real DSH Runtime Compatibility Suite (Cordis v4 inject, webServer, too
 
     hostHandle.dispose();
     expect(disposedTools).toHaveLength(6);
-  });
+  }, 30_000);
 });

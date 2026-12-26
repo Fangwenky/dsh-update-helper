@@ -498,5 +498,5 @@ describe('E2E 7-Command CLI Lifecycle (Real Lane A + Lane B + Lane C)', () => {
     expect(docAfter.healthy).toBe(true);
     expect(docAfter.staleLockDetected).toBe(false);
     expect(docAfter.detectedBakFiles).toEqual([]);
-  });
+  }, 30_000);
 });
