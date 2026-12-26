@@ -106,7 +106,7 @@ describe('Cordis Host plugin (soft dependencies, cross-version compat & teardown
   it('degrades gracefully to read-only mode without crashing when services are not injected', async () => {
     const { ctx, routes, tools, onCalls, logger } = createMockHostContext();
 
-    const handle = apply(ctx);
+    const handle = apply(ctx, { services: { preflight: undefined, tx: undefined } });
     expect(handle.degraded).toBe(true);
     expect(logger.warn).toHaveBeenCalledOnce();
     expect(routes).toHaveLength(11);

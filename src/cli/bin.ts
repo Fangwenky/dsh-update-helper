@@ -2,22 +2,30 @@
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { CLI_EXIT_CODES, type CliExitCode } from '../core/types.js';
+import { createDefaultCliDependencies } from './bootstrap.js';
 import { type CliDependencies, runCli } from './commands.js';
 
+export {
+  type DefaultCliDependenciesOptions,
+  createDefaultCliDependencies,
+  resolveCliBinPath,
+} from './bootstrap.js';
 export { type CliDependencies, type CliOutputStream, type CliStreams, runCli } from './commands.js';
 export * from './formatters.js';
 export * from './rescueScripts.js';
 
 /**
- * Main CLI entrypoint supporting dependency injection (wired by Stage 2 bootstrap) and tests.
+ * Main CLI entrypoint supporting dependency injection and automatic Stage 2 bootstrap wiring
+ * when invoked directly or called with `deps === undefined`.
  */
 export async function main(
   argv: readonly string[] = process.argv.slice(2),
-  deps: CliDependencies = {},
+  deps?: CliDependencies,
 ): Promise<CliExitCode> {
-  const cliBinPath = deps.cliBinPath ?? fileURLToPath(import.meta.url);
+  const resolvedDeps: CliDependencies = deps ?? createDefaultCliDependencies();
+  const cliBinPath = resolvedDeps.cliBinPath ?? fileURLToPath(import.meta.url);
   return await runCli(argv, {
-    ...deps,
+    ...resolvedDeps,
     cliBinPath,
   });
 }
