@@ -61,7 +61,7 @@ flowchart TD
 
 ## UI Preview
 
-Native dual-theme Settings panel (`Settings → Plugins → Update & Plugin Manager`, powered by DSH `--dsw-alias-*` tokens) and main-chat preflight tool card (`tool.call.toolview`):
+Native dual-theme Settings panel (**`Settings → DSH 更新助手`** in the bottom-left Settings nav, or the **`更新助手`** tab under **`Settings → Plugins`** — powered by DSH `--dsw-alias-*` tokens) and main-chat preflight tool card (`tool.call.toolview`):
 
 ### Dual-Theme Update & Plugin Dashboard (Dark & Light)
 
@@ -102,11 +102,12 @@ dsh plugin add github:Fangwenky/dsh-update-helper
 dsh plugin add dsh-update-helper
 ```
 
-Once enabled, open the native dual-theme panel in DeepSeek Harness:
+Once enabled, open the native dual-theme panel in DeepSeek Harness via either entry point:
 
-**`Settings → Plugins → Update & Plugin Manager`**
+- **`Settings → DSH 更新助手`** (dedicated bottom-left Settings navigation entry)
+- **`Settings → Plugins → 更新助手`** (embedded **`更新助手`** tab inside Plugins)
 
-- Mounted natively via `settings.section` (`id: 'dsh-update-helper'`, `order: 120`, label `DSH 更新助手`), `settings.section.icon`, and `plugins.tab` (`order: 5`) using DSH `--dsw-alias-*` design tokens (zero hardcoded colors, full Light/Dark parity).
+- Mounted natively via `settings.section` (`id: 'dsh-update-helper'`, `order: 120`, label `DSH 更新助手`), `settings.section.icon`, and `plugins.tab` (`order: 5`, label `更新助手`) using DSH `--dsw-alias-*` design tokens (zero hardcoded colors, full Light/Dark parity).
 - Renders structured inline preflight summary cards in main chat via `tool.call.toolview` (`key: 'update_helper_preflight'`).
 
 ### 2. Install the Out-of-Band Emergency CLI

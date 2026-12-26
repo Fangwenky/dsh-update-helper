@@ -61,7 +61,7 @@ flowchart TD
 
 ## 界面预览
 
-原生双主题设置面板（`设置 → 插件与扩展 → 更新与插件管理`，100% 消费 DSH `--dsw-alias-*` 语义变量）与主对话体检摘要卡（`tool.call.toolview`）：
+原生双主题设置面板（设置页左下角 **`设置 → DSH 更新助手`** 独立导航，或 **`设置 → 插件 → 更新助手`** 标签页，100% 消费 DSH `--dsw-alias-*` 语义变量）与主对话体检摘要卡（`tool.call.toolview`）：
 
 ### 双主题更新与插件管理面板（暗色 / 亮色）
 
@@ -102,11 +102,12 @@ dsh plugin add github:Fangwenky/dsh-update-helper
 dsh plugin add dsh-update-helper
 ```
 
-启用后，在 DeepSeek Harness 中打开原生双主题管理面板：
+启用后，可通过以下任意入口在 DeepSeek Harness 中打开原生双主题管理面板：
 
-**`设置 → 插件与扩展 → 更新与插件管理`**（英文界面：`Settings → Plugins → Update & Plugin Manager`）
+- **`设置 → DSH 更新助手`**（设置页左下角独立导航入口）
+- **`设置 → 插件 → 更新助手`**（插件页内的「更新助手」标签页）
 
-- 通过官方 `settings.section`（`id: 'dsh-update-helper'`、`order: 120`、导航标题「DSH 更新助手」）、`settings.section.icon` 与 `plugins.tab`（`order: 5`）原生挂载，100% 消费 DSH `--dsw-alias-*` 主题变量，无缝适配明/暗双主题且零硬编码色值。
+- 通过官方 `settings.section`（`id: 'dsh-update-helper'`、`order: 120`、导航标题「DSH 更新助手」）、`settings.section.icon` 与 `plugins.tab`（`order: 5`、标签标题「更新助手」）原生挂载，100% 消费 DSH `--dsw-alias-*` 主题变量，无缝适配明/暗双主题且零硬编码色值。
 - 通过 `tool.call.toolview`（`key: 'update_helper_preflight'`）在主对话内渲染结构化体检摘要卡，点击即可直达设置页完整体检方案。
 
 ### 2. 安装局外急救 CLI
