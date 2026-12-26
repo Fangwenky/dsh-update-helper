@@ -343,7 +343,7 @@ describe('E2E Host API, Model Tools & Client UI Integration (Lanes A+B+C+D)', ()
         registryClient,
         communityCatalog,
         hostDetectorDeps: {
-          platform: 'linux',
+          platform: process.platform,
           execPath: process.execPath,
           versions: { node: '22.15.0' },
           hostDshVersion: '0.3.2',

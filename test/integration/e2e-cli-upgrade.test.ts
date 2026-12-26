@@ -264,7 +264,7 @@ describe('E2E 7-Command CLI Lifecycle (Real Lane A + Lane B + Lane C)', () => {
           registryClient,
           communityCatalog,
           hostDetectorDeps: {
-            platform: 'linux',
+            platform: process.platform,
             execPath: process.execPath,
             versions: { node: '22.15.0' },
             hostDshVersion: '0.3.2',
