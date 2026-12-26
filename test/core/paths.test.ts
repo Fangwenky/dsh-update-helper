@@ -40,6 +40,23 @@ describe('src/core/paths', () => {
     expect(resolveDshHomeDir(undefined, {})).toBe(path.resolve(os.homedir(), '.dsh'));
   });
 
+  it('rejects null bytes and ASCII control characters in DSH_HOME override or environment', () => {
+    const badHomes = [
+      '/tmp/dsh\0evil',
+      '/tmp/dsh\nevil',
+      '/tmp/dsh\r\nevil',
+      '/tmp/dsh\tevil',
+      '/tmp/dsh\x1b[31m',
+      '/tmp/dsh\x7f',
+    ];
+    for (const bad of badHomes) {
+      expect(() => resolveDshHomeDir(bad, {})).toThrow(SecurityValidationError);
+      expect(() => resolveDshHomeDir(undefined, { DSH_HOME: bad })).toThrow(
+        SecurityValidationError,
+      );
+    }
+  });
+
   it('resolves all managed update-helper subpaths strictly within DSH_HOME/update-helper', () => {
     const home = createTempHome();
     const paths = resolveUpdateHelperPaths(home);

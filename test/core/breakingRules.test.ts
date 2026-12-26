@@ -103,4 +103,16 @@ describe('data/breaking-rules.json', () => {
       expect(matched, `Rule ${id} failed to match sample: ${sample}`).toBe(true);
     }
   });
+
+  it('scopes core-package-shadowing-risk to non-peer manifestSections', () => {
+    const ruleset = loadRuleset();
+    const rule = ruleset.rules.find((item) => item.id === 'core-package-shadowing-risk');
+    expect(rule).toBeDefined();
+    expect(rule?.manifestSections).toEqual([
+      'dependencies',
+      'optionalDependencies',
+      'bundledDependencies',
+    ]);
+    expect(rule?.manifestSections).not.toContain('peerDependencies');
+  });
 });

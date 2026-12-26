@@ -6,6 +6,7 @@ import {
   SecurityValidationError,
   assertPathWithinRoot,
   atomicWriteFile,
+  normalizePathForComparison,
   safeExecFile,
   sanitizeHttpsUrl,
   sha256Hex,
@@ -21,6 +22,33 @@ function createTempDir(prefix = 'dsh-uh-sec-'): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
+}
+
+function tryCreateSymlink(
+  target: string,
+  linkPath: string,
+  type: 'file' | 'dir' | 'junction',
+): boolean {
+  try {
+    fs.symlinkSync(target, linkPath, type);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES')) {
+      return false;
+    }
+    throw error;
+  }
+}
+
+function expectSecurityErrorCode(fn: () => unknown, expectedCode: string): void {
+  try {
+    fn();
+    expect.unreachable(`Expected SecurityValidationError(${expectedCode}) to be thrown`);
+  } catch (error) {
+    expect(error).toBeInstanceOf(SecurityValidationError);
+    expect((error as SecurityValidationError).code).toBe(expectedCode);
+  }
 }
 
 afterEach(() => {
@@ -53,7 +81,7 @@ describe('validateNpmPackageName', () => {
     );
   });
 
-  it('rejects command injection payloads, traversal, uppercase, and whitespace', () => {
+  it('rejects command injection, flag injection, prototype pollution keys, traversal, uppercase, and whitespace', () => {
     const badNames = [
       '',
       ' dsh-update-helper',
@@ -63,6 +91,25 @@ describe('validateNpmPackageName', () => {
       '@scope/../evil',
       'a..b',
       'a'.repeat(215),
+      '-foo',
+      '--exec=evil',
+      '.hidden',
+      '_priv',
+      '~tilde',
+      '@-scope/pkg',
+      '@.scope/pkg',
+      '@_scope/pkg',
+      '@~scope/pkg',
+      '@scope/-pkg',
+      '@scope/.pkg',
+      '@scope/_pkg',
+      '@scope/~pkg',
+      '__proto__',
+      'constructor',
+      'prototype',
+      '@scope/__proto__',
+      '@scope/constructor',
+      '@scope/prototype',
       ...INJECTION_PAYLOADS,
     ];
     for (const bad of badNames) {
@@ -111,11 +158,17 @@ describe('validateGitHubPluginSpec', () => {
     );
   });
 
-  it('rejects traversal, git option injection, shell metacharacters, and malformed specs', () => {
+  it('rejects traversal, git option injection, leading/trailing dots, shell metacharacters, and malformed specs', () => {
     const badSpecs = [
       '',
       'https://github.com/Fangwenky/dsh-update-helper',
+      'github:-owner/repo',
+      'github:owner/-repo',
+      'github:owner/.repo',
+      'github:owner/repo.',
       'github:owner/repo#--upload-pack=evil',
+      'github:owner/repo#.hidden-ref',
+      'github:owner/repo#trailing-dot.',
       'github:owner/repo#v1..v2',
       'github:owner/../evil',
       'github:owner/repo;rm -rf /',
@@ -140,21 +193,64 @@ describe('validateSafeIdentifier', () => {
     expect(validateSafeIdentifier('plan_01.v1', 'planId')).toBe('plan_01.v1');
   });
 
-  it('rejects traversal, slashes, hidden names, long strings, and injection payloads', () => {
+  it('rejects traversal, CLI flags, leading/trailing dots, prototype keys, Windows device names, and injection payloads', () => {
     const badIds = [
       '',
       '.',
       '..',
       '.hidden',
+      '_priv',
+      '-foo',
+      '--exec=evil',
+      '~tilde',
+      'foo.',
       'a..b',
       'a/b',
       'a\\b',
       'a'.repeat(81),
+      '__proto__',
+      'constructor',
+      'prototype',
+      'Constructor',
+      'PROTOTYPE',
+      'CON',
+      'con',
+      'PRN',
+      'AUX',
+      'NUL',
+      'nul.txt',
+      'COM1',
+      'COM9',
+      'com3.json',
+      'LPT1',
+      'LPT9.json',
       ...INJECTION_PAYLOADS,
     ];
     for (const bad of badIds) {
       expect(() => validateSafeIdentifier(bad, 'profile')).toThrow(SecurityValidationError);
     }
+  });
+});
+
+describe('normalizePathForComparison', () => {
+  it('strips Windows extended-length prefixes and lowercases paths on win32', () => {
+    expect(normalizePathForComparison('\\\\?\\C:\\Users\\Test\\Dir', 'win32')).toBe(
+      'c:\\users\\test\\dir',
+    );
+    expect(normalizePathForComparison('\\\\?\\UNC\\Server\\Share\\Sub', 'win32')).toBe(
+      '\\\\server\\share\\sub',
+    );
+    expect(normalizePathForComparison('\\\\?\\unc\\Server\\Share\\Sub', 'win32')).toBe(
+      '\\\\server\\share\\sub',
+    );
+    expect(normalizePathForComparison('C:\\Users\\MixedCase', 'win32')).toBe(
+      'c:\\users\\mixedcase',
+    );
+  });
+
+  it('preserves path casing on POSIX platforms', () => {
+    expect(normalizePathForComparison('/Users/Test/Dir', 'darwin')).toBe('/Users/Test/Dir');
+    expect(normalizePathForComparison('/home/User/Dir', 'linux')).toBe('/home/User/Dir');
   });
 });
 
@@ -195,22 +291,123 @@ describe('assertPathWithinRoot', () => {
     fs.writeFileSync(path.join(outside, 'secret.txt'), 'top-secret', 'utf8');
 
     const symlinkDir = path.join(root, 'escape-link');
-    try {
-      fs.symlinkSync(outside, symlinkDir, process.platform === 'win32' ? 'junction' : 'dir');
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException)?.code;
-      if (process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES')) {
-        return;
-      }
-      throw error;
+    if (!tryCreateSymlink(outside, symlinkDir, process.platform === 'win32' ? 'junction' : 'dir')) {
+      return;
     }
 
-    expect(() => assertPathWithinRoot(root, path.join(symlinkDir, 'secret.txt'))).toThrow(
-      SecurityValidationError,
+    expectSecurityErrorCode(
+      () => assertPathWithinRoot(root, path.join(symlinkDir, 'secret.txt')),
+      'SYMLINK_OUTSIDE_ROOT',
     );
-    expect(() =>
-      assertPathWithinRoot(root, path.join(symlinkDir, 'new-subdir', 'not-created-yet.json')),
-    ).toThrow(SecurityValidationError);
+    expectSecurityErrorCode(
+      () => assertPathWithinRoot(root, path.join(symlinkDir, 'new-subdir', 'not-created-yet.json')),
+      'SYMLINK_OUTSIDE_ROOT',
+    );
+  });
+
+  it('blocks dangling file symlinks pointing outside root', () => {
+    const parent = createTempDir();
+    const root = path.join(parent, 'root');
+    fs.mkdirSync(root, { recursive: true });
+
+    const outsideMissingFile = path.join(parent, 'outside-does-not-exist.txt');
+    const danglingFileLink = path.join(root, 'dangling-file.txt');
+    if (!tryCreateSymlink(outsideMissingFile, danglingFileLink, 'file')) {
+      return;
+    }
+
+    expectSecurityErrorCode(
+      () => assertPathWithinRoot(root, danglingFileLink),
+      'SYMLINK_OUTSIDE_ROOT',
+    );
+  });
+
+  it('blocks dangling directory symlinks with nested missing tail segments pointing outside root', () => {
+    const parent = createTempDir();
+    const root = path.join(parent, 'root');
+    fs.mkdirSync(root, { recursive: true });
+
+    const outsideMissingDir = path.join(parent, 'outside-missing-dir');
+    const danglingDirLink = path.join(root, 'linkDir');
+    if (
+      !tryCreateSymlink(
+        outsideMissingDir,
+        danglingDirLink,
+        process.platform === 'win32' ? 'junction' : 'dir',
+      )
+    ) {
+      return;
+    }
+
+    expectSecurityErrorCode(
+      () => assertPathWithinRoot(root, path.join(danglingDirLink, 'sub', 'file.txt')),
+      'SYMLINK_OUTSIDE_ROOT',
+    );
+  });
+
+  it('blocks multi-hop dangling symlink chains escaping root', () => {
+    const parent = createTempDir();
+    const root = path.join(parent, 'root');
+    fs.mkdirSync(root, { recursive: true });
+
+    const outsideMissing = path.join(parent, 'outside-chain-target');
+    const hop2 = path.join(root, 'hop2');
+    const hop1 = path.join(root, 'hop1');
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+    if (!tryCreateSymlink(outsideMissing, hop2, linkType)) {
+      return;
+    }
+    if (!tryCreateSymlink(hop2, hop1, linkType)) {
+      return;
+    }
+
+    expectSecurityErrorCode(
+      () => assertPathWithinRoot(root, path.join(hop1, 'nested', 'payload.json')),
+      'SYMLINK_OUTSIDE_ROOT',
+    );
+  });
+
+  it('fails closed on circular symlinks (ELOOP)', () => {
+    const parent = createTempDir();
+    const root = path.join(parent, 'root');
+    fs.mkdirSync(root, { recursive: true });
+
+    const linkA = path.join(root, 'loop-a');
+    const linkB = path.join(root, 'loop-b');
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+    if (!tryCreateSymlink(linkB, linkA, linkType)) {
+      return;
+    }
+    if (!tryCreateSymlink(linkA, linkB, linkType)) {
+      return;
+    }
+
+    expectSecurityErrorCode(() => assertPathWithinRoot(root, linkA), 'SYMLINK_OUTSIDE_ROOT');
+    expectSecurityErrorCode(
+      () => assertPathWithinRoot(root, path.join(linkA, 'sub', 'file.txt')),
+      'SYMLINK_OUTSIDE_ROOT',
+    );
+  });
+
+  it('allows safe dangling symlinks whose resolved target stays strictly inside root', () => {
+    const parent = createTempDir();
+    const root = path.join(parent, 'root');
+    fs.mkdirSync(root, { recursive: true });
+
+    const internalFutureDir = path.join(root, 'future-dir');
+    const safeLink = path.join(root, 'safe-link');
+    if (
+      !tryCreateSymlink(
+        internalFutureDir,
+        safeLink,
+        process.platform === 'win32' ? 'junction' : 'dir',
+      )
+    ) {
+      return;
+    }
+
+    const candidate = path.join(safeLink, 'config.json');
+    expect(assertPathWithinRoot(root, candidate)).toBe(path.resolve(candidate));
   });
 });
 
@@ -267,6 +464,73 @@ describe('safeExecFile', () => {
       SecurityValidationError,
     );
   });
+
+  it('rejects .cmd and .bat shims case-insensitively', async () => {
+    const batchShims = ['npm.cmd', 'NPM.CMD', '  pnpm.cmd  ', 'C:\\tools\\run.bat', 'RUN.BAT'];
+    for (const shim of batchShims) {
+      await expect(safeExecFile(shim, ['--version'])).rejects.toMatchObject({
+        name: 'SecurityValidationError',
+        code: 'INVALID_EXECUTABLE',
+      });
+    }
+  });
+
+  it('rejects invalid timeoutMs and maxBufferBytes values', async () => {
+    for (const badValue of [
+      0,
+      -1,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ]) {
+      await expect(
+        safeExecFile(process.execPath, ['-v'], { timeoutMs: badValue }),
+      ).rejects.toMatchObject({
+        name: 'SecurityValidationError',
+        code: 'INVALID_EXEC_OPTION',
+      });
+      await expect(
+        safeExecFile(process.execPath, ['-v'], { maxBufferBytes: badValue }),
+      ).rejects.toMatchObject({
+        name: 'SecurityValidationError',
+        code: 'INVALID_EXEC_OPTION',
+      });
+    }
+  });
+
+  it('rejects when child process exceeds timeoutMs instead of resolving as normal exit', async () => {
+    await expect(
+      safeExecFile(process.execPath, ['-e', 'setTimeout(() => {}, 5000)'], { timeoutMs: 100 }),
+    ).rejects.toThrow();
+  });
+
+  it('rejects when AbortSignal is pre-aborted or aborted in-flight', async () => {
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await expect(
+      safeExecFile(process.execPath, ['-e', 'process.exit(0)'], { signal: preAborted.signal }),
+    ).rejects.toThrow();
+
+    const inFlight = new AbortController();
+    const timer = setTimeout(() => inFlight.abort(), 80);
+    try {
+      await expect(
+        safeExecFile(process.execPath, ['-e', 'setTimeout(() => {}, 5000)'], {
+          signal: inFlight.signal,
+        }),
+      ).rejects.toThrow();
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  it('rejects when child output exceeds maxBufferBytes', async () => {
+    await expect(
+      safeExecFile(process.execPath, ['-e', 'process.stdout.write("x".repeat(4096))'], {
+        maxBufferBytes: 128,
+      }),
+    ).rejects.toThrow();
+  });
 });
 
 describe('atomicWriteFile', () => {
@@ -289,6 +553,19 @@ describe('atomicWriteFile', () => {
 
     const entries = fs.readdirSync(path.dirname(target));
     expect(entries).toEqual(['state.json']);
+  });
+
+  it('enforces file permissions via FileHandle.chmod without path-based temp chmod on POSIX', async () => {
+    const root = createTempDir();
+    const target = path.join(root, 'fd-chmod.json');
+    const pathChmodSpy = vi.spyOn(fs.promises, 'chmod');
+
+    await atomicWriteFile(target, '{"secure":true}\n', { fileMode: 0o600 });
+
+    if (process.platform !== 'win32') {
+      expect(pathChmodSpy).not.toHaveBeenCalled();
+      expect(fs.statSync(target).mode & 0o777).toBe(0o600);
+    }
   });
 
   it('cleans up temporary file if rename fails', async () => {
