@@ -473,6 +473,33 @@ describe('Real DSH Runtime Compatibility Suite (Cordis v4 inject, webServer, too
     });
     expect(electronRes.status).toBe(200);
 
+    // 2d-bis. Real Electron `forwardWebRequest` loopback POST with stripped `origin`, `referer`, and `sec-fetch-site` + admitted `peer` -> 200
+    const electronStrippedProxyRes = await sendLoopbackHttpRequest({
+      port,
+      method: 'POST',
+      path: '/dsh-update-helper/api/preflight',
+      headers: {
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ targetDshVersion: '0.4.0-alpha.1', profile: 'web' }),
+    });
+    expect(electronStrippedProxyRes.status).toBe(200);
+
+    // Stripped POST with simple CSRF `text/plain` content-type MUST STILL be rejected with 403!
+    const electronSimpleCsrfRes = await sendLoopbackHttpRequest({
+      port,
+      method: 'POST',
+      path: '/dsh-update-helper/api/preflight',
+      headers: {
+        'content-type': 'text/plain',
+      },
+      body: JSON.stringify({ targetDshVersion: '0.4.0-alpha.1', profile: 'web' }),
+    });
+    expect(electronSimpleCsrfRes.status).toBe(403);
+    expect((electronSimpleCsrfRes.json as { error: { code: string } }).error.code).toBe(
+      'CROSS_ORIGIN_FORBIDDEN',
+    );
+
     // 2e. Cross-origin Origin: https://evil.example -> 403 CROSS_ORIGIN_FORBIDDEN
     const crossOriginRes = await sendLoopbackHttpRequest({
       port,

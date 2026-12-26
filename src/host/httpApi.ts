@@ -82,6 +82,7 @@ const MAX_PLAN_ACTIONS = 500;
 const MAX_ROUTE_DISPLAY_LENGTH = 120;
 
 const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
+const admittedPeerRequests = new WeakSet<DshHttpRequestLike>();
 
 const JSON_SECURITY_HEADERS: Readonly<Record<string, string>> = {
   'content-type': 'application/json; charset=utf-8',
@@ -531,6 +532,11 @@ function matchesTrustedHosts(parsed: ParsedOrigin, trustedHosts: ReadonlySet<str
   }
 }
 
+export interface SameOriginOptions {
+  readonly trustedHosts?: readonly string[];
+  readonly admittedPeer?: boolean;
+}
+
 /**
  * Enforces strict same-origin & anti-CSRF checks on every Host HTTP API request.
  * Evaluates explicit `allowedOrigins` and Electron `dsh-app://` / `app://` origins before falling
@@ -539,7 +545,7 @@ function matchesTrustedHosts(parsed: ParsedOrigin, trustedHosts: ReadonlySet<str
 export function assertSameOriginRequest(
   req: DshHttpRequestLike,
   allowedOrigins?: readonly string[],
-  options?: { readonly trustedHosts?: readonly string[] },
+  options?: SameOriginOptions,
 ): void {
   const normalizedAllowed = new Set<string>();
   if (allowedOrigins) {
@@ -661,7 +667,21 @@ export function assertSameOriginRequest(
     }
   }
 
-  const verifiedSameOrigin = verifiedOriginOrReferer || secFetchSite === 'same-origin';
+  // Real Electron Desktop `forwardWebRequest` strips `origin` and `sec-fetch-site` when forwarding
+  // `dsh-app://app/*` requests to local `127.0.0.1:<port>`. Allow header-stripped mutations ONLY
+  // when already admitted by `webServer` (`auth: 'required'`), bound to a loopback Host, free of
+  // cross-site fetch metadata, and NOT using a simple-CSRF form media type.
+  const isAdmittedLoopbackProxyMutation =
+    isStateChanging &&
+    options?.admittedPeer === true &&
+    isLoopbackDeployment &&
+    originHeader === undefined &&
+    refererHeader === undefined &&
+    (secFetchSite === undefined || secFetchSite === 'same-origin' || secFetchSite === 'none') &&
+    (rawContentType === undefined || !SIMPLE_CSRF_CONTENT_TYPES.has(rawContentType));
+
+  const verifiedSameOrigin =
+    verifiedOriginOrReferer || secFetchSite === 'same-origin' || isAdmittedLoopbackProxyMutation;
 
   if (isStateChanging) {
     if (!verifiedSameOrigin) {
@@ -1197,7 +1217,10 @@ function wrapRouteHandler(
 ): (req: DshHttpRequestLike) => Promise<DshHttpResponseLike> {
   return async (req: DshHttpRequestLike): Promise<DshHttpResponseLike> => {
     try {
-      assertSameOriginRequest(req, deps.allowedOrigins, { trustedHosts: deps.trustedHosts });
+      assertSameOriginRequest(req, deps.allowedOrigins, {
+        trustedHosts: deps.trustedHosts,
+        admittedPeer: admittedPeerRequests.has(req),
+      });
       assertValidContentLength(req);
       return await handler(req);
     } catch (error) {
@@ -2124,8 +2147,10 @@ export function registerHostHttpApi(
             query: normalized.query,
           };
 
+          const admittedPeer = peer !== undefined && peer !== null;
           assertSameOriginRequest(baseReq, deps.allowedOrigins, {
             trustedHosts: deps.trustedHosts,
+            admittedPeer,
           });
           assertValidContentLength(baseReq);
 
@@ -2136,6 +2161,7 @@ export function registerHostHttpApi(
             {
               allowedOrigins: deps.allowedOrigins,
               trustedHosts: deps.trustedHosts,
+              admittedPeer,
             },
           );
           writeNodeHttpJsonResponse(nodeRes, response);
@@ -2214,6 +2240,7 @@ export async function dispatchHostHttpRequest(
   options?: {
     readonly allowedOrigins?: readonly string[];
     readonly trustedHosts?: readonly string[];
+    readonly admittedPeer?: boolean;
   },
 ): Promise<DshHttpResponseLike> {
   const normalizedMethod = (req.method || 'GET').toUpperCase();
@@ -2230,12 +2257,21 @@ export async function dispatchHostHttpRequest(
     (route) => route.method === normalizedMethod && route.path === rawPath,
   );
   if (matched) {
+    if (options?.admittedPeer === true) {
+      admittedPeerRequests.add(req);
+      try {
+        return await matched.handler(req);
+      } finally {
+        admittedPeerRequests.delete(req);
+      }
+    }
     return await matched.handler(req);
   }
 
   try {
     assertSameOriginRequest(req, options?.allowedOrigins, {
       trustedHosts: options?.trustedHosts,
+      admittedPeer: options?.admittedPeer,
     });
   } catch (error) {
     return mapErrorToResponse(error);
