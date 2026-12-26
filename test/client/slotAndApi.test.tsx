@@ -18,6 +18,7 @@ import {
   inject,
   mountDuStyles,
   registerHostSettingsOpener,
+  resolveDefaultApiBasePath,
   toSafeHttpsUrl,
 } from '../../src/client/index.js';
 
@@ -44,13 +45,14 @@ describe('DSH dual slot registration & styles isolation', () => {
       settings: { openSection },
       slots: {
         inject(slotName, entry) {
-          injected.push({ slotName, entry });
+          injected.push({ slotName, entry: entry as Readonly<Record<string, unknown>> });
           return injected.length === 1 ? disposeFirst : { dispose: disposeSecond };
         },
       },
     };
 
-    expect(inject).toEqual({ optional: ['slots'] });
+    expect(Array.isArray(inject)).toBe(true);
+    expect(inject).toEqual(['slots']);
     const dispose = apply(ctx);
 
     expect(injected).toHaveLength(2);
@@ -86,8 +88,9 @@ describe('DSH dual slot registration & styles isolation', () => {
     expect(consumePendingNavigationIntent()).toBeNull();
   });
 
-  it('rolls back first slot registration when second slot injection throws and supports async ctx.inject fallback', () => {
+  it('rolls back first slot registration without crashing host Web startup when second slot injection throws, and supports async ctx.inject fallback', () => {
     const rollbackFirst = vi.fn();
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     const failingCtx: DshHostContextLike = {
       inject: vi.fn(),
       slots: {
@@ -100,8 +103,13 @@ describe('DSH dual slot registration & styles isolation', () => {
       },
     };
 
-    expect(() => apply(failingCtx)).toThrow('toolview slot unavailable');
+    const safeDispose = apply(failingCtx);
     expect(rollbackFirst).toHaveBeenCalledTimes(1);
+    expect(errorSpy).toHaveBeenCalledWith(
+      '[dsh-update-helper] client apply failed:',
+      expect.any(Error),
+    );
+    expect(() => safeDispose()).not.toThrow();
 
     // Async ctx.inject(['slots'], ...) fallback when ctx.slots is absent initially.
     const asyncSlotsInject = vi.fn();
@@ -121,6 +129,26 @@ describe('DSH dual slot registration & styles isolation', () => {
     });
     expect(asyncSlotsInject).toHaveBeenCalledTimes(2);
     disposeAsync();
+  });
+
+  it('resolves API base path safely against document.baseURI for subpaths and Electron schemes while keeping about:blank / root fallback clean', () => {
+    expect(
+      resolveDefaultApiBasePath('https://dsh.example.com/app/', 'https://dsh.example.com'),
+    ).toBe('https://dsh.example.com/app/dsh-update-helper/api');
+    expect(resolveDefaultApiBasePath('dsh-app://desktop/', 'dsh-app://desktop')).toBe(
+      'dsh-app://desktop/dsh-update-helper/api',
+    );
+    expect(resolveDefaultApiBasePath('app://dsh-client/', 'app://dsh-client')).toBe(
+      'app://dsh-client/dsh-update-helper/api',
+    );
+    expect(resolveDefaultApiBasePath('about:blank', 'null')).toBe('/dsh-update-helper/api');
+    expect(resolveDefaultApiBasePath('file:///Users/demo/index.html', 'null')).toBe(
+      '/dsh-update-helper/api',
+    );
+    expect(resolveDefaultApiBasePath('', undefined)).toBe('/dsh-update-helper/api');
+    expect(resolveDefaultApiBasePath('http://localhost:3000/', 'http://localhost:3000')).toBe(
+      '/dsh-update-helper/api',
+    );
   });
 
   it('prevents stale hot-reload cleanup from clobbering newer host settings opener', () => {

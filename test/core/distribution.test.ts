@@ -17,6 +17,7 @@ interface DistributionCheckHelpers {
   stripCssVarCalls: (input: string) => string;
   scanClientSourceSafety: (raw: string, rel?: string) => string[];
   validateCordisPatchContent: (raw: string) => string[];
+  validateCordisInjectContracts: (hostModule: unknown, clientModule: unknown) => string[];
 }
 
 async function loadDistributionHelpers(): Promise<DistributionCheckHelpers> {
@@ -206,6 +207,27 @@ describe('check-distribution stripCssVarCalls & color scanning (P1-5)', () => {
     expect(elapsedMs).toBeLessThan(2000);
     expect(stripped).toContain('#ff0000');
     expect(scanClientSourceSafety(adversarial, 'adversarial.css').length).toBeGreaterThan(0);
+  });
+});
+
+describe('check-distribution Cordis v4 inject contract validation', () => {
+  it('accepts host inject = [] and client inject = ["slots"] and rejects legacy { optional: [...] } objects', async () => {
+    const { validateCordisInjectContracts } = await loadDistributionHelpers();
+
+    expect(
+      validateCordisInjectContracts(
+        { inject: [], default: { inject: [] } },
+        { inject: ['slots'], default: { inject: ['slots'] } },
+      ),
+    ).toEqual([]);
+
+    const regressed = validateCordisInjectContracts(
+      { inject: { optional: ['webserver'] }, default: { inject: { optional: ['webserver'] } } },
+      { inject: { optional: ['slots'] }, default: { inject: { optional: ['slots'] } } },
+    );
+    expect(regressed).toHaveLength(4);
+    expect(regressed[0]).toContain('empty array []');
+    expect(regressed[2]).toContain("containing 'slots'");
   });
 });
 
