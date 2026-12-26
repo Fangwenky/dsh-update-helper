@@ -59,6 +59,37 @@ flowchart TD
 
 ---
 
+## UI Preview
+
+Native dual-theme Settings panel (`Settings → Plugins → Update & Plugin Manager`, powered by DSH `--dsw-alias-*` tokens) and main-chat preflight tool card (`tool.call.toolview`):
+
+### Dual-Theme Update & Plugin Dashboard (Dark & Light)
+
+| Dark Theme | Light Theme |
+| --- | --- |
+| ![Dark Mode Dashboard](docs/screenshots/01-dashboard-dark.png) | ![Light Mode Dashboard](docs/screenshots/02-dashboard-light.png) |
+| *Native dark-theme dashboard displaying the detected Desktop release (`v0.3.2 → v0.4.0-alpha.1`), breaking API change count, snapshot entry point, filter tabs, and per-plugin compatibility badges.* | *Full light-theme parity driven strictly by `--dsw-alias-*` semantic design tokens with zero hardcoded colors.* |
+
+### 4-Tier Preflight Compatibility & Static Scan
+
+![4-Tier Preflight Compatibility & Static Scan](docs/screenshots/03-preflight-4tier-dark.png)
+
+*Pre-upgrade safety plan surfacing host gates (`ACTIVE_LONG_CONNECTIONS`), release breaking-change summary, and 4-tier plugin classification—**Blocking** (with expandable static AST/regex file:line hits and migration links), **Co-Upgradeable**, **Unknown Risk**, and **Verified Compatible**—before any file is modified.*
+
+### Desktop Handoff Progress & 436px Snapshot Drawer
+
+![Desktop Handoff Progress & 436px Snapshot Drawer](docs/screenshots/04-snapshot-drawer-and-progress.png)
+
+*Track B Electron Desktop step-by-step handoff (atomic snapshot → pre-quarantine → `pending-plan.json` first-boot resume → official signed Desktop updater) alongside the 436px **Snapshot Rollback & Quarantine Restore** drawer listing quarantined plugins and `<100 KB` control-plane snapshots.*
+
+### Main-Chat `update_helper_preflight` Tool Summary Card
+
+![Main-Chat update_helper_preflight Tool Summary Card](docs/screenshots/05-chat-preflight-toolcard.png)
+
+*Read-only `update_helper_preflight` invocation rendered inline in DeepSeek Harness chat via `tool.call.toolview`, summarizing 4-tier compatibility counts, static-scan hits, and a direct button to open the full preflight view in Settings.*
+
+---
+
 ## Installation & Quick Start
 
 ### 1. Install as a DeepSeek Harness Plugin
