@@ -3,7 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 import semver from 'semver';
 import { resolveDshHomeDir, resolveProfileDir } from '../core/paths.js';
-import { safeExecFile } from '../core/security.js';
+import {
+  assertPathWithinRoot,
+  normalizePathForComparison,
+  safeExecFile,
+} from '../core/security.js';
 import type {
   DshDistributionKind,
   DshReleaseChannel,
@@ -18,6 +22,7 @@ import {
 
 const MIN_DISCOVERED_NODE_VERSION = '20.0.0';
 const MAX_GIT_ANCESTOR_DEPTH = 6;
+const MAX_PACKAGE_JSON_BYTES = 1024 * 1024; // 1 MiB
 const VALID_CHANNELS = new Set<DshReleaseChannel>(['latest', 'next', 'alpha', 'nightly', 'custom']);
 
 export interface HostDetectorFs {
@@ -26,6 +31,7 @@ export interface HostDetectorFs {
   isDirectorySync(dirPath: string): boolean;
   readFileSync(filePath: string): string;
   realpathSync?(filePath: string): string;
+  statSizeSync?(filePath: string): number | null;
 }
 
 export interface HostDetectorDeps {
@@ -50,6 +56,19 @@ export interface DetectHostOptions {
   readonly dshHomeDir?: string;
 }
 
+function readBoundedRealFileSync(filePath: string, maxBytes: number): string {
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size > maxBytes) {
+      throw new Error(`File ${filePath} is not a regular file within ${maxBytes} bytes.`);
+    }
+    return fs.readFileSync(fd, 'utf8');
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 const defaultHostDetectorFs: HostDetectorFs = {
   existsSync(filePath: string): boolean {
     return fs.existsSync(filePath);
@@ -65,10 +84,18 @@ const defaultHostDetectorFs: HostDetectorFs = {
     }
   },
   readFileSync(filePath: string): string {
-    return fs.readFileSync(filePath, 'utf8');
+    return readBoundedRealFileSync(filePath, MAX_PACKAGE_JSON_BYTES);
   },
   realpathSync(filePath: string): string {
     return fs.realpathSync(filePath);
+  },
+  statSizeSync(filePath: string): number | null {
+    try {
+      const st = fs.statSync(filePath);
+      return st.isFile() ? st.size : null;
+    } catch {
+      return null;
+    }
   },
 };
 
@@ -84,14 +111,14 @@ function isElectronBinaryPath(filePath: string | null | undefined): boolean {
   if (!filePath) {
     return false;
   }
-  const normalized = normalizeSlashes(filePath).toLowerCase();
+  const normalized = normalizeSlashes(filePath).toLowerCase().replace(/\/+$/, '');
   return (
-    normalized.includes('deepseek harness.app') ||
-    normalized.endsWith('/deepseek harness.exe') ||
-    normalized.includes('/deepseek harness/') ||
-    normalized.endsWith('/electron') ||
-    normalized.endsWith('/electron.exe') ||
-    normalized.includes('electron.app')
+    /(?:^|\/)deepseek harness(?:\.app|\.exe|\/|$)/.test(normalized) ||
+    /(?:^|\/)(?:opt|usr\/lib|usr\/share|usr\/local\/lib|\.local\/share|applications)\/deepseek-harness(?:\/|$)/.test(
+      normalized,
+    ) ||
+    normalized.endsWith('/deepseek-harness') ||
+    /(?:^|\/)electron(?:\.app|\.exe|\/|$)/.test(normalized)
   );
 }
 
@@ -225,12 +252,26 @@ function getDesktopBundledNodeCandidates(
   return [...new Set(candidates)];
 }
 
+function stripWindowsPathQuotes(entry: string, platform: NodeJS.Platform): string {
+  const trimmed = entry.trim();
+  if (
+    platform === 'win32' &&
+    trimmed.length >= 2 &&
+    trimmed.startsWith('"') &&
+    trimmed.endsWith('"')
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
 /**
  * Discovers a usable Node.js (>= 20) runtime with priority:
  * 1. `process.execPath` (current Node process when not Electron app binary)
  * 2. `node` / `node.exe` found on `PATH` with version >= 20
  * 3. DSH Desktop bundled Node runtime (macOS / Windows / Linux standard install paths)
- * 4. Fallback to current process metadata.
+ * 4. Fallback: returns current process for standalone Node, or `version: '0.0.0'` for Electron
+ *    so GUI executables are never misreported as a standalone Node >= 20 CLI runtime.
  */
 export async function discoverNodeRuntime(
   deps: HostDetectorDeps = {},
@@ -267,7 +308,7 @@ export async function discoverNodeRuntime(
   const nodeBinName = platform === 'win32' ? 'node.exe' : 'node';
   const pathDirs = rawPath
     .split(pathDelimiter)
-    .map((entry) => entry.trim())
+    .map((entry) => stripWindowsPathQuotes(entry, platform))
     .filter((entry) => entry.length > 0);
 
   for (const dir of pathDirs) {
@@ -301,12 +342,35 @@ export async function discoverNodeRuntime(
     }
   }
 
-  // 4. Fallback to current process
+  // 4. Fallback: never report an Electron GUI binary as a valid Node >= 20 CLI runtime
+  if (runningAsElectron) {
+    return {
+      executablePath: '',
+      version: '0.0.0',
+      source: 'current-process',
+    };
+  }
+
   return {
     executablePath: execPath,
     version: currentNodeVersion,
     source: 'current-process',
   };
+}
+
+function isContainedInDir(
+  rootDir: string,
+  candidatePath: string,
+  platform: NodeJS.Platform,
+): boolean {
+  const p = getPathModule(platform);
+  const normRoot = normalizePathForComparison(p.resolve(rootDir), platform);
+  const normCandidate = normalizePathForComparison(p.resolve(candidatePath), platform);
+  const rel = p.relative(normRoot, normCandidate);
+  if (rel === '') {
+    return true;
+  }
+  return rel !== '..' && !rel.startsWith(`..${p.sep}`) && !p.isAbsolute(rel);
 }
 
 function discoverAvailableProfiles(
@@ -327,15 +391,41 @@ function discoverAvailableProfiles(
     return [];
   }
 
+  const useRealContainment = fileSystem === defaultHostDetectorFs && platform === process.platform;
+  let realProfilesRoot = profilesRoot;
+  if (fileSystem.realpathSync) {
+    try {
+      realProfilesRoot = fileSystem.realpathSync(profilesRoot);
+    } catch {
+      realProfilesRoot = profilesRoot;
+    }
+  }
+
   const profiles: string[] = [];
   for (const entry of entries) {
     try {
       const safeName = validateSafeIdentifier(entry, 'profile');
-      if (fileSystem.isDirectorySync(p.join(profilesRoot, safeName))) {
+      const candidatePath = p.join(profilesRoot, safeName);
+
+      if (useRealContainment) {
+        assertPathWithinRoot(profilesRoot, candidatePath);
+      } else if (fileSystem.realpathSync) {
+        let resolvedCandidate: string;
+        try {
+          resolvedCandidate = fileSystem.realpathSync(candidatePath);
+        } catch {
+          continue;
+        }
+        if (!isContainedInDir(realProfilesRoot, resolvedCandidate, platform)) {
+          continue;
+        }
+      }
+
+      if (fileSystem.isDirectorySync(candidatePath)) {
         profiles.push(safeName);
       }
     } catch {
-      // Ignore invalid/hidden directory entries inside profiles/
+      // Skip invalid identifiers or symlinks escaping profilesRoot
     }
   }
   return profiles.sort();
@@ -361,8 +451,22 @@ function hasGitAncestor(
   return false;
 }
 
+function isEphemeralDlxOrNpxPath(targetPath: string): boolean {
+  const normalized = normalizeSlashes(targetPath).toLowerCase();
+  return (
+    normalized.includes('/_npx/') ||
+    normalized.includes('/npm-cache/_npx/') ||
+    normalized.includes('/pnpm/dlx/') ||
+    normalized.includes('/pnpm-cache/dlx/') ||
+    normalized.includes('/dlx/')
+  );
+}
+
 function isPnpmGlobalPath(targetPath: string): boolean {
   const normalized = normalizeSlashes(targetPath).toLowerCase();
+  if (isEphemeralDlxOrNpxPath(normalized)) {
+    return false;
+  }
   return (
     normalized.includes('/pnpm/global/') ||
     normalized.includes('/pnpm-global/') ||
@@ -374,9 +478,33 @@ function isPnpmGlobalPath(targetPath: string): boolean {
   );
 }
 
-function isNpxEphemeralPath(targetPath: string): boolean {
+function isExplicitNpmGlobalPath(targetPath: string, env: NodeJS.ProcessEnv): boolean {
   const normalized = normalizeSlashes(targetPath).toLowerCase();
-  return normalized.includes('/_npx/') || normalized.includes('/npm-cache/_npx/');
+  if (!normalized.includes('/node_modules/@deepseek-ai/dsh')) {
+    return false;
+  }
+
+  const npmPrefix = env.npm_config_prefix?.trim();
+  if (npmPrefix) {
+    const normPrefix = normalizeSlashes(npmPrefix).toLowerCase().replace(/\/+$/, '');
+    if (normPrefix.length > 0 && normalized.startsWith(`${normPrefix}/`)) {
+      return true;
+    }
+  }
+
+  return (
+    normalized.includes('/usr/local/lib/node_modules/') ||
+    normalized.includes('/usr/lib/node_modules/') ||
+    normalized.includes('/opt/homebrew/lib/node_modules/') ||
+    normalized.includes('/.nvm/versions/node/') ||
+    normalized.includes('/.fnm/node-versions/') ||
+    normalized.includes('/.volta/tools/') ||
+    normalized.includes('/.asdf/installs/nodejs/') ||
+    normalized.includes('/.npm-global/') ||
+    normalized.includes('/npm-global/') ||
+    normalized.includes('/appdata/roaming/npm/node_modules/') ||
+    normalized.includes('/program files/nodejs/node_modules/')
+  );
 }
 
 function defaultResolveDshPackageJsonPath(
@@ -388,12 +516,20 @@ function defaultResolveDshPackageJsonPath(
   const p = getPathModule(platform);
   const candidates: string[] = [];
 
-  if (env.DSH_INSTALL_DIR?.trim()) {
+  if (env.DSH_INSTALL_DIR !== undefined) {
+    if (CONTROL_CHARS_RE.test(env.DSH_INSTALL_DIR)) {
+      throw new SecurityValidationError(
+        'INVALID_TARGET_PATH',
+        `DSH_INSTALL_DIR contains forbidden control characters: ${JSON.stringify(env.DSH_INSTALL_DIR)}`,
+      );
+    }
     const base = env.DSH_INSTALL_DIR.trim();
-    candidates.push(
-      p.join(base, 'package.json'),
-      p.join(base, 'node_modules', '@deepseek-ai', 'dsh', 'package.json'),
-    );
+    if (base) {
+      candidates.push(
+        p.join(base, 'package.json'),
+        p.join(base, 'node_modules', '@deepseek-ai', 'dsh', 'package.json'),
+      );
+    }
   }
 
   candidates.push(p.join(cwd, 'node_modules', '@deepseek-ai', 'dsh', 'package.json'));
@@ -411,8 +547,18 @@ function readPackageJsonSafe(
   fileSystem: HostDetectorFs,
 ): { readonly name?: string; readonly version?: string } | null {
   try {
-    const parsed = JSON.parse(fileSystem.readFileSync(pkgPath)) as unknown;
-    if (!parsed || typeof parsed !== 'object') {
+    if (fileSystem.statSizeSync) {
+      const size = fileSystem.statSizeSync(pkgPath);
+      if (size === null || size > MAX_PACKAGE_JSON_BYTES) {
+        return null;
+      }
+    }
+    const rawText = fileSystem.readFileSync(pkgPath);
+    if (Buffer.byteLength(rawText, 'utf8') > MAX_PACKAGE_JSON_BYTES) {
+      return null;
+    }
+    const parsed = JSON.parse(rawText) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       return null;
     }
     const rec = parsed as Record<string, unknown>;
@@ -467,7 +613,9 @@ function classifyDistribution(input: {
   readonly execPath: string;
   readonly installDir: string | null;
   readonly anchorPackageJson: string | null;
+  readonly anchorPkgName?: string;
   readonly appUpdateYmlPath?: string;
+  readonly env: NodeJS.ProcessEnv;
   readonly platform: NodeJS.Platform;
   readonly fileSystem: HostDetectorFs;
 }): DshDistributionKind {
@@ -477,7 +625,9 @@ function classifyDistribution(input: {
     execPath,
     installDir,
     anchorPackageJson,
+    anchorPkgName,
     appUpdateYmlPath,
+    env,
     platform,
     fileSystem,
   } = input;
@@ -494,6 +644,10 @@ function classifyDistribution(input: {
   }
 
   // 2. Inspect INSTALL_ANCHOR (@deepseek-ai/dsh/package.json or installDir)
+  if (anchorPkgName !== undefined && anchorPkgName !== '@deepseek-ai/dsh') {
+    return 'unknown';
+  }
+
   const anchorDir = anchorPackageJson
     ? getPathModule(platform).dirname(anchorPackageJson)
     : installDir;
@@ -510,7 +664,8 @@ function classifyDistribution(input: {
     }
   }
 
-  if (isNpxEphemeralPath(anchorDir) || isNpxEphemeralPath(resolvedAnchor)) {
+  // Check ephemeral npx / pnpm dlx BEFORE pnpm global store
+  if (isEphemeralDlxOrNpxPath(anchorDir) || isEphemeralDlxOrNpxPath(resolvedAnchor)) {
     return 'npx-ephemeral';
   }
 
@@ -522,7 +677,12 @@ function classifyDistribution(input: {
     return 'pnpm-global';
   }
 
-  return 'npm-global';
+  // Require explicit global npm install evidence before enabling self-upgrade
+  if (isExplicitNpmGlobalPath(anchorDir, env) || isExplicitNpmGlobalPath(resolvedAnchor, env)) {
+    return 'npm-global';
+  }
+
+  return 'unknown';
 }
 
 function resolveDshHomeForPlatform(
@@ -531,6 +691,18 @@ function resolveDshHomeForPlatform(
   platform: NodeJS.Platform,
   homeDir: string,
 ): string {
+  if (override !== undefined && CONTROL_CHARS_RE.test(override)) {
+    throw new SecurityValidationError(
+      'INVALID_DSH_HOME',
+      `DSH_HOME override contains forbidden control characters: ${JSON.stringify(override)}`,
+    );
+  }
+  if (env.DSH_HOME !== undefined && CONTROL_CHARS_RE.test(env.DSH_HOME)) {
+    throw new SecurityValidationError(
+      'INVALID_DSH_HOME',
+      `DSH_HOME environment variable contains forbidden control characters: ${JSON.stringify(env.DSH_HOME)}`,
+    );
+  }
   if (platform === process.platform && homeDir === os.homedir()) {
     return resolveDshHomeDir(override, env);
   }
@@ -576,6 +748,13 @@ export async function detectHostEnvironment(
   const now = deps.now ?? (() => new Date());
   const fileSystem = deps.fs ?? defaultHostDetectorFs;
 
+  if (env.DSH_INSTALL_DIR !== undefined && CONTROL_CHARS_RE.test(env.DSH_INSTALL_DIR)) {
+    throw new SecurityValidationError(
+      'INVALID_TARGET_PATH',
+      `DSH_INSTALL_DIR contains forbidden control characters: ${JSON.stringify(env.DSH_INSTALL_DIR)}`,
+    );
+  }
+
   const dshHomeDir = resolveDshHomeForPlatform(options.dshHomeDir, env, platform, homeDir);
   const availableProfiles = discoverAvailableProfiles(dshHomeDir, platform, fileSystem);
 
@@ -613,20 +792,28 @@ export async function detectHostEnvironment(
   }
 
   const profileDir = resolveProfileDirForPlatform(dshHomeDir, activeProfile, platform);
+  const anchorPkg = anchorPackageJson ? readPackageJsonSafe(anchorPackageJson, fileSystem) : null;
+
   const distribution = classifyDistribution({
     activeProfile,
     versions,
     execPath,
     installDir,
     anchorPackageJson,
+    anchorPkgName: anchorPkg?.name,
     appUpdateYmlPath: deps.appUpdateYmlPath,
+    env,
     platform,
     fileSystem,
   });
 
-  const anchorPkg = anchorPackageJson ? readPackageJsonSafe(anchorPackageJson, fileSystem) : null;
   const rawVersion =
-    deps.hostDshVersion?.trim() || env.DSH_VERSION?.trim() || anchorPkg?.version?.trim() || '0.0.0';
+    deps.hostDshVersion?.trim() ||
+    env.DSH_VERSION?.trim() ||
+    (anchorPkg?.name === '@deepseek-ai/dsh' || anchorPkg?.name === undefined
+      ? anchorPkg?.version?.trim()
+      : undefined) ||
+    '0.0.0';
   const dshVersion = semver.valid(rawVersion) ?? '0.0.0';
   const dshChannel = inferDshChannel(dshVersion, env.DSH_CHANNEL);
 

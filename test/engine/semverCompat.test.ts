@@ -169,5 +169,60 @@ describe('semverCompat (official evaluatePluginCompatibility replica)', () => {
     expect(
       classifyPluginSource({ packageName: 'dsh-agent-compare', dependencySpec: '^1.0.0' }),
     ).toBe('npm');
+
+    // [P1-8] Tarball with query/hash, uppercase extension, GitHub release download, and lookalike host
+    expect(
+      classifyPluginSource({
+        packageName: 'pkg',
+        dependencySpec: 'https://example.com/pkg-1.0.0.TGZ?token=abc#frag',
+      }),
+    ).toBe('tarball');
+    expect(
+      classifyPluginSource({
+        packageName: 'pkg',
+        dependencySpec: 'https://github.com/owner/repo/releases/download/v1.0.0/pkg.tar.gz',
+      }),
+    ).toBe('tarball');
+    expect(
+      classifyPluginSource({
+        packageName: 'pkg',
+        dependencySpec: 'https://evil-github.com/owner/repo',
+      }),
+    ).toBe('tarball');
+    expect(
+      classifyPluginSource({
+        packageName: 'pkg',
+        dependencySpec: 'https://github.com/owner/repo',
+      }),
+    ).toBe('github');
+    expect(
+      classifyPluginSource({
+        packageName: 'pkg',
+        dependencySpec: 'FILE:../local-plugin',
+      }),
+    ).toBe('local-link');
+  });
+
+  it('[P1-7, P2-2] validates targetDshVersion before reading file, handles top-level exemption arrays, and rejects empty OR wildcard branches', () => {
+    // Invalid targetDshVersion must throw instead of being swallowed
+    expect(() =>
+      readCompatibilityExemptionsFile('/nonexistent/compat.json', 'not-semver'),
+    ).toThrow();
+
+    // Top-level array + prototype pollution key filtering
+    const arrResult = evaluateCompatibilityExemptions(
+      [
+        { packageName: 'arr-plugin', dshVersion: '0.3.0' },
+        { packageName: '__proto__', dshVersion: '0.3.0' },
+      ],
+      '0.4.0-alpha.1',
+    );
+    expect(arrResult).toHaveLength(1);
+    expect(arrResult[0]?.pluginKey).toBe('arr-plugin');
+    expect(arrResult[0]?.expiresAtTarget).toBe(true);
+
+    // Empty OR branch must not be marked wildcard
+    const emptyBranch = evaluatePluginCompatibility({ engines: { dsh: '* || ' } }, '0.4.0-alpha.1');
+    expect(emptyBranch.isWildcardRange).toBe(false);
   });
 });

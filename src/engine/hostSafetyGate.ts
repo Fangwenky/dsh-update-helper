@@ -6,6 +6,9 @@ import { normalizePathForComparison } from '../core/security.js';
 import type { HostEnvironmentInfo, HostGateFinding, LockfileRecord } from '../core/types.js';
 import type { CompatibilityExemptionEntry } from './semverCompat.js';
 
+export const DEFAULT_REQUIRED_NODE_RANGE = '>=20.11.0';
+const MAX_LOCK_FILE_BYTES = 512 * 1024; // 512 KiB
+
 const CRITICAL_CORE_PACKAGES = new Set([
   '@deepseek-ai/dsh-storage-domain',
   '@deepseek-ai/cordis',
@@ -27,14 +30,13 @@ const KNOWN_INSTALL_RUNTIME_DIRS = new Set([
   'crashpad',
 ]);
 
-const SUSPICIOUS_WORKSPACE_DIR_NAMES = new Set([
+const BASE_SUSPICIOUS_WORKSPACE_DIR_NAMES = new Set([
   'workspace',
   'workspaces',
   'projects',
   'repos',
   'repositories',
   'code',
-  'src',
   'work',
 ]);
 
@@ -77,16 +79,24 @@ function defaultIsProcessAlive(pid: number): boolean {
 }
 
 function defaultReadLockFile(lockFilePath: string): LockfileRecord | null {
+  let fd: number | null = null;
   try {
-    if (!fs.existsSync(lockFilePath)) {
+    fd = fs.openSync(lockFilePath, 'r');
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size > MAX_LOCK_FILE_BYTES) {
       return null;
     }
-    const parsed = JSON.parse(fs.readFileSync(lockFilePath, 'utf8')) as unknown;
-    if (!parsed || typeof parsed !== 'object') {
+    const parsed = JSON.parse(fs.readFileSync(fd, 'utf8')) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       return null;
     }
     const rec = parsed as Record<string, unknown>;
-    if (typeof rec.pid !== 'number' || typeof rec.startedAt !== 'string') {
+    if (
+      typeof rec.pid !== 'number' ||
+      !Number.isInteger(rec.pid) ||
+      rec.pid <= 0 ||
+      typeof rec.startedAt !== 'string'
+    ) {
       return null;
     }
     return {
@@ -98,6 +108,14 @@ function defaultReadLockFile(lockFilePath: string): LockfileRecord | null {
     };
   } catch {
     return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close error
+      }
+    }
   }
 }
 
@@ -137,7 +155,7 @@ function isWindowsPathInside(parentDir: string, candidatePath: string): boolean 
 
 /**
  * Evaluates all 6 host safety gates for an upgrade/downgrade preflight check:
- * 1. `NODE_VERSION_TOO_LOW` (blocker)
+ * 1. `NODE_VERSION_TOO_LOW` (blocker — falls back to `DEFAULT_REQUIRED_NODE_RANGE` when offline)
  * 2. `WINDOWS_WORKSPACE_IN_INSTALL_DIR` (blocker — guards against #16390)
  * 3. `CORE_PACKAGE_SHADOWED` (blocker for critical core packages, warning otherwise — guards against #13385)
  * 4. `ACTIVE_PROCESS_LOCK` (warning)
@@ -148,35 +166,39 @@ export function evaluateHostSafetyGates(input: HostSafetyGateInput): readonly Ho
   const findings: HostGateFinding[] = [];
   const { env, targetDshVersion } = input;
 
-  // 1. NODE_VERSION_TOO_LOW
-  if (input.requiredNodeRange && input.requiredNodeRange.trim().length > 0) {
-    const range = input.requiredNodeRange.trim();
-    const currentNode = semver.valid(env.nodeRuntime.version);
-    const validRange = semver.validRange(range, { includePrerelease: true });
-    if (
-      validRange !== null &&
-      (!currentNode || !semver.satisfies(currentNode, range, { includePrerelease: true }))
-    ) {
-      findings.push({
-        code: 'NODE_VERSION_TOO_LOW',
-        severity: 'blocker',
-        title: 'Node.js runtime version does not meet target DSH requirement',
-        detail: `Current Node.js is v${env.nodeRuntime.version}, but DSH ${targetDshVersion} requires Node.js ${range}.`,
-        remediation: `Upgrade Node.js to a version satisfying "${range}" before upgrading DSH to ${targetDshVersion}.`,
-        evidencePaths: [env.nodeRuntime.executablePath],
-      });
-    }
+  // 1. NODE_VERSION_TOO_LOW (offline-safe minimum baseline >=20.11.0)
+  const effectiveNodeRange = input.requiredNodeRange?.trim() || DEFAULT_REQUIRED_NODE_RANGE;
+  const currentNode = semver.valid(env.nodeRuntime.version);
+  const validRange = semver.validRange(effectiveNodeRange, { includePrerelease: true });
+  if (
+    validRange !== null &&
+    (!currentNode ||
+      currentNode === '0.0.0' ||
+      !semver.satisfies(currentNode, effectiveNodeRange, { includePrerelease: true }))
+  ) {
+    findings.push({
+      code: 'NODE_VERSION_TOO_LOW',
+      severity: 'blocker',
+      title: 'Node.js runtime version does not meet target DSH requirement',
+      detail: `Current Node.js is v${env.nodeRuntime.version}, but DSH ${targetDshVersion} requires Node.js ${effectiveNodeRange}.`,
+      remediation: `Upgrade Node.js to a version satisfying "${effectiveNodeRange}" before upgrading DSH to ${targetDshVersion}.`,
+      evidencePaths: env.nodeRuntime.executablePath ? [env.nodeRuntime.executablePath] : undefined,
+    });
   }
 
   // 2. WINDOWS_WORKSPACE_IN_INSTALL_DIR (#16390)
   if (env.platform === 'win32' && env.installDir) {
     const endangeredPaths: string[] = [];
     const candidateWorkspaces: string[] = [];
-    if (input.cwd) {
-      candidateWorkspaces.push(input.cwd);
+    if (typeof input.cwd === 'string' && input.cwd.trim().length > 0) {
+      candidateWorkspaces.push(input.cwd.trim());
     }
     if (input.workspacePaths) {
-      candidateWorkspaces.push(...input.workspacePaths);
+      for (const ws of input.workspacePaths) {
+        if (typeof ws === 'string' && ws.trim().length > 0) {
+          candidateWorkspaces.push(ws.trim());
+        }
+      }
     }
 
     for (const wsPath of candidateWorkspaces) {
@@ -188,12 +210,16 @@ export function evaluateHostSafetyGates(input: HostSafetyGateInput): readonly Ho
     const dirEntries =
       input.installDirEntries ??
       (input.inspectInstallDirEntries ?? defaultInspectInstallDirEntries)(env.installDir);
+    const isDesktop = env.distribution === 'electron-desktop';
     for (const entry of dirEntries) {
       const lower = entry.name.toLowerCase();
       if (KNOWN_INSTALL_RUNTIME_DIRS.has(lower)) {
         continue;
       }
-      if (entry.hasGitDir || SUSPICIOUS_WORKSPACE_DIR_NAMES.has(lower)) {
+      // Only flag `src` heuristic for Electron Desktop install dirs (avoid false positives on git-source/npm-global)
+      const isSuspiciousName =
+        BASE_SUSPICIOUS_WORKSPACE_DIR_NAMES.has(lower) || (isDesktop && lower === 'src');
+      if (entry.hasGitDir || isSuspiciousName) {
         endangeredPaths.push(path.win32.join(env.installDir, entry.name));
       }
     }
@@ -251,7 +277,13 @@ export function evaluateHostSafetyGates(input: HostSafetyGateInput): readonly Ho
 
   if (lockFilePath) {
     const lockRecord = readLock(lockFilePath);
-    if (lockRecord && lockRecord.pid !== currentPid && isAlive(lockRecord.pid)) {
+    if (
+      lockRecord &&
+      Number.isInteger(lockRecord.pid) &&
+      lockRecord.pid > 0 &&
+      lockRecord.pid !== currentPid &&
+      isAlive(lockRecord.pid)
+    ) {
       findings.push({
         code: 'ACTIVE_PROCESS_LOCK',
         severity: 'warning',

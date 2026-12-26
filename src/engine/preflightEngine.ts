@@ -39,6 +39,7 @@ import {
 import { CommunityCatalogClient, toPluginCommunityMeta } from './communityCatalog.js';
 import { type HostDetectorDeps, detectHostEnvironment } from './hostDetector.js';
 import {
+  DEFAULT_REQUIRED_NODE_RANGE,
   type HostSafetyGateInput,
   type ShadowedPackageEvidence,
   evaluateHostSafetyGates,
@@ -56,11 +57,15 @@ import {
   readCompatibilityExemptionsFile,
 } from './semverCompat.js';
 import {
+  extractShadowedCorePackagesFromManifest,
   loadBreakingRuleset,
   scanCordisPatchFile,
+  scanNodeModulesForCoreShadowing,
   scanPluginDirectory,
   selectActiveBreakingRules,
 } from './staticScanner.js';
+
+const MAX_CONTROL_FILE_BYTES = 1024 * 1024; // 1 MiB
 
 export interface DiscoveredPluginRecord {
   readonly id: string;
@@ -102,6 +107,11 @@ export interface EngineStatusSummary {
   readonly report: PreflightReport;
 }
 
+interface ComputedPreflightBundle {
+  readonly report: PreflightReport;
+  readonly releaseInfo: ReleaseInfo;
+}
+
 const RISK_SORT_ORDER: Readonly<Record<PluginRiskLevel, number>> = {
   blocking: 0,
   'co-upgrade-available': 1,
@@ -109,12 +119,38 @@ const RISK_SORT_ORDER: Readonly<Record<PluginRiskLevel, number>> = {
   compatible: 3,
 };
 
-function readJsonFileSafe(filePath: string): unknown | null {
+function readBoundedUtf8Safe(
+  filePath: string,
+  maxBytes: number = MAX_CONTROL_FILE_BYTES,
+): string | null {
+  let fd: number | null = null;
   try {
-    if (!fs.existsSync(filePath)) {
+    fd = fs.openSync(filePath, 'r');
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size > maxBytes) {
       return null;
     }
-    return JSON.parse(fs.readFileSync(filePath, 'utf8')) as unknown;
+    return fs.readFileSync(fd, 'utf8');
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close error
+      }
+    }
+  }
+}
+
+function readJsonFileSafe(filePath: string): unknown | null {
+  const rawText = readBoundedUtf8Safe(filePath, MAX_CONTROL_FILE_BYTES);
+  if (rawText === null) {
+    return null;
+  }
+  try {
+    return JSON.parse(rawText) as unknown;
   } catch {
     return null;
   }
@@ -124,7 +160,7 @@ function readPreferencesSafe(dshHomeDir: string): UserPreferences {
   try {
     const { preferencesFile } = resolveUpdateHelperPaths(dshHomeDir);
     const raw = readJsonFileSafe(preferencesFile);
-    if (!raw || typeof raw !== 'object') {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
       return { pinnedPlugins: [] };
     }
     const rec = raw as Record<string, unknown>;
@@ -176,21 +212,21 @@ function readQuarantineRecordsSafe(
 }
 
 interface CordisPatchSummary {
-  readonly disabledByPackage: ReadonlyMap<string, boolean>;
+  readonly disabledByKey: ReadonlyMap<string, boolean>;
   readonly mountCountByPackage: ReadonlyMap<string, number>;
   readonly idByPackage: ReadonlyMap<string, string>;
 }
 
 function parseCordisPatchSummary(patchFilePath: string): CordisPatchSummary {
-  const disabledByPackage = new Map<string, boolean>();
+  const disabledByKey = new Map<string, boolean>();
   const mountCountByPackage = new Map<string, number>();
   const idByPackage = new Map<string, string>();
 
   try {
-    if (!fs.existsSync(patchFilePath)) {
-      return { disabledByPackage, mountCountByPackage, idByPackage };
+    const raw = readBoundedUtf8Safe(patchFilePath, MAX_CONTROL_FILE_BYTES);
+    if (raw === null) {
+      return { disabledByKey, mountCountByPackage, idByPackage };
     }
-    const raw = fs.readFileSync(patchFilePath, 'utf8');
     const doc = parseDocument(raw, {
       customTags: [
         {
@@ -203,7 +239,7 @@ function parseCordisPatchSummary(patchFilePath: string): CordisPatchSummary {
     });
     const parsed = doc.toJS() as unknown;
     if (!Array.isArray(parsed)) {
-      return { disabledByPackage, mountCountByPackage, idByPackage };
+      return { disabledByKey, mountCountByPackage, idByPackage };
     }
 
     for (const op of parsed) {
@@ -230,11 +266,16 @@ function parseCordisPatchSummary(patchFilePath: string): CordisPatchSummary {
         if (Array.isArray(opRec.insert)) {
           mountCountByPackage.set(key, (mountCountByPackage.get(key) ?? 0) + 1);
         }
-        if (id && !idByPackage.has(key)) {
-          idByPackage.set(key, id);
+        if (id && name && !idByPackage.has(name)) {
+          idByPackage.set(name, id);
         }
         if (typeof rec.disabled === 'boolean') {
-          disabledByPackage.set(key, rec.disabled);
+          if (name) {
+            disabledByKey.set(name, rec.disabled);
+          }
+          if (id) {
+            disabledByKey.set(id, rec.disabled);
+          }
         }
       }
     }
@@ -242,7 +283,7 @@ function parseCordisPatchSummary(patchFilePath: string): CordisPatchSummary {
     // Ignore malformed cordis.patch.yml during read-only inspection
   }
 
-  return { disabledByPackage, mountCountByPackage, idByPackage };
+  return { disabledByKey, mountCountByPackage, idByPackage };
 }
 
 function isSymlinkOutsideDir(rootDir: string, candidatePath: string): boolean {
@@ -294,7 +335,7 @@ async function defaultDiscoverPlugins(
 
   const profilePkgRaw = readJsonFileSafe(controlFiles.packageJson);
   const profileDeps = new Map<string, string>();
-  if (profilePkgRaw && typeof profilePkgRaw === 'object') {
+  if (profilePkgRaw && typeof profilePkgRaw === 'object' && !Array.isArray(profilePkgRaw)) {
     const rec = profilePkgRaw as Record<string, unknown>;
     for (const section of ['dependencies', 'optionalDependencies'] as const) {
       const sectionObj = rec[section];
@@ -338,7 +379,11 @@ async function defaultDiscoverPlugins(
         installPath = candidateDir;
         const pkgJsonPath = path.join(candidateDir, 'package.json');
         const parsedManifest = readJsonFileSafe(pkgJsonPath);
-        if (parsedManifest && typeof parsedManifest === 'object') {
+        if (
+          parsedManifest &&
+          typeof parsedManifest === 'object' &&
+          !Array.isArray(parsedManifest)
+        ) {
           manifest = parsedManifest as PluginPackageManifestLike;
         }
       }
@@ -354,7 +399,9 @@ async function defaultDiscoverPlugins(
       const invEntry = hostInventory.get(packageName);
       const id = invEntry?.id ?? patchSummary.idByPackage.get(packageName) ?? packageName;
       const quarantined = quarantinedSet.has(packageName);
-      const disabledInPatch = patchSummary.disabledByPackage.get(packageName) === true;
+      const disabledInPatch =
+        patchSummary.disabledByKey.get(packageName) === true ||
+        patchSummary.disabledByKey.get(id) === true;
       const enabled = !quarantined && !disabledInPatch;
       const fiberState: PluginFiberState = invEntry?.state ?? (enabled ? 'unknown' : 'disabled');
       const currentVersion =
@@ -389,7 +436,7 @@ async function defaultDiscoverPlugins(
   // Also inspect read-only global home plugins under ~/.dsh/package.json if present
   const homePkgPath = path.join(env.dshHomeDir, 'package.json');
   const homePkgRaw = readJsonFileSafe(homePkgPath);
-  if (homePkgRaw && typeof homePkgRaw === 'object') {
+  if (homePkgRaw && typeof homePkgRaw === 'object' && !Array.isArray(homePkgRaw)) {
     const homeDeps = new Map<string, string>();
     const rec = homePkgRaw as Record<string, unknown>;
     for (const section of ['dependencies', 'optionalDependencies'] as const) {
@@ -452,6 +499,17 @@ function buildEvidenceBadges(
     badges.push('生态: 可协同升级');
   }
   return badges;
+}
+
+function sanitizeOptionalHttpsUrl(rawUrl: string | undefined): string | undefined {
+  if (!rawUrl) {
+    return undefined;
+  }
+  try {
+    return sanitizeHttpsUrl(rawUrl);
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -541,11 +599,13 @@ export class PreflightEngine implements PreflightService {
   }
 
   /**
-   * Convenience status summary combining detected host environment, target release info,
-   * and latest preflight report.
+   * Convenience status summary combining detected host environment, target release metadata
+   * (including `publishedAt`, `releaseNotesUrl`, and combined `offlineDegraded`), and preflight report.
    */
   async getStatus(options?: PreflightOptions): Promise<EngineStatusSummary> {
-    const report = await this.runPreflight(options);
+    const { report, releaseInfo } = await this.computePreflight(options ?? {});
+    this.lastReport = report;
+
     const channel = options?.channel ?? report.env.dshChannel;
     const isUpToDate =
       semver.valid(report.env.dshVersion) !== null &&
@@ -557,8 +617,10 @@ export class PreflightEngine implements PreflightService {
       channel,
       isUpToDate,
       isDowngrade: report.isDowngrade,
+      publishedAt: releaseInfo.publishedAt,
+      releaseNotesUrl: sanitizeOptionalHttpsUrl(releaseInfo.releaseNotesUrl),
       breakingChangesCount: report.breakingChangesSummary.length,
-      offlineDegraded: report.catalogDegraded,
+      offlineDegraded: releaseInfo.offlineDegraded || report.catalogDegraded,
       lastCheckedAt: report.generatedAt,
     };
 
@@ -569,7 +631,7 @@ export class PreflightEngine implements PreflightService {
     };
   }
 
-  async runPreflight(options: PreflightOptions = {}): Promise<PreflightReport> {
+  private async computePreflight(options: PreflightOptions): Promise<ComputedPreflightBundle> {
     const startedAtMs = Date.now();
     const nowDate = this.now();
     const env = await this.detectEnvironment({ profile: options.profile });
@@ -611,6 +673,7 @@ export class PreflightEngine implements PreflightService {
       semver.lt(targetDshVersion, env.dshVersion);
 
     const activeRules = selectActiveBreakingRules(ruleset, env.dshVersion, targetDshVersion);
+    const shadowingRule = activeRules.find((rule) => rule.id === 'core-package-shadowing-risk');
     const breakingChangesSummary = activeRules
       .filter((rule) => !rule.crossVersion)
       .map((rule) => `[v${rule.introducedInDsh}] ${rule.title}`);
@@ -619,22 +682,43 @@ export class PreflightEngine implements PreflightService {
     const shadowedEvidence: ShadowedPackageEvidence[] = [];
     const intermediate = discoveredPlugins.map((plugin) => {
       const semverResult = evaluatePluginCompatibility(plugin.manifest, targetDshVersion);
-      const scanResult = plugin.installPath
-        ? scanPluginDirectory(plugin.installPath, activeRules, {
-            profileCordisMountCount: plugin.profileCordisMountCount,
-          })
-        : {
-            hits: [] as readonly StaticScanHit[],
-            warnings: {
-              hasNativeAddon: plugin.manifest.gypfile === true,
-              hasDoubleMount: (plugin.profileCordisMountCount ?? 0) > 1,
-              shadowsCorePackages: [] as readonly string[],
-              overridesPresetOrProjection: false,
-            },
-            filesScanned: 0,
-            bytesScanned: 0,
-            truncated: false,
-          };
+
+      let scanResult: ReturnType<typeof scanPluginDirectory>;
+      if (plugin.installPath) {
+        scanResult = scanPluginDirectory(plugin.installPath, activeRules, {
+          profileCordisMountCount: plugin.profileCordisMountCount,
+        });
+      } else {
+        // Fallback: inspect manifest directly when installPath is absent (#13385)
+        const manifestShadowed = extractShadowedCorePackagesFromManifest(plugin.manifest);
+        const fallbackHits: StaticScanHit[] = [];
+        if (shadowingRule) {
+          for (const pkgName of manifestShadowed) {
+            fallbackHits.push({
+              ruleId: shadowingRule.id,
+              severity: shadowingRule.severity,
+              introducedInDsh: shadowingRule.introducedInDsh,
+              symbolOrPattern: `dependencies.${pkgName}`,
+              file: 'package.json',
+              line: 1,
+              snippet: `Manifest declares core package: ${pkgName}`,
+              upgradeGuideUrl: sanitizeHttpsUrl(shadowingRule.upgradeGuideUrl),
+            });
+          }
+        }
+        scanResult = {
+          hits: fallbackHits,
+          warnings: {
+            hasNativeAddon: plugin.manifest.gypfile === true,
+            hasDoubleMount: (plugin.profileCordisMountCount ?? 0) > 1,
+            shadowsCorePackages: manifestShadowed,
+            overridesPresetOrProjection: false,
+          },
+          filesScanned: 0,
+          bytesScanned: 0,
+          truncated: false,
+        };
+      }
 
       for (const shadowedPkg of scanResult.warnings.shadowsCorePackages) {
         shadowedEvidence.push({
@@ -657,6 +741,41 @@ export class PreflightEngine implements PreflightService {
         needsCoUpgradeLookup,
       };
     });
+
+    // Profile-level #13385 core package shadowing checks (profile package.json + profile node_modules/@deepseek-ai/*)
+    let profileControlFiles: ReturnType<typeof resolveProfileControlFiles> | null = null;
+    try {
+      profileControlFiles = resolveProfileControlFiles(env.dshHomeDir, env.activeProfile);
+    } catch {
+      profileControlFiles = null;
+    }
+
+    if (profileControlFiles) {
+      const profilePkgRaw = readJsonFileSafe(profileControlFiles.packageJson);
+      if (profilePkgRaw && typeof profilePkgRaw === 'object' && !Array.isArray(profilePkgRaw)) {
+        for (const shadowedPkg of extractShadowedCorePackagesFromManifest(
+          profilePkgRaw as Record<string, unknown>,
+        )) {
+          shadowedEvidence.push({
+            packageName: shadowedPkg,
+            shadowedByPlugin: `profile:${env.activeProfile}`,
+            evidencePath: profileControlFiles.packageJson,
+          });
+        }
+      }
+
+      const profileNodeModulesShadows = scanNodeModulesForCoreShadowing(
+        profileControlFiles.nodeModulesDir,
+        profileControlFiles.profileDir,
+      );
+      for (const nested of profileNodeModulesShadows) {
+        shadowedEvidence.push({
+          packageName: nested.packageName,
+          shadowedByPlugin: `profile:${env.activeProfile}`,
+          evidencePath: nested.entryPath,
+        });
+      }
+    }
 
     // Parallel co-upgrade lookup (bounded concurrency <= 6 inside RegistryClient)
     const candidateQueries: PluginCandidateQuery[] = intermediate
@@ -768,14 +887,6 @@ export class PreflightEngine implements PreflightService {
       return diff !== 0 ? diff : a.packageName.localeCompare(b.packageName);
     });
 
-    // Inspect profile cordis.patch.yml for removed profile config keys (e.g. agents, workflow, Ralph)
-    let profileControlFiles: ReturnType<typeof resolveProfileControlFiles> | null = null;
-    try {
-      profileControlFiles = resolveProfileControlFiles(env.dshHomeDir, env.activeProfile);
-    } catch {
-      profileControlFiles = null;
-    }
-
     const expiringExemptions = profileControlFiles
       ? readCompatibilityExemptionsFile(profileControlFiles.compatibilityJson, targetDshVersion)
       : [];
@@ -793,12 +904,17 @@ export class PreflightEngine implements PreflightService {
       }
     }
 
+    const requiredNodeRange =
+      (Object.hasOwn(releaseMeta.versionNodeEngines, targetDshVersion)
+        ? releaseMeta.versionNodeEngines[targetDshVersion]
+        : undefined) ??
+      releaseMeta.releaseInfo.requiredNodeRange ??
+      DEFAULT_REQUIRED_NODE_RANGE;
+
     const gateInput: HostSafetyGateInput = {
       env,
       targetDshVersion,
-      requiredNodeRange:
-        releaseMeta.versionNodeEngines[targetDshVersion] ??
-        releaseMeta.releaseInfo.requiredNodeRange,
+      requiredNodeRange,
       cwd: this.cwd ?? this.hostDetectorDeps.cwd ?? process.cwd(),
       workspacePaths: this.workspacePaths,
       shadowedCorePackages: shadowedEvidence,
@@ -833,6 +949,14 @@ export class PreflightEngine implements PreflightService {
       catalogDegraded: catalogResult.catalogDegraded,
     };
 
+    return {
+      report,
+      releaseInfo: releaseMeta.releaseInfo,
+    };
+  }
+
+  async runPreflight(options: PreflightOptions = {}): Promise<PreflightReport> {
+    const { report } = await this.computePreflight(options);
     this.lastReport = report;
     return report;
   }
@@ -854,7 +978,7 @@ export class PreflightEngine implements PreflightService {
           remediation: rule.remediation,
           ruleId: rule.id,
           introducedInDsh: rule.introducedInDsh,
-          upgradeGuideUrl: sanitizeHttpsUrl(rule.upgradeGuideUrl),
+          upgradeGuideUrl: sanitizeOptionalHttpsUrl(rule.upgradeGuideUrl),
         };
       }
     }
@@ -872,15 +996,28 @@ export class PreflightEngine implements PreflightService {
         };
       }
 
+      let safeTargetVersion: string | undefined;
+      if (input.targetDshVersion !== undefined) {
+        try {
+          safeTargetVersion = validateSemverVersion(input.targetDshVersion);
+        } catch {
+          return {
+            found: false,
+            title: `Invalid target DSH version: ${input.targetDshVersion}`,
+            summary: 'The supplied targetDshVersion is not a valid strict SemVer version.',
+            remediation: 'Provide an exact SemVer version such as "0.4.0-alpha.1".',
+          };
+        }
+      }
+
+      // Reuse cached report when matching; otherwise compute without overwriting this.lastReport
       let report = this.lastReport;
-      if (
-        !report ||
-        (input.targetDshVersion && report.targetDshVersion !== input.targetDshVersion)
-      ) {
-        report = await this.runPreflight({
-          targetDshVersion: input.targetDshVersion,
+      if (!report || (safeTargetVersion && report.targetDshVersion !== safeTargetVersion)) {
+        const computed = await this.computePreflight({
+          targetDshVersion: safeTargetVersion,
           offline: true,
         });
+        report = computed.report;
       }
 
       const assessment = report.plugins.find((item) => item.packageName === safePkg);
@@ -912,7 +1049,9 @@ export class PreflightEngine implements PreflightService {
               : `Quarantine ${safePkg} before upgrading DSH to ${report.targetDshVersion}.`),
           ruleId: topHit.ruleId,
           introducedInDsh: topHit.introducedInDsh,
-          upgradeGuideUrl: topHit.upgradeGuideUrl,
+          upgradeGuideUrl: sanitizeOptionalHttpsUrl(
+            topHit.upgradeGuideUrl ?? matchedRule?.upgradeGuideUrl,
+          ),
         };
       }
 

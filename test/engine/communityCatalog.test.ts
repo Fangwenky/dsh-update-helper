@@ -155,5 +155,80 @@ describe('CommunityCatalogClient', () => {
     expect(buildDshPluginAppUrl('my-plugin', 'https://dshplugin.app/p/my-plugin')).toBe(
       'https://dshplugin.app/p/my-plugin',
     );
+    // Non-default port override must be rejected
+    expect(buildDshPluginAppUrl('my-plugin', 'https://dshplugin.app:8443/p/my-plugin')).toBe(
+      'https://dshplugin.app/plugins/my-plugin',
+    );
+    // Invalid packageName must throw even when a valid override URL is supplied
+    expect(() =>
+      buildDshPluginAppUrl('../bad-pkg', 'https://dshplugin.app/plugins/safe'),
+    ).toThrow();
+  });
+
+  it('[P0-1, P0-2, P1-2, P2-1] enforces manual redirects, bounded reads, cache size/sourceUrl checks, and option validation', async () => {
+    const dshHome = createTempDshHome();
+    let cancelled = false;
+
+    const ssrfClient = new CommunityCatalogClient({
+      fetchImpl: async (_url, init) => {
+        expect(init?.redirect).toBe('manual');
+        return {
+          ok: false,
+          status: 302,
+          headers: {
+            get: (n) => (n.toLowerCase() === 'location' ? 'http://127.0.0.1/evil' : null),
+          },
+          body: {
+            cancel: async () => {
+              cancelled = true;
+            },
+          },
+          json: async () => ({}),
+        };
+      },
+    });
+    const res = await ssrfClient.loadCatalog(dshHome);
+    expect(res.catalogDegraded).toBe(true);
+    expect(cancelled).toBe(true);
+
+    // Oversized Content-Length degrades cleanly
+    const oversizeClient = new CommunityCatalogClient({
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        headers: {
+          get: (n) => (n.toLowerCase() === 'content-length' ? String(10 * 1024 * 1024) : null),
+        },
+        json: async () => [],
+      }),
+    });
+    expect((await oversizeClient.loadCatalog(dshHome)).catalogDegraded).toBe(true);
+
+    // Cache with mismatched sourceUrl or invalid fetchedAt is ignored
+    const { catalogCacheFile } = resolveUpdateHelperPaths(dshHome);
+    fs.mkdirSync(path.dirname(catalogCacheFile), { recursive: true });
+    fs.writeFileSync(
+      catalogCacheFile,
+      JSON.stringify({
+        schemaVersion: 1,
+        fetchedAt: 'not-a-date',
+        sourceUrl: 'https://awesome-dsh-plugin.com/plugins.json',
+        entries: [
+          { packageName: 'stale-pkg', dshPluginAppUrl: 'https://dshplugin.app/plugins/stale-pkg' },
+        ],
+      }),
+      'utf8',
+    );
+    const offlineMismatch = await ssrfClient.loadCatalog(dshHome, { offline: true });
+    expect(offlineMismatch.entriesByPackage.size).toBe(0);
+
+    // Invalid catalogUrl query/hash or non-positive timeoutMs throws
+    expect(
+      () =>
+        new CommunityCatalogClient({
+          catalogUrl: 'https://awesome-dsh-plugin.com/plugins.json?a=1',
+        }),
+    ).toThrow();
+    expect(() => new CommunityCatalogClient({ timeoutMs: -1 })).toThrow();
   });
 });

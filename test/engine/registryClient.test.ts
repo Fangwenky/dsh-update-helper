@@ -162,5 +162,218 @@ describe('RegistryClient', () => {
     await expect(
       client.findNpmCoUpgradeCandidate('../evil;rm -rf', '1.0.0', '0.4.0-alpha.1'),
     ).rejects.toThrow(SecurityValidationError);
+
+    // Reject private IPs, query/hash in base URLs, and invalid numeric options
+    expect(() => new RegistryClient({ registryUrl: 'https://127.0.0.1/npm' })).toThrow(
+      SecurityValidationError,
+    );
+    expect(() => new RegistryClient({ registryUrl: 'https://registry.npmjs.org/?q=1' })).toThrow(
+      SecurityValidationError,
+    );
+    expect(() => new RegistryClient({ timeoutMs: 0 })).toThrow(SecurityValidationError);
+    expect(() => new RegistryClient({ maxConcurrency: Number.NaN })).toThrow(
+      SecurityValidationError,
+    );
+    expect(() => new RegistryClient({ cacheTtlMs: -5 })).toThrow(SecurityValidationError);
+  });
+
+  it('[P0-1] enforces bounded JSON reads via Content-Length and ReadableStream, and cancels non-2xx bodies', async () => {
+    let non2xxCancelled = false;
+    let oversizeHeaderCancelled = false;
+    let streamReaderCancelled = false;
+
+    const client = new RegistryClient({
+      fetchImpl: async (url, init) => {
+        expect(init?.redirect).toBe('manual');
+        const href = String(url);
+        if (href.endsWith('/pkg-404')) {
+          return {
+            ok: false,
+            status: 404,
+            body: {
+              cancel: async () => {
+                non2xxCancelled = true;
+              },
+            },
+            json: async () => ({}),
+          };
+        }
+        if (href.endsWith('/pkg-huge-header')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: {
+              get: (name: string) =>
+                name.toLowerCase() === 'content-length' ? String(20 * 1024 * 1024) : null,
+            },
+            body: {
+              cancel: async () => {
+                oversizeHeaderCancelled = true;
+              },
+            },
+            json: async () => ({}),
+          };
+        }
+        // Stream that exceeds 16 MiB across chunks
+        let chunkCount = 0;
+        const bigChunk = new Uint8Array(6 * 1024 * 1024);
+        return {
+          ok: true,
+          status: 200,
+          body: {
+            getReader: () => ({
+              read: async () => {
+                chunkCount += 1;
+                if (chunkCount <= 4) {
+                  return { done: false, value: bigChunk };
+                }
+                return { done: true, value: undefined };
+              },
+              cancel: async () => {
+                streamReaderCancelled = true;
+              },
+            }),
+          },
+          json: async () => ({}),
+        };
+      },
+    });
+
+    expect(await client.findNpmCoUpgradeCandidate('pkg-404', '1.0.0', '0.4.0-alpha.1')).toBeNull();
+    expect(non2xxCancelled).toBe(true);
+
+    expect(
+      await client.findNpmCoUpgradeCandidate('pkg-huge-header', '1.0.0', '0.4.0-alpha.1'),
+    ).toBeNull();
+    expect(oversizeHeaderCancelled).toBe(true);
+
+    expect(
+      await client.findNpmCoUpgradeCandidate('pkg-huge-stream', '1.0.0', '0.4.0-alpha.1'),
+    ).toBeNull();
+    expect(streamReaderCancelled).toBe(true);
+  });
+
+  it('[P0-2] blocks SSRF/HTTP-downgrade redirects and allows <= 3 same-host HTTPS hops', async () => {
+    let redirectBodyCancelled = 0;
+    const client = new RegistryClient({
+      fetchImpl: async (url, init) => {
+        expect(init?.redirect).toBe('manual');
+        const href = String(url);
+        const mkRedirect = (location: string) => ({
+          ok: false,
+          status: 302,
+          headers: { get: (n: string) => (n.toLowerCase() === 'location' ? location : null) },
+          body: {
+            cancel: async () => {
+              redirectBodyCancelled += 1;
+            },
+          },
+          json: async () => ({}),
+        });
+
+        if (href.endsWith('/pkg-http-downgrade')) {
+          return mkRedirect('http://registry.npmjs.org/pkg-http-downgrade');
+        }
+        if (href.endsWith('/pkg-ssrf-private')) {
+          return mkRedirect('https://169.254.169.254/latest/meta-data');
+        }
+        if (href.endsWith('/pkg-ssrf-foreign')) {
+          return mkRedirect('https://evil.example/pkg');
+        }
+        if (href.endsWith('/pkg-valid-hop')) {
+          return mkRedirect('/pkg-valid-target');
+        }
+        if (href.endsWith('/pkg-valid-target')) {
+          return jsonResponse({
+            versions: {
+              '2.0.0': { version: '2.0.0', engines: { dsh: '>=0.4.0-alpha.1' } },
+            },
+          });
+        }
+        return jsonResponse({}, 404);
+      },
+    });
+
+    expect(
+      await client.findNpmCoUpgradeCandidate('pkg-http-downgrade', '1.0.0', '0.4.0-alpha.1'),
+    ).toBeNull();
+    expect(
+      await client.findNpmCoUpgradeCandidate('pkg-ssrf-private', '1.0.0', '0.4.0-alpha.1'),
+    ).toBeNull();
+    expect(
+      await client.findNpmCoUpgradeCandidate('pkg-ssrf-foreign', '1.0.0', '0.4.0-alpha.1'),
+    ).toBeNull();
+    const valid = await client.findNpmCoUpgradeCandidate('pkg-valid-hop', '1.0.0', '0.4.0-alpha.1');
+    expect(valid?.version).toBe('2.0.0');
+    expect(redirectBodyCancelled).toBe(4);
+  });
+
+  it('[P1-1, P1-3, P1-4, P2-1] validates GitHub refs, blocks prototype pollution & loose semver, and checks bundleDependencies', async () => {
+    const client = new RegistryClient({
+      fetchImpl: async (url) => {
+        const href = String(url);
+        if (href.includes('/repos/alice/bad-ref/releases/latest')) {
+          return jsonResponse({ tag_name: '../../etc/passwd', name: 'bad\u0007ref' });
+        }
+        if (href.includes('/repos/alice/nested-ref/releases/latest')) {
+          return jsonResponse({ tag_name: 'release/v1.5.0', name: 'Clean\u0000Title' });
+        }
+        if (href.includes('/alice/nested-ref/release/v1.5.0/package.json')) {
+          return jsonResponse({
+            name: 'nested-ref',
+            version: '1.5.0',
+            engines: { dsh: '>=0.4.0-alpha.1' },
+          });
+        }
+        if (href.includes('@deepseek-ai%2Fdsh')) {
+          return jsonResponse({
+            'dist-tags': JSON.parse(
+              '{"latest":"0.3.0","__proto__":"9.9.9","constructor":"9.9.9","alpha":"v0.4.0-alpha.1"}',
+            ),
+            versions: {
+              '0.3.0': { version: '0.3.0', engines: { node: '>=20.11.0' } },
+              'v0.4.0-alpha.1': { version: 'v0.4.0-alpha.1' },
+            },
+          });
+        }
+        if (href.endsWith('/pkg-bundle-mask')) {
+          return jsonResponse({
+            versions: {
+              '2.0.0': {
+                version: '2.0.0',
+                engines: { dsh: '>=0.4.0-alpha.1' },
+                bundledDependencies: [],
+                bundleDependencies: ['@deepseek-ai/dsh-storage-domain'],
+              },
+            },
+          });
+        }
+        return jsonResponse({}, 404);
+      },
+    });
+
+    // Traversal tag_name rejected cleanly
+    expect(
+      await client.findGitHubCoUpgradeCandidate('github:alice/bad-ref', '1.0.0', '0.4.0-alpha.1'),
+    ).toBeNull();
+
+    // Multi-segment ref encoded per segment + control chars stripped from changelogSummary
+    const nested = await client.findGitHubCoUpgradeCandidate(
+      'github:alice/nested-ref',
+      '1.0.0',
+      '0.4.0-alpha.1',
+    );
+    expect(nested?.version).toBe('1.5.0');
+    expect(nested?.changelogSummary).toBe('Clean Title');
+
+    // Prototype pollution keys ignored & loose 'v0.4.0-alpha.1' rejected
+    const meta = await client.getDshReleaseMetadata({ channel: 'latest' });
+    expect(Object.getPrototypeOf(meta.distTags)).toBeNull();
+    expect(meta.availableVersions).toEqual(['0.3.0']);
+
+    // Empty bundledDependencies: [] must NOT mask bundleDependencies shadowing core package
+    expect(
+      await client.findNpmCoUpgradeCandidate('pkg-bundle-mask', '1.0.0', '0.4.0-alpha.1'),
+    ).toBeNull();
   });
 });

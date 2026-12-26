@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import semver from 'semver';
 import type { PluginSourceKind } from '../core/types.js';
-import { validateSemverVersion } from '../core/validators.js';
+import { CONTROL_CHARS_RE, validateSemverVersion } from '../core/validators.js';
+
+export const MAX_COMPATIBILITY_FILE_BYTES = 1024 * 1024; // 1 MiB
 
 export interface PluginPackageManifestLike {
   readonly name?: string;
@@ -46,6 +48,7 @@ export interface CompatibilityExemptionEntry {
 
 const DSH_PEER_PREFIX = '@deepseek-ai/dsh-';
 const DSH_ROOT_PACKAGE = '@deepseek-ai/dsh';
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const OFFICIAL_OPTIONAL_PREFIXES = [
   '@deepseek-ai/dsh-plugin-',
   '@deepseek-ai/dsh-tool-',
@@ -55,14 +58,30 @@ const OFFICIAL_OPTIONAL_PREFIXES = [
 ] as const;
 
 function isWildcardSemverRange(range: string): boolean {
-  const normalized = range.trim().toLowerCase();
+  const trimmed = range.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  const branches = trimmed.split('||');
+  // Reject empty OR-branches such as "* || " or "|| *"
+  if (branches.some((branch) => branch.trim().length === 0)) {
+    return false;
+  }
+  const normalizedRange = semver.validRange(trimmed, { includePrerelease: true });
+  if (normalizedRange === null) {
+    return false;
+  }
+  if (normalizedRange === '*' || normalizedRange === '' || normalizedRange === '>=0.0.0-0') {
+    return true;
+  }
+  const lower = trimmed.toLowerCase();
   return (
-    normalized === '*' ||
-    normalized === 'x' ||
-    normalized === 'x.x' ||
-    normalized === 'x.x.x' ||
-    normalized === '>=0.0.0' ||
-    normalized === '>=0.0.0-0'
+    lower === '*' ||
+    lower === 'x' ||
+    lower === 'x.x' ||
+    lower === 'x.x.x' ||
+    lower === '>=0.0.0' ||
+    lower === '>=0.0.0-0'
   );
 }
 
@@ -71,10 +90,10 @@ function evaluateRangeAgainstTarget(
   range: string,
 ): { readonly satisfied: boolean; readonly invalidRange: boolean; readonly isWildcard: boolean } {
   const trimmed = range.trim();
-  const isWildcard = isWildcardSemverRange(trimmed);
   if (semver.validRange(trimmed, { includePrerelease: true }) === null) {
     return { satisfied: false, invalidRange: true, isWildcard: false };
   }
+  const isWildcard = isWildcardSemverRange(trimmed);
   const satisfied = semver.satisfies(targetDshVersion, trimmed, { includePrerelease: true });
   return { satisfied, invalidRange: false, isWildcard };
 }
@@ -141,7 +160,7 @@ export function evaluatePluginCompatibility(
 
   const peerDeps = manifest.peerDependencies;
   const matchingPeers: Array<[string, string]> = [];
-  if (peerDeps && typeof peerDeps === 'object') {
+  if (peerDeps && typeof peerDeps === 'object' && !Array.isArray(peerDeps)) {
     for (const [depName, depRange] of Object.entries(peerDeps)) {
       if (
         (depName === DSH_ROOT_PACKAGE || depName.startsWith(DSH_PEER_PREFIX)) &&
@@ -219,19 +238,43 @@ export function evaluatePluginCompatibility(
 function extractExemptedVersion(entry: unknown): string | null {
   if (typeof entry === 'string') {
     const trimmed = entry.trim();
-    return trimmed.length > 0 ? trimmed : null;
+    return trimmed.length > 0 && !CONTROL_CHARS_RE.test(trimmed) ? trimmed : null;
   }
-  if (!entry || typeof entry !== 'object') {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
     return null;
   }
   const rec = entry as Record<string, unknown>;
   for (const key of ['dshVersion', 'allowedDshVersion', 'targetDshVersion', 'version']) {
     const val = rec[key];
-    if (typeof val === 'string' && val.trim().length > 0) {
-      return val.trim();
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (trimmed.length > 0 && !CONTROL_CHARS_RE.test(trimmed)) {
+        return trimmed;
+      }
     }
   }
   return null;
+}
+
+function collectExemptionArrayItems(items: readonly unknown[], out: Array<[string, string]>): void {
+  for (const item of items) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      continue;
+    }
+    const rec = item as Record<string, unknown>;
+    const pluginKey =
+      (typeof rec.packageName === 'string' && rec.packageName.trim()) ||
+      (typeof rec.plugin === 'string' && rec.plugin.trim()) ||
+      (typeof rec.id === 'string' && rec.id.trim()) ||
+      '';
+    if (!pluginKey || FORBIDDEN_KEYS.has(pluginKey.toLowerCase())) {
+      continue;
+    }
+    const ver = extractExemptedVersion(rec);
+    if (ver) {
+      out.push([pluginKey, ver]);
+    }
+  }
 }
 
 /**
@@ -248,78 +291,97 @@ export function evaluateCompatibilityExemptions(
   }
 
   const pairs: Array<[string, string]> = [];
-  const root = rawCompatibilityData as Record<string, unknown>;
 
-  if (Array.isArray(root.exemptions)) {
-    for (const item of root.exemptions) {
-      if (!item || typeof item !== 'object') {
-        continue;
-      }
-      const rec = item as Record<string, unknown>;
-      const pluginKey =
-        (typeof rec.packageName === 'string' && rec.packageName.trim()) ||
-        (typeof rec.plugin === 'string' && rec.plugin.trim()) ||
-        (typeof rec.id === 'string' && rec.id.trim()) ||
-        '';
-      const ver = extractExemptedVersion(rec);
-      if (pluginKey && ver) {
-        pairs.push([pluginKey, ver]);
-      }
-    }
-  } else if (root.exemptions && typeof root.exemptions === 'object') {
-    for (const [pluginKey, entry] of Object.entries(root.exemptions as Record<string, unknown>)) {
-      const ver = extractExemptedVersion(entry);
-      if (pluginKey.trim() && ver) {
-        pairs.push([pluginKey.trim(), ver]);
-      }
-    }
+  if (Array.isArray(rawCompatibilityData)) {
+    collectExemptionArrayItems(rawCompatibilityData, pairs);
   } else {
-    for (const [pluginKey, entry] of Object.entries(root)) {
-      if (pluginKey === 'schemaVersion' || pluginKey === 'version' || pluginKey === 'updatedAt') {
-        continue;
+    const root = rawCompatibilityData as Record<string, unknown>;
+    if (Array.isArray(root.exemptions)) {
+      collectExemptionArrayItems(root.exemptions, pairs);
+    } else if (
+      root.exemptions &&
+      typeof root.exemptions === 'object' &&
+      !Array.isArray(root.exemptions)
+    ) {
+      for (const [pluginKey, entry] of Object.entries(root.exemptions as Record<string, unknown>)) {
+        const trimmedKey = pluginKey.trim();
+        if (!trimmedKey || FORBIDDEN_KEYS.has(trimmedKey.toLowerCase())) {
+          continue;
+        }
+        const ver = extractExemptedVersion(entry);
+        if (ver) {
+          pairs.push([trimmedKey, ver]);
+        }
       }
-      const ver = extractExemptedVersion(entry);
-      if (pluginKey.trim() && ver) {
-        pairs.push([pluginKey.trim(), ver]);
+    } else {
+      for (const [pluginKey, entry] of Object.entries(root)) {
+        const trimmedKey = pluginKey.trim();
+        if (
+          !trimmedKey ||
+          FORBIDDEN_KEYS.has(trimmedKey.toLowerCase()) ||
+          trimmedKey === 'schemaVersion' ||
+          trimmedKey === 'version' ||
+          trimmedKey === 'updatedAt'
+        ) {
+          continue;
+        }
+        const ver = extractExemptedVersion(entry);
+        if (ver) {
+          pairs.push([trimmedKey, ver]);
+        }
       }
     }
   }
 
-  return pairs.map(([pluginKey, exemptedDshVersion]) => {
+  return pairs.map(([pluginKey, rawExemptedVersion]) => {
+    const normalizedExact = semver.valid(rawExemptedVersion);
     const exactMatch =
-      semver.valid(exemptedDshVersion) !== null
-        ? exemptedDshVersion === safeTarget
-        : semver.validRange(exemptedDshVersion, { includePrerelease: true }) !== null
-          ? semver.satisfies(safeTarget, exemptedDshVersion, { includePrerelease: true })
-          : exemptedDshVersion === safeTarget;
+      normalizedExact !== null
+        ? normalizedExact === safeTarget
+        : semver.validRange(rawExemptedVersion, { includePrerelease: true }) !== null
+          ? semver.satisfies(safeTarget, rawExemptedVersion, { includePrerelease: true })
+          : rawExemptedVersion === safeTarget;
 
     return {
       pluginKey,
-      exemptedDshVersion,
+      exemptedDshVersion: normalizedExact ?? rawExemptedVersion,
       expiresAtTarget: !exactMatch,
       reason: exactMatch
         ? `Exemption for ${pluginKey} remains valid for DSH ${safeTarget}.`
-        : `Exact-version exemption for ${pluginKey} (DSH ${exemptedDshVersion}) expires at DSH ${safeTarget}.`,
+        : `Exact-version exemption for ${pluginKey} (DSH ${normalizedExact ?? rawExemptedVersion}) expires at DSH ${safeTarget}.`,
     };
   });
 }
 
 /**
- * Reads a profile `compatibility.json` file from disk and evaluates expiring exemptions.
- * Gracefully returns an empty list if the file is missing or malformed.
+ * Reads a profile `compatibility.json` file from disk with bounded size (<= 1 MiB) and evaluates
+ * expiring exemptions. Validates `targetDshVersion` strictly before disk access; gracefully returns
+ * an empty list if the file is missing, oversized, non-regular, or malformed.
  */
 export function readCompatibilityExemptionsFile(
   compatibilityJsonPath: string,
   targetDshVersion: string,
 ): readonly CompatibilityExemptionEntry[] {
+  const safeTarget = validateSemverVersion(targetDshVersion);
+  let fd: number | null = null;
   try {
-    if (!fs.existsSync(compatibilityJsonPath)) {
+    fd = fs.openSync(compatibilityJsonPath, 'r');
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size > MAX_COMPATIBILITY_FILE_BYTES) {
       return [];
     }
-    const raw = JSON.parse(fs.readFileSync(compatibilityJsonPath, 'utf8')) as unknown;
-    return evaluateCompatibilityExemptions(raw, targetDshVersion);
+    const raw = JSON.parse(fs.readFileSync(fd, 'utf8')) as unknown;
+    return evaluateCompatibilityExemptions(raw, safeTarget);
   } catch {
     return [];
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close error
+      }
+    }
   }
 }
 
@@ -329,6 +391,57 @@ export interface ClassifyPluginSourceInput {
   readonly resolvedUrl?: string;
   readonly isSymlinkOutsideNodeModules?: boolean;
   readonly isHomeReadonly?: boolean;
+}
+
+function stripQueryAndHash(raw: string): string {
+  const idx = raw.search(/[?#]/);
+  return idx >= 0 ? raw.slice(0, idx) : raw;
+}
+
+function isTarballSpecOrUrl(raw: string): boolean {
+  if (!raw) {
+    return false;
+  }
+  const withoutQuery = stripQueryAndHash(raw).toLowerCase();
+  if (withoutQuery.endsWith('.tgz') || withoutQuery.endsWith('.tar.gz')) {
+    return true;
+  }
+  try {
+    const parsed = new URL(raw);
+    const host = parsed.hostname.toLowerCase();
+    const pathname = parsed.pathname.toLowerCase();
+    if (host === 'github.com' && pathname.includes('/releases/download/')) {
+      return true;
+    }
+  } catch {
+    // Not a parseable URL
+  }
+  return false;
+}
+
+function isGitHubUrlOrSpec(raw: string): boolean {
+  if (!raw) {
+    return false;
+  }
+  const lower = raw.toLowerCase();
+  if (lower.startsWith('github:') || lower.startsWith('git@github.com:')) {
+    return true;
+  }
+  const candidateUrl = lower.startsWith('git+') ? raw.slice(4) : raw;
+  try {
+    const parsed = new URL(candidateUrl);
+    const host = parsed.hostname.toLowerCase();
+    const pathname = parsed.pathname.toLowerCase();
+    if (
+      (host === 'github.com' || host === 'codeload.github.com') &&
+      !pathname.includes('/releases/download/')
+    ) {
+      return true;
+    }
+  } catch {
+    // Not a URL
+  }
+  return false;
 }
 
 /**
@@ -342,34 +455,28 @@ export function classifyPluginSource(input: ClassifyPluginSourceInput): PluginSo
 
   const spec = (input.dependencySpec ?? '').trim();
   const resolved = (input.resolvedUrl ?? '').trim();
-  const combinedLower = `${spec} ${resolved}`.toLowerCase();
+  const specLower = spec.toLowerCase();
 
   if (
-    spec.startsWith('file:') ||
-    spec.startsWith('link:') ||
-    spec.startsWith('workspace:') ||
+    specLower.startsWith('file:') ||
+    specLower.startsWith('link:') ||
+    specLower.startsWith('workspace:') ||
     input.isSymlinkOutsideNodeModules
   ) {
     return 'local-link';
   }
 
-  if (
-    spec.startsWith('github:') ||
-    spec.startsWith('git+') ||
-    spec.startsWith('https://github.com/') ||
-    spec.startsWith('git@github.com:') ||
-    combinedLower.includes('codeload.github.com') ||
-    combinedLower.includes('github.com/')
-  ) {
+  // Tarball archives (including .tgz/.tar.gz with query/hash and GitHub release asset downloads) take precedence
+  if (isTarballSpecOrUrl(spec) || (resolved && isTarballSpecOrUrl(resolved) && !spec)) {
+    return 'tarball';
+  }
+
+  // GitHub repos (validated hostname, excluding /releases/download/)
+  if (isGitHubUrlOrSpec(spec) || specLower.startsWith('git+') || isGitHubUrlOrSpec(resolved)) {
     return 'github';
   }
 
-  if (
-    spec.endsWith('.tgz') ||
-    spec.endsWith('.tar.gz') ||
-    spec.startsWith('https://') ||
-    spec.startsWith('http://')
-  ) {
+  if (specLower.startsWith('https://') || specLower.startsWith('http://')) {
     return 'tarball';
   }
 

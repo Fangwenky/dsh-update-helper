@@ -427,4 +427,149 @@ describe('PreflightEngine (PreflightService)', () => {
       '@deepseek-ai/dsh-storage-domain',
     ]);
   });
+
+  it('[P1-11, P1-12, P1-13, P2-6] enforces offline Node floor, profile/manifest shadowing, getStatus metadata, and non-mutating explainIssue', async () => {
+    const dshHome = createTempDir('dsh-preflight-r2-');
+    const profileDir = path.join(dshHome, 'profiles', 'web');
+    const fakeInstallDir = path.join(dshHome, 'npm-global', 'node_modules', '@deepseek-ai', 'dsh');
+
+    // Profile directly installs @deepseek-ai/dsh-storage-domain in node_modules (#13385)
+    writeFile(
+      profileDir,
+      'package.json',
+      JSON.stringify({
+        name: 'dsh-profile-web',
+        dependencies: {
+          'disabled-by-id-plugin': '1.0.0',
+          'manifest-only-shadow': '1.0.0',
+        },
+      }),
+    );
+    writeFile(
+      profileDir,
+      'cordis.patch.yml',
+      [
+        '- insert:',
+        '    - id: custom-disabled-id',
+        '      name: disabled-by-id-plugin',
+        '      disabled: true',
+      ].join('\n'),
+    );
+    writeFile(
+      profileDir,
+      'node_modules/disabled-by-id-plugin/package.json',
+      JSON.stringify({
+        name: 'disabled-by-id-plugin',
+        version: '1.0.0',
+        engines: { dsh: '>=0.2.1-rc.2 <0.5.0-0' },
+      }),
+    );
+    writeFile(
+      profileDir,
+      'node_modules/@deepseek-ai/dsh-storage-domain/package.json',
+      JSON.stringify({ name: '@deepseek-ai/dsh-storage-domain', version: '0.3.0' }),
+    );
+
+    const engine = new PreflightEngine({
+      dshHomeDir: dshHome,
+      hostDetectorDeps: {
+        platform: process.platform,
+        env: { PATH: '' },
+        execPath: process.execPath,
+        versions: { node: '18.20.4' },
+        hostDshVersion: '0.3.0',
+        installDir: fakeInstallDir,
+        resolveDshPackageJsonPath: () => path.join(fakeInstallDir, 'package.json'),
+      },
+      registryClient: new RegistryClient({
+        fetchImpl: async () => {
+          throw new Error('offline');
+        },
+      }),
+      communityCatalog: new CommunityCatalogClient({
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => [] }),
+      }),
+    });
+
+    // getStatus must report offlineDegraded: true when registry fails even if catalog succeeds
+    const status = await engine.getStatus({ targetDshVersion: '0.4.0-alpha.1', profile: 'web' });
+    expect(status.target.offlineDegraded).toBe(true);
+    expect(status.report.hasHardHostBlocker).toBe(true);
+    expect(status.report.hostGates.some((g) => g.code === 'NODE_VERSION_TOO_LOW')).toBe(true);
+    expect(status.report.hostGates.some((g) => g.code === 'CORE_PACKAGE_SHADOWED')).toBe(true);
+
+    // disabled-by-id-plugin must be detected as disabled
+    const disabledPlugin = status.report.plugins.find(
+      (p) => p.packageName === 'disabled-by-id-plugin',
+    );
+    expect(disabledPlugin?.enabled).toBe(false);
+
+    // explainIssue with invalid targetDshVersion returns found: false without throwing
+    const badVer = await engine.explainIssue({
+      packageName: 'disabled-by-id-plugin',
+      targetDshVersion: 'not-a-semver',
+    });
+    expect(badVer.found).toBe(false);
+
+    // Fallback manifest shadowing when installPath is absent
+    const manifestOnlyEngine = new PreflightEngine({
+      dshHomeDir: dshHome,
+      hostDetectorDeps: {
+        platform: process.platform,
+        execPath: process.execPath,
+        versions: { node: '24.22.3' },
+        hostDshVersion: '0.3.0',
+        installDir: fakeInstallDir,
+        resolveDshPackageJsonPath: () => path.join(fakeInstallDir, 'package.json'),
+      },
+      registryClient: new RegistryClient({
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            'dist-tags': { alpha: '0.4.0-alpha.1' },
+            time: { '0.4.0-alpha.1': '2026-12-20T00:00:00.000Z' },
+            versions: {
+              '0.4.0-alpha.1': { version: '0.4.0-alpha.1', engines: { node: '>=20.11.0' } },
+            },
+          }),
+        }),
+      }),
+      communityCatalog: new CommunityCatalogClient({
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => [] }),
+      }),
+      discoverPlugins: async () => [
+        {
+          id: 'virtual-shadow',
+          packageName: 'virtual-shadow',
+          displayName: 'virtual-shadow',
+          source: 'npm',
+          currentVersion: '1.0.0',
+          enabled: true,
+          pinned: false,
+          quarantined: false,
+          fiberState: 'active',
+          manifest: {
+            name: 'virtual-shadow',
+            version: '1.0.0',
+            engines: { dsh: '>=0.2.1-rc.2 <0.5.0-0' },
+            dependencies: { '@deepseek-ai/dsh-storage-domain': '^0.3.0' },
+          },
+        },
+      ],
+    });
+
+    const onlineStatus = await manifestOnlyEngine.getStatus({
+      targetDshVersion: '0.4.0-alpha.1',
+      profile: 'web',
+    });
+    expect(onlineStatus.target.publishedAt).toBe('2026-12-20T00:00:00.000Z');
+    expect(onlineStatus.target.releaseNotesUrl).toBe(
+      'https://github.com/deepseek-ai/deepseek-harness/releases/tag/v0.4.0-alpha.1',
+    );
+    expect(onlineStatus.report.plugins[0]?.risk).toBe('blocking');
+    expect(onlineStatus.report.plugins[0]?.warnings.shadowsCorePackages).toEqual([
+      '@deepseek-ai/dsh-storage-domain',
+    ]);
+  });
 });

@@ -274,4 +274,126 @@ describe('hostDetector', () => {
     expect(inferDshChannel('0.4.0-exp.1')).toBe('custom');
     expect(inferDshChannel('0.3.0', 'alpha')).toBe('alpha');
   });
+
+  it('[P1-5, P1-6, P2-3] guards canSelfUpgradeHostBinary, classifies pnpm dlx, skips escaping profile symlinks, and strips Windows PATH quotes', async () => {
+    // 1. Trailing-slashless Windows Electron install dir & Linux deepseek-harness -> electron-desktop
+    const winDesktopEnv = await detectHostEnvironment(
+      { profile: 'web' },
+      {
+        platform: 'win32',
+        homeDir: 'C:\\Users\\alice',
+        env: { PATH: '"C:\\Program Files\\nodejs"' },
+        execPath:
+          'C:\\Users\\alice\\AppData\\Local\\Programs\\DeepSeek Harness\\DeepSeek Harness.exe',
+        installDir: 'C:\\Users\\alice\\AppData\\Local\\Programs\\DeepSeek Harness',
+        versions: { node: '22.14.0' },
+        fs: createMemoryFs({ 'C:\\Program Files\\nodejs\\node.exe': '' }),
+        probeNodeVersion: async (exe) =>
+          exe === 'C:\\Program Files\\nodejs\\node.exe' ? '22.15.0' : null,
+      },
+    );
+    expect(winDesktopEnv.distribution).toBe('electron-desktop');
+    expect(winDesktopEnv.canSelfUpgradeHostBinary).toBe(false);
+    expect(winDesktopEnv.nodeRuntime.source).toBe('system-path');
+    expect(winDesktopEnv.nodeRuntime.executablePath).toBe('C:\\Program Files\\nodejs\\node.exe');
+
+    // 2. pnpm dlx classified as npx-ephemeral BEFORE pnpm-global
+    const dlxFs = createMemoryFs({
+      '/home/dev/.local/share/pnpm/dlx/abc123/node_modules/@deepseek-ai/dsh/package.json':
+        JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.3.0' }),
+    });
+    const dlxEnv = await detectHostEnvironment(
+      { profile: 'web' },
+      {
+        platform: 'linux',
+        homeDir: '/home/dev',
+        env: {},
+        execPath: '/usr/bin/node',
+        versions: { node: '22.14.0' },
+        fs: dlxFs,
+        resolveDshPackageJsonPath: () =>
+          '/home/dev/.local/share/pnpm/dlx/abc123/node_modules/@deepseek-ai/dsh/package.json',
+      },
+    );
+    expect(dlxEnv.distribution).toBe('npx-ephemeral');
+    expect(dlxEnv.canSelfUpgradeHostBinary).toBe(false);
+
+    // 3. Unrecognized anchor path or mismatched pkg.name falls back to unknown (NOT npm-global)
+    const mysteryFs = createMemoryFs({
+      '/tmp/random-dir/package.json': JSON.stringify({ name: 'not-dsh', version: '1.0.0' }),
+    });
+    const mysteryEnv = await detectHostEnvironment(
+      { profile: 'web' },
+      {
+        platform: 'linux',
+        homeDir: '/home/dev',
+        env: {},
+        execPath: '/usr/bin/node',
+        versions: { node: '22.14.0' },
+        fs: mysteryFs,
+        resolveDshPackageJsonPath: () => '/tmp/random-dir/package.json',
+      },
+    );
+    expect(mysteryEnv.distribution).toBe('unknown');
+    expect(mysteryEnv.canSelfUpgradeHostBinary).toBe(false);
+
+    // 4. Escaping profile symlink skipped safely via realpathSync check
+    const baseMemFs = createMemoryFs({}, [
+      '/home/dev/.dsh/profiles/safe',
+      '/home/dev/.dsh/profiles/escaped',
+    ]);
+    const symlinkFs: HostDetectorFs = {
+      ...baseMemFs,
+      realpathSync: (p) => (p.endsWith('/escaped') ? '/etc/passwd' : p),
+    };
+    const profileEnv = await detectHostEnvironment(
+      {},
+      {
+        platform: 'linux',
+        homeDir: '/home/dev',
+        env: {},
+        execPath: '/usr/bin/node',
+        versions: { node: '22.14.0' },
+        fs: symlinkFs,
+        resolveDshPackageJsonPath: () => null,
+      },
+    );
+    expect(profileEnv.availableProfiles).toEqual(['safe']);
+
+    // 5. Electron fallback without PATH/bundled Node never returns GUI binary with node >= 20
+    const electronNoNode = await discoverNodeRuntime({
+      platform: 'darwin',
+      homeDir: '/Users/alice',
+      env: { PATH: '' },
+      execPath: '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness',
+      versions: { node: '22.14.0', electron: '35.0.0' },
+      fs: createMemoryFs({}),
+    });
+    expect(electronNoNode.version).toBe('0.0.0');
+    expect(electronNoNode.executablePath).toBe('');
+
+    // 6. Control chars before trim rejected in DSH_HOME and DSH_INSTALL_DIR
+    await expect(
+      detectHostEnvironment(
+        {},
+        {
+          platform: 'linux',
+          homeDir: '/home/dev',
+          env: { DSH_HOME: '\n/home/dev/.dsh' },
+          fs: createMemoryFs({}),
+        },
+      ),
+    ).rejects.toThrow();
+    await expect(
+      detectHostEnvironment(
+        {},
+        {
+          platform: 'linux',
+          homeDir: '/home/dev',
+          env: { DSH_INSTALL_DIR: '/opt/dsh\u0000' },
+          fs: createMemoryFs({}),
+        },
+      ),
+    ).rejects.toThrow();
+  });
 });

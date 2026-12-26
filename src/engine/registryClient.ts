@@ -6,6 +6,8 @@ import type {
   ReleaseInfo,
 } from '../core/types.js';
 import {
+  CONTROL_CHARS_RE,
+  SecurityValidationError,
   sanitizeHttpsUrl,
   validateGitHubPluginSpec,
   validateNpmPackageName,
@@ -18,16 +20,42 @@ export const DEFAULT_GITHUB_API_BASE_URL = 'https://api.github.com';
 export const DEFAULT_GITHUB_RAW_BASE_URL = 'https://raw.githubusercontent.com';
 export const DSH_HOST_PACKAGE_NAME = '@deepseek-ai/dsh';
 export const MAX_REGISTRY_CONCURRENCY = 6;
+export const MAX_NPM_PACKUMENT_BYTES = 16 * 1024 * 1024; // 16 MiB
+export const MAX_SMALL_JSON_BYTES = 5 * 1024 * 1024; // 5 MiB
+export const MAX_REDIRECT_HOPS = 3;
 const DEFAULT_TIMEOUT_MS = 8000;
 const DEFAULT_CACHE_TTL_MS = 5 * 60 * 1000;
+const MAX_PACKUMENT_CACHE_ENTRIES = 256;
 
+const GITHUB_REF_RE = /^[A-Za-z0-9._/-]{1,120}$/;
+const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const CORE_SHADOW_PACKAGES_RE =
   /^@deepseek-ai\/(?:dsh|dsh-storage-domain|dsh-agent|dsh-core|cordis|dsh-host-.+|dsh-client-.+)$/;
 
-export type FetchLike = (
-  input: string | URL,
-  init?: RequestInit,
-) => Promise<Pick<Response, 'ok' | 'status' | 'json'>>;
+export interface FetchHeadersLike {
+  get(name: string): string | null;
+}
+
+export interface FetchBodyReaderLike {
+  read(): Promise<{ readonly done: boolean; readonly value?: Uint8Array }>;
+  cancel?(reason?: unknown): Promise<unknown>;
+}
+
+export interface FetchBodyLike {
+  getReader?(): FetchBodyReaderLike;
+  cancel?(reason?: unknown): Promise<unknown>;
+}
+
+export interface FetchResponseLike {
+  readonly ok: boolean;
+  readonly status: number;
+  readonly headers?: FetchHeadersLike;
+  readonly body?: FetchBodyLike | null;
+  readonly text?: () => Promise<string>;
+  readonly json: () => Promise<unknown>;
+}
+
+export type FetchLike = (input: string | URL, init?: RequestInit) => Promise<FetchResponseLike>;
 
 export interface RegistryClientOptions {
   readonly registryUrl?: string;
@@ -47,9 +75,9 @@ interface NpmPackumentVersion extends PluginPackageManifestLike {
 
 interface NpmPackument {
   readonly name?: string;
-  readonly 'dist-tags'?: Readonly<Record<string, string>>;
-  readonly versions?: Readonly<Record<string, NpmPackumentVersion>>;
-  readonly time?: Readonly<Record<string, string>>;
+  readonly 'dist-tags'?: Readonly<Record<string, unknown>>;
+  readonly versions?: Readonly<Record<string, unknown>>;
+  readonly time?: Readonly<Record<string, unknown>>;
 }
 
 export interface DshRegistryMetadata {
@@ -72,6 +100,363 @@ interface CacheEntry<T> {
   readonly expiresAt: number;
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isForbiddenRecordKey(key: string): boolean {
+  return FORBIDDEN_RECORD_KEYS.has(key.toLowerCase());
+}
+
+function createNullRecord<T>(): Record<string, T> {
+  return Object.create(null) as Record<string, T>;
+}
+
+function assertPositiveFiniteOption(value: number, name: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    throw new SecurityValidationError(
+      'INVALID_EXEC_OPTION',
+      `${name} must be a finite positive number, received: ${String(value)}`,
+    );
+  }
+  return value;
+}
+
+function isPrivateOrLocalHostname(hostname: string): boolean {
+  const lower = hostname.trim().toLowerCase().replace(/\.$/, '');
+  if (!lower) {
+    return true;
+  }
+  if (
+    lower === 'localhost' ||
+    lower.endsWith('.localhost') ||
+    lower.endsWith('.local') ||
+    lower.endsWith('.internal')
+  ) {
+    return true;
+  }
+
+  // Block all bracketed IPv6 literals (loopback ::1, ULA fc00::/7, link-local fe80::/10, IPv4-mapped ::ffff:*)
+  if (lower.startsWith('[') && lower.endsWith(']')) {
+    return true;
+  }
+
+  // Numeric/hex/octal obfuscated IPv4 hostnames (e.g. 2130706433, 0x7f000001)
+  if (/^(?:0x[0-9a-f]+|0[0-7]+|\d+)$/i.test(lower)) {
+    return true;
+  }
+
+  // Standard dotted-quad IPv4 check
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(lower);
+  if (ipv4Match) {
+    const a = Number(ipv4Match[1]);
+    const b = Number(ipv4Match[2]);
+    const c = Number(ipv4Match[3]);
+    const d = Number(ipv4Match[4]);
+    if (a > 255 || b > 255 || c > 255 || d > 255) {
+      return true;
+    }
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 198 && (b === 18 || b === 19)) ||
+      a >= 224
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Validates that a URL is strictly `https://`, targets a public non-private host,
+ * optionally belongs to an allowlisted hostname set, and optionally disallows query/hash.
+ */
+export function assertSafePublicHttpsUrl(
+  rawUrl: string,
+  options: {
+    readonly allowedHosts?: ReadonlySet<string>;
+    readonly rejectQueryOrHash?: boolean;
+  } = {},
+): string {
+  const sanitized = sanitizeHttpsUrl(rawUrl);
+  const parsed = new URL(sanitized);
+
+  if (isPrivateOrLocalHostname(parsed.hostname)) {
+    throw new SecurityValidationError(
+      'INVALID_HTTPS_URL',
+      `Refusing non-public/private host in URL: ${parsed.hostname}`,
+    );
+  }
+  if (options.rejectQueryOrHash && (parsed.search !== '' || parsed.hash !== '')) {
+    throw new SecurityValidationError(
+      'INVALID_HTTPS_URL',
+      `Base URL must not contain query parameters or hash fragments: ${sanitized}`,
+    );
+  }
+  if (options.allowedHosts && !options.allowedHosts.has(parsed.hostname.toLowerCase())) {
+    throw new SecurityValidationError(
+      'INVALID_HTTPS_URL',
+      `Host ${parsed.hostname} is not in the allowed host list.`,
+    );
+  }
+  return sanitized;
+}
+
+function normalizeBaseUrl(rawUrl: string): string {
+  const safe = assertSafePublicHttpsUrl(rawUrl, { rejectQueryOrHash: true });
+  return safe.endsWith('/') ? safe : `${safe}/`;
+}
+
+async function cancelResponseBodyQuietly(response: FetchResponseLike): Promise<void> {
+  try {
+    await response.body?.cancel?.();
+  } catch {
+    // Ignore body cancellation errors on teardown
+  }
+}
+
+/**
+ * Reads and parses a JSON response with strict byte-size bounds via `Content-Length` pre-check
+ * and streaming `ReadableStream` chunk accumulation (`getReader()`), cancelling immediately on overflow.
+ */
+export async function readBoundedJson(
+  response: FetchResponseLike,
+  maxBytes: number,
+): Promise<unknown> {
+  assertPositiveFiniteOption(maxBytes, 'maxBytes');
+
+  const rawContentLength = response.headers?.get('content-length');
+  if (rawContentLength !== null && rawContentLength !== undefined) {
+    const trimmed = rawContentLength.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const declaredBytes = Number(trimmed);
+      if (Number.isFinite(declaredBytes) && declaredBytes > maxBytes) {
+        await cancelResponseBodyQuietly(response);
+        throw new Error(`Response Content-Length (${declaredBytes}) exceeds limit (${maxBytes}).`);
+      }
+    }
+  }
+
+  if (response.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const step = await reader.read();
+        if (step.done) {
+          break;
+        }
+        const chunk = step.value;
+        if (!chunk || chunk.byteLength === 0) {
+          continue;
+        }
+        totalBytes += chunk.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel?.('Response byte limit exceeded').catch(() => undefined);
+          throw new Error(`Streaming response exceeded maximum allowed size (${maxBytes} bytes).`);
+        }
+        chunks.push(chunk);
+      }
+    } catch (error) {
+      await reader.cancel?.().catch(() => undefined);
+      throw error;
+    }
+
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    const text = new TextDecoder('utf-8', { fatal: false }).decode(merged);
+    return JSON.parse(text) as unknown;
+  }
+
+  if (typeof response.text === 'function') {
+    const text = await response.text();
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      throw new Error(`Text response exceeded maximum allowed size (${maxBytes} bytes).`);
+    }
+    return JSON.parse(text) as unknown;
+  }
+
+  const parsed = await response.json();
+  const serialized = JSON.stringify(parsed);
+  if (typeof serialized === 'string' && Buffer.byteLength(serialized, 'utf8') > maxBytes) {
+    throw new Error(`JSON response exceeded maximum allowed size (${maxBytes} bytes).`);
+  }
+  return parsed;
+}
+
+export interface SafeFetchBoundedJsonOptions {
+  readonly fetchImpl: FetchLike;
+  readonly url: string;
+  readonly maxBytes: number;
+  readonly timeoutMs: number;
+  readonly allowedHosts?: ReadonlySet<string>;
+  readonly maxRedirects?: number;
+  readonly signal?: AbortSignal;
+}
+
+/**
+ * Fetches JSON with `redirect: 'manual'`, optional validated redirect hopping (<= 3 hops,
+ * enforcing HTTPS + non-private IP + host allowlist on every hop), bounded response streaming,
+ * and explicit body cancellation on non-2xx / 3xx responses.
+ */
+export async function safeFetchBoundedJson(
+  options: SafeFetchBoundedJsonOptions,
+): Promise<unknown | null> {
+  const maxRedirects = Math.max(
+    0,
+    Math.min(MAX_REDIRECT_HOPS, options.maxRedirects ?? MAX_REDIRECT_HOPS),
+  );
+  let currentUrl: string;
+  try {
+    currentUrl = assertSafePublicHttpsUrl(options.url, {
+      allowedHosts: options.allowedHosts,
+    });
+  } catch {
+    return null;
+  }
+
+  const controller = new AbortController();
+  const onExternalAbort = (): void => {
+    controller.abort();
+  };
+  if (options.signal) {
+    if (options.signal.aborted) {
+      return null;
+    }
+    options.signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs);
+
+  try {
+    for (let hop = 0; hop <= maxRedirects; hop += 1) {
+      const response = await options.fetchImpl(currentUrl, {
+        headers: {
+          Accept: 'application/json',
+        },
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+
+      if (response.status >= 300 && response.status < 400) {
+        await cancelResponseBodyQuietly(response);
+        if (hop >= maxRedirects) {
+          return null;
+        }
+        const location = response.headers?.get('location')?.trim();
+        if (!location) {
+          return null;
+        }
+        let nextUrl: string;
+        try {
+          nextUrl = new URL(location, currentUrl).toString();
+          currentUrl = assertSafePublicHttpsUrl(nextUrl, {
+            allowedHosts: options.allowedHosts,
+          });
+        } catch {
+          return null;
+        }
+        continue;
+      }
+
+      if (!response.ok) {
+        await cancelResponseBodyQuietly(response);
+        return null;
+      }
+
+      return await readBoundedJson(response, options.maxBytes);
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+    options.signal?.removeEventListener('abort', onExternalAbort);
+  }
+}
+
+/**
+ * Strictly validates a GitHub ref/tag name against path traversal, control characters,
+ * lone surrogates, and leading CLI/dot flags.
+ */
+export function validateGitHubRef(rawRef: string): string | null {
+  if (
+    typeof rawRef !== 'string' ||
+    rawRef.length === 0 ||
+    rawRef.length > 120 ||
+    rawRef !== rawRef.trim() ||
+    CONTROL_CHARS_RE.test(rawRef) ||
+    !GITHUB_REF_RE.test(rawRef)
+  ) {
+    return null;
+  }
+  if (
+    rawRef === '.' ||
+    rawRef === '..' ||
+    rawRef.startsWith('-') ||
+    rawRef.startsWith('.') ||
+    rawRef.endsWith('.') ||
+    rawRef.startsWith('/') ||
+    rawRef.endsWith('/') ||
+    rawRef.includes('//') ||
+    rawRef.includes('..')
+  ) {
+    return null;
+  }
+  for (const segment of rawRef.split('/')) {
+    if (
+      segment.length === 0 ||
+      segment === '.' ||
+      segment === '..' ||
+      segment.startsWith('.') ||
+      segment.endsWith('.')
+    ) {
+      return null;
+    }
+  }
+  return rawRef;
+}
+
+function encodeGitHubRefPath(safeRef: string): string {
+  return safeRef
+    .split('/')
+    .map((segment) => encodeURIComponent(segment))
+    .join('/');
+}
+
+function normalizeStrictSemver(raw: unknown): string | null {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > 128) {
+    return null;
+  }
+  if (raw !== raw.trim() || CONTROL_CHARS_RE.test(raw)) {
+    return null;
+  }
+  const normalized = semver.valid(raw);
+  return normalized && normalized === raw ? normalized : null;
+}
+
+function sanitizeDisplayText(raw: unknown, maxLen: number): string | undefined {
+  if (typeof raw !== 'string') {
+    return undefined;
+  }
+  const cleaned = raw.replace(CONTROL_CHARS_RE, ' ').replace(/\s+/g, ' ').trim();
+  if (cleaned.length === 0) {
+    return undefined;
+  }
+  return cleaned.slice(0, maxLen);
+}
+
 function encodeNpmPackageNameForUrl(packageName: string): string {
   const safeName = validateNpmPackageName(packageName);
   return safeName.startsWith('@')
@@ -80,13 +465,13 @@ function encodeNpmPackageNameForUrl(packageName: string): string {
 }
 
 function manifestShadowsCorePackages(manifest: PluginPackageManifestLike): boolean {
-  const sections: readonly (keyof PluginPackageManifestLike)[] = [
+  const objectSections: readonly (keyof PluginPackageManifestLike)[] = [
     'dependencies',
     'optionalDependencies',
   ];
-  for (const section of sections) {
+  for (const section of objectSections) {
     const deps = manifest[section];
-    if (deps && typeof deps === 'object' && !Array.isArray(deps)) {
+    if (isPlainRecord(deps)) {
       for (const depName of Object.keys(deps)) {
         if (CORE_SHADOW_PACKAGES_RE.test(depName)) {
           return true;
@@ -94,11 +479,19 @@ function manifestShadowsCorePackages(manifest: PluginPackageManifestLike): boole
       }
     }
   }
-  const bundled = manifest.bundledDependencies ?? manifest.bundleDependencies;
-  if (Array.isArray(bundled)) {
-    for (const depName of bundled) {
-      if (typeof depName === 'string' && CORE_SHADOW_PACKAGES_RE.test(depName)) {
-        return true;
+  // Check both bundledDependencies and bundleDependencies independently (empty [] must not mask the other)
+  for (const bundled of [manifest.bundledDependencies, manifest.bundleDependencies]) {
+    if (Array.isArray(bundled)) {
+      for (const depName of bundled) {
+        if (typeof depName === 'string' && CORE_SHADOW_PACKAGES_RE.test(depName)) {
+          return true;
+        }
+      }
+    } else if (isPlainRecord(bundled)) {
+      for (const depName of Object.keys(bundled)) {
+        if (CORE_SHADOW_PACKAGES_RE.test(depName)) {
+          return true;
+        }
       }
     }
   }
@@ -110,7 +503,7 @@ function manifestRequiresBuildScript(manifest: PluginPackageManifestLike): boole
     return true;
   }
   const scripts = manifest.scripts;
-  if (!scripts || typeof scripts !== 'object') {
+  if (!isPlainRecord(scripts)) {
     return false;
   }
   for (const hook of ['preinstall', 'install', 'postinstall']) {
@@ -174,9 +567,11 @@ function parseGitHubOwnerRepoRef(
 }
 
 export class RegistryClient {
-  private readonly registryUrl: string;
+  private readonly registryBaseUrl: string;
   private readonly githubApiBaseUrl: string;
   private readonly githubRawBaseUrl: string;
+  private readonly registryAllowedHosts: ReadonlySet<string>;
+  private readonly githubAllowedHosts: ReadonlySet<string>;
   private readonly fetchImpl: FetchLike;
   private readonly timeoutMs: number;
   private readonly maxConcurrency: number;
@@ -185,51 +580,56 @@ export class RegistryClient {
   private readonly packumentCache = new Map<string, CacheEntry<NpmPackument>>();
 
   constructor(options: RegistryClientOptions = {}) {
-    this.registryUrl = sanitizeHttpsUrl(options.registryUrl ?? DEFAULT_NPM_REGISTRY_URL).replace(
-      /\/+$/,
-      '',
-    );
-    this.githubApiBaseUrl = sanitizeHttpsUrl(
+    this.registryBaseUrl = normalizeBaseUrl(options.registryUrl ?? DEFAULT_NPM_REGISTRY_URL);
+    this.githubApiBaseUrl = normalizeBaseUrl(
       options.githubApiBaseUrl ?? DEFAULT_GITHUB_API_BASE_URL,
-    ).replace(/\/+$/, '');
-    this.githubRawBaseUrl = sanitizeHttpsUrl(
+    );
+    this.githubRawBaseUrl = normalizeBaseUrl(
       options.githubRawBaseUrl ?? DEFAULT_GITHUB_RAW_BASE_URL,
-    ).replace(/\/+$/, '');
-    this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
-    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    );
+
+    this.registryAllowedHosts = new Set([new URL(this.registryBaseUrl).hostname.toLowerCase()]);
+    this.githubAllowedHosts = new Set([
+      new URL(this.githubApiBaseUrl).hostname.toLowerCase(),
+      new URL(this.githubRawBaseUrl).hostname.toLowerCase(),
+    ]);
+
+    this.fetchImpl = options.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
+    this.timeoutMs = assertPositiveFiniteOption(
+      options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      'timeoutMs',
+    );
+    const validatedConcurrency = assertPositiveFiniteOption(
+      options.maxConcurrency ?? MAX_REGISTRY_CONCURRENCY,
+      'maxConcurrency',
+    );
     this.maxConcurrency = Math.max(
       1,
-      Math.min(MAX_REGISTRY_CONCURRENCY, options.maxConcurrency ?? MAX_REGISTRY_CONCURRENCY),
+      Math.min(MAX_REGISTRY_CONCURRENCY, Math.floor(validatedConcurrency)),
     );
-    this.cacheTtlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
+    this.cacheTtlMs = assertPositiveFiniteOption(
+      options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS,
+      'cacheTtlMs',
+    );
     this.now = options.now ?? (() => Date.now());
   }
 
-  private async fetchJsonSafe(rawUrl: string): Promise<unknown | null> {
-    const safeUrl = sanitizeHttpsUrl(rawUrl);
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-    try {
-      const response = await this.fetchImpl(safeUrl, {
-        headers: {
-          Accept: 'application/json',
-        },
-        signal: controller.signal,
-      });
-      if (!response.ok) {
-        return null;
+  private setCacheEntry(key: string, value: NpmPackument, expiresAt: number): void {
+    if (this.packumentCache.has(key)) {
+      this.packumentCache.delete(key);
+    } else if (this.packumentCache.size >= MAX_PACKUMENT_CACHE_ENTRIES) {
+      const oldestKey = this.packumentCache.keys().next().value;
+      if (typeof oldestKey === 'string') {
+        this.packumentCache.delete(oldestKey);
       }
-      return await response.json();
-    } catch {
-      return null;
-    } finally {
-      clearTimeout(timer);
     }
+    this.packumentCache.set(key, { value, expiresAt });
   }
 
   private async fetchPackument(
     packageName: string,
     forceRefresh = false,
+    signal?: AbortSignal,
   ): Promise<NpmPackument | null> {
     const safeName = validateNpmPackageName(packageName);
     const currentMs = this.now();
@@ -241,16 +641,22 @@ export class RegistryClient {
     }
 
     const encoded = encodeNpmPackageNameForUrl(safeName);
-    const raw = await this.fetchJsonSafe(`${this.registryUrl}/${encoded}`);
-    if (!raw || typeof raw !== 'object') {
+    const targetUrl = new URL(encoded, this.registryBaseUrl).toString();
+    const raw = await safeFetchBoundedJson({
+      fetchImpl: this.fetchImpl,
+      url: targetUrl,
+      maxBytes: MAX_NPM_PACKUMENT_BYTES,
+      timeoutMs: this.timeoutMs,
+      allowedHosts: this.registryAllowedHosts,
+      maxRedirects: MAX_REDIRECT_HOPS,
+      signal,
+    });
+    if (!isPlainRecord(raw)) {
       return null;
     }
 
     const packument = raw as NpmPackument;
-    this.packumentCache.set(safeName, {
-      value: packument,
-      expiresAt: currentMs + this.cacheTtlMs,
-    });
+    this.setCacheEntry(safeName, packument, currentMs + this.cacheTtlMs);
     return packument;
   }
 
@@ -265,91 +671,95 @@ export class RegistryClient {
       readonly fallbackVersion?: string;
       readonly forceRefresh?: boolean;
       readonly offline?: boolean;
+      readonly signal?: AbortSignal;
     } = {},
   ): Promise<DshRegistryMetadata> {
     const channel: DshReleaseChannel = options.channel ?? 'latest';
     const checkedAt = new Date(this.now()).toISOString();
-    const fallbackVersion =
-      options.targetVersion && semver.valid(options.targetVersion)
-        ? options.targetVersion
-        : options.fallbackVersion && semver.valid(options.fallbackVersion)
-          ? options.fallbackVersion
-          : '0.0.0';
+    const normalizedTarget = normalizeStrictSemver(options.targetVersion);
+    const normalizedFallback = normalizeStrictSemver(options.fallbackVersion);
+    const fallbackVersion = normalizedTarget ?? normalizedFallback ?? '0.0.0';
+
+    const emptyResult = (): DshRegistryMetadata => ({
+      releaseInfo: {
+        version: fallbackVersion,
+        channel,
+        offlineDegraded: true,
+        checkedAt,
+      },
+      distTags: createNullRecord<string>(),
+      availableVersions: fallbackVersion !== '0.0.0' ? [fallbackVersion] : [],
+      versionNodeEngines: createNullRecord<string>(),
+      versionPublishedAt: createNullRecord<string>(),
+    });
 
     if (options.offline) {
-      return {
-        releaseInfo: {
-          version: fallbackVersion,
-          channel,
-          offlineDegraded: true,
-          checkedAt,
-        },
-        distTags: {},
-        availableVersions: fallbackVersion !== '0.0.0' ? [fallbackVersion] : [],
-        versionNodeEngines: {},
-        versionPublishedAt: {},
-      };
+      return emptyResult();
     }
 
-    const packument = await this.fetchPackument(DSH_HOST_PACKAGE_NAME, options.forceRefresh);
+    const packument = await this.fetchPackument(
+      DSH_HOST_PACKAGE_NAME,
+      options.forceRefresh,
+      options.signal,
+    );
     if (!packument) {
-      return {
-        releaseInfo: {
-          version: fallbackVersion,
-          channel,
-          offlineDegraded: true,
-          checkedAt,
-        },
-        distTags: {},
-        availableVersions: fallbackVersion !== '0.0.0' ? [fallbackVersion] : [],
-        versionNodeEngines: {},
-        versionPublishedAt: {},
-      };
+      return emptyResult();
     }
 
-    const distTags: Record<string, string> = {};
-    if (packument['dist-tags'] && typeof packument['dist-tags'] === 'object') {
+    const distTags = createNullRecord<string>();
+    if (isPlainRecord(packument['dist-tags'])) {
       for (const [tag, ver] of Object.entries(packument['dist-tags'])) {
-        if (typeof ver === 'string' && semver.valid(ver)) {
-          distTags[tag] = ver;
+        if (isForbiddenRecordKey(tag)) {
+          continue;
+        }
+        const safeVer = normalizeStrictSemver(ver);
+        if (safeVer) {
+          distTags[tag] = safeVer;
         }
       }
     }
 
     const availableVersions: string[] = [];
-    const versionNodeEngines: Record<string, string> = {};
-    const versionPublishedAt: Record<string, string> = {};
+    const versionNodeEngines = createNullRecord<string>();
+    const versionPublishedAt = createNullRecord<string>();
 
-    if (packument.versions && typeof packument.versions === 'object') {
-      for (const [ver, meta] of Object.entries(packument.versions)) {
-        if (!semver.valid(ver)) {
+    if (isPlainRecord(packument.versions)) {
+      for (const [verKey, meta] of Object.entries(packument.versions)) {
+        if (isForbiddenRecordKey(verKey)) {
           continue;
         }
-        availableVersions.push(ver);
-        const nodeRange = meta?.engines?.node;
-        if (typeof nodeRange === 'string' && nodeRange.trim().length > 0) {
-          versionNodeEngines[ver] = nodeRange.trim();
+        const safeVer = normalizeStrictSemver(verKey);
+        if (!safeVer || !isPlainRecord(meta)) {
+          continue;
+        }
+        availableVersions.push(safeVer);
+        const engines = meta.engines;
+        if (isPlainRecord(engines) && typeof engines.node === 'string') {
+          const nodeRange = engines.node.trim();
+          if (nodeRange.length > 0 && !CONTROL_CHARS_RE.test(nodeRange)) {
+            versionNodeEngines[safeVer] = nodeRange;
+          }
         }
       }
     }
     availableVersions.sort((a, b) => semver.rcompare(a, b));
 
-    if (packument.time && typeof packument.time === 'object') {
-      for (const [ver, ts] of Object.entries(packument.time)) {
-        if (typeof ts === 'string') {
-          versionPublishedAt[ver] = ts;
+    if (isPlainRecord(packument.time)) {
+      for (const [verKey, ts] of Object.entries(packument.time)) {
+        if (isForbiddenRecordKey(verKey)) {
+          continue;
+        }
+        const safeVer = normalizeStrictSemver(verKey);
+        if (safeVer && typeof ts === 'string' && Number.isFinite(Date.parse(ts))) {
+          versionPublishedAt[safeVer] = ts;
         }
       }
     }
 
+    const tagForChannel = Object.hasOwn(distTags, channel) ? distTags[channel] : undefined;
+    const latestTag = Object.hasOwn(distTags, 'latest') ? distTags.latest : undefined;
     const resolvedVersion =
-      (options.targetVersion && semver.valid(options.targetVersion)
-        ? options.targetVersion
-        : undefined) ??
-      distTags[channel] ??
-      distTags.latest ??
-      availableVersions[0] ??
-      fallbackVersion;
+      normalizedTarget ?? tagForChannel ?? latestTag ?? availableVersions[0] ?? fallbackVersion;
 
     const releaseNotesUrl =
       resolvedVersion !== '0.0.0'
@@ -362,8 +772,12 @@ export class RegistryClient {
       releaseInfo: {
         version: resolvedVersion,
         channel,
-        publishedAt: versionPublishedAt[resolvedVersion],
-        requiredNodeRange: versionNodeEngines[resolvedVersion],
+        publishedAt: Object.hasOwn(versionPublishedAt, resolvedVersion)
+          ? versionPublishedAt[resolvedVersion]
+          : undefined,
+        requiredNodeRange: Object.hasOwn(versionNodeEngines, resolvedVersion)
+          ? versionNodeEngines[resolvedVersion]
+          : undefined,
         releaseNotesUrl,
         offlineDegraded: false,
         checkedAt,
@@ -384,31 +798,31 @@ export class RegistryClient {
     currentVersion: string,
     targetDshVersion: string,
     forceRefresh = false,
+    signal?: AbortSignal,
   ): Promise<PluginCoUpgradeCandidate | null> {
     const safeTarget = validateSemverVersion(targetDshVersion);
     const safeName = validateNpmPackageName(packageName);
 
-    const packument = await this.fetchPackument(safeName, forceRefresh);
-    if (!packument?.versions || typeof packument.versions !== 'object') {
+    const packument = await this.fetchPackument(safeName, forceRefresh, signal);
+    if (!packument || !isPlainRecord(packument.versions)) {
       return null;
     }
 
-    const currentValid = semver.valid(currentVersion);
-    const candidateVersions = Object.keys(packument.versions)
-      .filter((ver) => semver.valid(ver) !== null)
-      .sort((a, b) => semver.rcompare(a, b));
-
-    for (const ver of candidateVersions) {
-      if (currentValid && ver === currentValid) {
+    const currentValid = normalizeStrictSemver(currentVersion);
+    const versionEntries: Array<readonly [string, NpmPackumentVersion]> = [];
+    for (const [verKey, meta] of Object.entries(packument.versions)) {
+      if (isForbiddenRecordKey(verKey)) {
         continue;
       }
-      // Prefer newer versions when upgrading, unless no newer version exists
-      if (currentValid && semver.lt(ver, currentValid)) {
-        continue;
+      const safeVer = normalizeStrictSemver(verKey);
+      if (safeVer && isPlainRecord(meta)) {
+        versionEntries.push([safeVer, meta as NpmPackumentVersion]);
       }
+    }
+    versionEntries.sort((a, b) => semver.rcompare(a[0], b[0]));
 
-      const manifest = packument.versions[ver];
-      if (!manifest || typeof manifest !== 'object') {
+    for (const [ver, manifest] of versionEntries) {
+      if (currentValid && semver.lte(ver, currentValid)) {
         continue;
       }
 
@@ -421,8 +835,13 @@ export class RegistryClient {
         continue;
       }
 
-      const publishedAt =
-        packument.time && typeof packument.time[ver] === 'string' ? packument.time[ver] : undefined;
+      let publishedAt: string | undefined;
+      if (isPlainRecord(packument.time) && Object.hasOwn(packument.time, ver)) {
+        const rawTime = packument.time[ver];
+        if (typeof rawTime === 'string' && Number.isFinite(Date.parse(rawTime))) {
+          publishedAt = rawTime;
+        }
+      }
 
       return {
         version: ver,
@@ -442,6 +861,7 @@ export class RegistryClient {
     githubSpec: string,
     currentVersion: string,
     targetDshVersion: string,
+    signal?: AbortSignal,
   ): Promise<PluginCoUpgradeCandidate | null> {
     const safeTarget = validateSemverVersion(targetDshVersion);
     const parsed = parseGitHubOwnerRepoRef(githubSpec);
@@ -449,43 +869,72 @@ export class RegistryClient {
       return null;
     }
 
-    const releaseRaw = await this.fetchJsonSafe(
-      `${this.githubApiBaseUrl}/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/releases/latest`,
-    );
+    const releaseUrl = new URL(
+      `repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/releases/latest`,
+      this.githubApiBaseUrl,
+    ).toString();
+    const releaseRaw = await safeFetchBoundedJson({
+      fetchImpl: this.fetchImpl,
+      url: releaseUrl,
+      maxBytes: MAX_SMALL_JSON_BYTES,
+      timeoutMs: this.timeoutMs,
+      allowedHosts: this.githubAllowedHosts,
+      maxRedirects: MAX_REDIRECT_HOPS,
+      signal,
+    });
 
-    let refToCheck = parsed.ref ?? 'main';
+    let refToCheck: string | null = parsed.ref ? validateGitHubRef(parsed.ref) : 'main';
     let publishedAt: string | undefined;
     let changelogSummary: string | undefined;
 
-    if (releaseRaw && typeof releaseRaw === 'object') {
-      const rel = releaseRaw as Record<string, unknown>;
-      if (typeof rel.tag_name === 'string' && rel.tag_name.trim().length > 0) {
-        refToCheck = rel.tag_name.trim();
+    if (isPlainRecord(releaseRaw)) {
+      if (typeof releaseRaw.tag_name === 'string') {
+        const validatedTag = validateGitHubRef(releaseRaw.tag_name);
+        if (!validatedTag) {
+          return null;
+        }
+        refToCheck = validatedTag;
       }
-      if (typeof rel.published_at === 'string') {
-        publishedAt = rel.published_at;
+      if (
+        typeof releaseRaw.published_at === 'string' &&
+        Number.isFinite(Date.parse(releaseRaw.published_at))
+      ) {
+        publishedAt = releaseRaw.published_at;
       }
-      if (typeof rel.name === 'string' && rel.name.trim().length > 0) {
-        changelogSummary = rel.name.trim().slice(0, 140);
-      }
+      changelogSummary = sanitizeDisplayText(releaseRaw.name, 140);
     }
 
-    const pkgRaw = await this.fetchJsonSafe(
-      `${this.githubRawBaseUrl}/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/${encodeURIComponent(refToCheck)}/package.json`,
-    );
-    if (!pkgRaw || typeof pkgRaw !== 'object') {
+    if (!refToCheck) {
+      return null;
+    }
+
+    const encodedRefPath = encodeGitHubRefPath(refToCheck);
+    const pkgUrl = new URL(
+      `${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/${encodedRefPath}/package.json`,
+      this.githubRawBaseUrl,
+    ).toString();
+    const pkgRaw = await safeFetchBoundedJson({
+      fetchImpl: this.fetchImpl,
+      url: pkgUrl,
+      maxBytes: MAX_SMALL_JSON_BYTES,
+      timeoutMs: this.timeoutMs,
+      allowedHosts: this.githubAllowedHosts,
+      maxRedirects: MAX_REDIRECT_HOPS,
+      signal,
+    });
+    if (!isPlainRecord(pkgRaw)) {
       return null;
     }
 
     const manifest = pkgRaw as PluginPackageManifestLike;
+    const strippedRef = refToCheck.startsWith('v') ? refToCheck.slice(1) : refToCheck;
     const candidateVersion =
-      typeof manifest.version === 'string' && semver.valid(manifest.version)
-        ? manifest.version
-        : refToCheck.replace(/^v/, '');
-    if (!semver.valid(candidateVersion)) {
+      normalizeStrictSemver(manifest.version) ?? normalizeStrictSemver(strippedRef);
+    if (!candidateVersion) {
       return null;
     }
-    if (semver.valid(currentVersion) && semver.lte(candidateVersion, currentVersion)) {
+    const currentValid = normalizeStrictSemver(currentVersion);
+    if (currentValid && semver.lte(candidateVersion, currentValid)) {
       return null;
     }
 
@@ -510,7 +959,11 @@ export class RegistryClient {
   async findCoUpgradeCandidates(
     queries: readonly PluginCandidateQuery[],
     targetDshVersion: string,
-    options: { readonly offline?: boolean; readonly forceRefresh?: boolean } = {},
+    options: {
+      readonly offline?: boolean;
+      readonly forceRefresh?: boolean;
+      readonly signal?: AbortSignal;
+    } = {},
   ): Promise<ReadonlyMap<string, PluginCoUpgradeCandidate>> {
     const result = new Map<string, PluginCoUpgradeCandidate>();
     if (options.offline || queries.length === 0) {
@@ -528,6 +981,7 @@ export class RegistryClient {
               query.githubSpec,
               query.currentVersion,
               safeTarget,
+              options.signal,
             );
             return [query.packageName, candidate];
           }
@@ -537,6 +991,7 @@ export class RegistryClient {
               query.currentVersion,
               safeTarget,
               options.forceRefresh ?? false,
+              options.signal,
             );
             return [query.packageName, candidate];
           }

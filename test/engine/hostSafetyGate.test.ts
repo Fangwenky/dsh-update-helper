@@ -178,4 +178,44 @@ describe('hostSafetyGate', () => {
     });
     expect(staleLockFindings.find((f) => f.code === 'ACTIVE_PROCESS_LOCK')).toBeUndefined();
   });
+
+  it('[P1-11, P2-4] enforces offline DEFAULT_REQUIRED_NODE_RANGE floor, rejects invalid PIDs, and avoids non-Desktop src/ false positives', () => {
+    // Offline/omitted requiredNodeRange still blocks Node 18
+    const node18Findings = evaluateHostSafetyGates({
+      env: makeBaseEnv({
+        nodeRuntime: {
+          executablePath: '/usr/bin/node',
+          version: '18.20.4',
+          source: 'current-process',
+        },
+      }),
+      targetDshVersion: '0.4.0-alpha.1',
+      readLockFile: () => null,
+    });
+    expect(node18Findings.find((f) => f.code === 'NODE_VERSION_TOO_LOW')?.severity).toBe('blocker');
+    expect(hasHardHostBlocker(node18Findings)).toBe(true);
+
+    // Non-Desktop git-source installDir with `src/` and empty workspacePaths must NOT false-positive
+    const gitWinFindings = evaluateHostSafetyGates({
+      env: makeBaseEnv({
+        platform: 'win32',
+        distribution: 'git-source',
+        installDir: 'C:\\repos\\deepseek-harness',
+      }),
+      targetDshVersion: '0.4.0-alpha.1',
+      workspacePaths: ['', '   '],
+      installDirEntries: [{ name: 'src', hasGitDir: false }],
+      readLockFile: () => ({
+        pid: -1,
+        startedAt: '2026-12-26T00:00:00.000Z',
+        operation: 'invalid',
+        profile: 'web',
+      }),
+      isProcessAlive: () => true,
+    });
+    expect(
+      gitWinFindings.find((f) => f.code === 'WINDOWS_WORKSPACE_IN_INSTALL_DIR'),
+    ).toBeUndefined();
+    expect(gitWinFindings.find((f) => f.code === 'ACTIVE_PROCESS_LOCK')).toBeUndefined();
+  });
 });

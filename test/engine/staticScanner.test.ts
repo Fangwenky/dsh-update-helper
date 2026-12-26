@@ -242,4 +242,57 @@ describe('staticScanner', () => {
     expect(sanitized).not.toContain('sk_live_supersecret1234567890');
     expect(sanitized).toContain('[REDACTED]');
   });
+
+  it('[P1-9] prevents ReDoS and memory amplification on 60 KiB minified single-line JS bundle', () => {
+    const ruleset = loadBreakingRuleset();
+    const activeRules = selectActiveBreakingRules(ruleset, '0.3.0', '0.4.0-alpha.1');
+    const pluginDir = createTempDir('dsh-scan-redos-');
+
+    // Adversarial >60 KiB single line with repeated `ctx.on(` prefixes designed to trigger backtracking
+    const adversarialLine = `${'ctx.on("evt",fn,'.repeat(4000)}x);`;
+    expect(adversarialLine.length).toBeGreaterThan(60 * 1024);
+    writeFixture(pluginDir, 'dist/bundle.min.js', adversarialLine);
+
+    const start = Date.now();
+    const result = scanPluginDirectory(pluginDir, activeRules);
+    const elapsedMs = Date.now() - start;
+
+    expect(elapsedMs).toBeLessThan(1000);
+    for (const hit of result.hits) {
+      expect(hit.snippet.length).toBeLessThanOrEqual(MAX_SNIPPET_LENGTH);
+    }
+  });
+
+  it('[P1-10, P1-12, P2-5] skips in-root symlink loops, detects nested node_modules core shadowing, and scopes cordis-patch rules', () => {
+    const ruleset = loadBreakingRuleset();
+    const activeRules = selectActiveBreakingRules(ruleset, '0.2.1-rc.2', '0.4.0-alpha.1');
+    const pluginDir = createTempDir('dsh-scan-hardening-');
+
+    writeFixture(
+      pluginDir,
+      'package.json',
+      JSON.stringify({ name: 'hardened-test', version: '1.0.0' }),
+    );
+    writeFixture(pluginDir, 'sub/index.js', 'export const ok = 1;\n');
+    // Non-cordis YAML file (e.g. GitHub workflow) must NOT trigger removed-profile-config-keys
+    writeFixture(pluginDir, '.github/workflows/ci.yml', 'workflow:\n  enabled: true\n');
+    // Nested core package inside plugin's own node_modules (#13385)
+    writeFixture(
+      pluginDir,
+      'node_modules/@deepseek-ai/dsh-storage-domain/package.json',
+      JSON.stringify({ name: '@deepseek-ai/dsh-storage-domain', version: '0.3.0' }),
+    );
+    // In-root directory symlink loop (sub/loop -> sub) must be skipped safely
+    try {
+      fs.symlinkSync(path.join(pluginDir, 'sub'), path.join(pluginDir, 'sub', 'loop'), 'dir');
+    } catch {
+      // Symlink creation may require elevation on Windows
+    }
+
+    const result = scanPluginDirectory(pluginDir, activeRules);
+    expect(result.warnings.shadowsCorePackages).toEqual(['@deepseek-ai/dsh-storage-domain']);
+    expect(result.hits.some((h) => h.ruleId === 'core-package-shadowing-risk')).toBe(true);
+    // .github/workflows/ci.yml must NOT trigger removed-profile-config-keys
+    expect(result.hits.some((h) => h.ruleId === 'removed-profile-config-keys')).toBe(false);
+  });
 });

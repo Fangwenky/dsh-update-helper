@@ -16,13 +16,18 @@ import {
   validateSafeIdentifier,
   validateSemverVersion,
 } from '../core/validators.js';
+import type { PluginPackageManifestLike } from './semverCompat.js';
 
 export const MAX_SCAN_FILE_BYTES = 512 * 1024; // 512 KiB per file
 export const MAX_PLUGIN_SCAN_BYTES = 4 * 1024 * 1024; // 4 MiB total per plugin
 export const MAX_PLUGIN_SCAN_FILES = 500;
+export const MAX_WALK_ENTRIES = 5000;
 export const MAX_SCAN_DEPTH = 12;
+export const MAX_SCAN_LINE_LENGTH = 4096; // 4 KiB per-line ReDoS guard
 export const MAX_SNIPPET_LENGTH = 160;
+const SNIPPET_CONTEXT_RADIUS = 200;
 const MAX_HITS_PER_PLUGIN = 50;
+const MAX_SHALLOW_CORE_ENTRIES = 100;
 
 const SKIPPED_DIR_NAMES = new Set([
   'node_modules',
@@ -35,7 +40,7 @@ const SKIPPED_DIR_NAMES = new Set([
   '.next',
 ]);
 
-const CORE_SHADOW_PACKAGE_RE =
+export const CORE_SHADOW_PACKAGE_RE =
   /^@deepseek-ai\/(?:dsh|dsh-storage-domain|dsh-agent|dsh-core|cordis|dsh-host-.+|dsh-client-.+)$/;
 
 const PRESET_OR_PROJECTION_OVERRIDE_RE =
@@ -60,6 +65,7 @@ export interface StaticScanOptions {
   readonly maxTotalBytes?: number;
   readonly maxFiles?: number;
   readonly maxDepth?: number;
+  readonly maxWalkEntries?: number;
   readonly profileCordisMountCount?: number;
 }
 
@@ -78,12 +84,34 @@ class YamlJsTagMarker {
   }
 }
 
+function readBoundedFileBuffer(filePath: string, maxBytes: number): Buffer | null {
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size > maxBytes) {
+      return null;
+    }
+    return fs.readFileSync(fd);
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close error
+      }
+    }
+  }
+}
+
 /**
  * Loads and validates `data/breaking-rules.json` (or an injected rules file path).
  */
 export function loadBreakingRuleset(rulesPath: string = BUILTIN_RULES_PATH): BreakingRuleset {
   const raw = JSON.parse(fs.readFileSync(rulesPath, 'utf8')) as unknown;
-  if (!raw || typeof raw !== 'object') {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error(`Invalid breaking ruleset JSON in ${rulesPath}`);
   }
   const obj = raw as Record<string, unknown>;
@@ -223,7 +251,6 @@ export function sanitizeScanSnippet(rawLine: string): string {
   for (const re of SECRET_REDACTION_PATTERNS) {
     re.lastIndex = 0;
     clean = clean.replace(re, (...args) => {
-      // Preserve key wrapper groups for key=value redaction pattern
       if (typeof args[1] === 'string' && typeof args[2] === 'string') {
         return `${args[1]}[REDACTED]${args[2]}`;
       }
@@ -235,28 +262,6 @@ export function sanitizeScanSnippet(rawLine: string): string {
     return `${clean.slice(0, MAX_SNIPPET_LENGTH - 3)}...`;
   }
   return clean;
-}
-
-function getLineInfoAtOffset(
-  content: string,
-  offset: number,
-): { readonly line: number; readonly lineText: string } {
-  let line = 1;
-  let lineStart = 0;
-  for (let i = 0; i < offset && i < content.length; i += 1) {
-    if (content.charCodeAt(i) === 10) {
-      line += 1;
-      lineStart = i + 1;
-    }
-  }
-  let lineEnd = content.indexOf('\n', lineStart);
-  if (lineEnd === -1) {
-    lineEnd = content.length;
-  }
-  return {
-    line,
-    lineText: content.slice(lineStart, lineEnd),
-  };
 }
 
 function findLineInManifestSection(
@@ -327,6 +332,89 @@ function extractManifestSectionPackages(
   return results;
 }
 
+/**
+ * Extracts core `@deepseek-ai/*` package names shadowed in non-peer manifest sections
+ * (`dependencies`, `optionalDependencies`, `bundledDependencies`, `bundleDependencies`).
+ * NEVER flags `peerDependencies` or `devDependencies`.
+ */
+export function extractShadowedCorePackagesFromManifest(
+  manifest: PluginPackageManifestLike | Record<string, unknown>,
+): readonly string[] {
+  const rec = manifest as Record<string, unknown>;
+  const shadowed = new Set<string>();
+  for (const section of ['dependencies', 'optionalDependencies', 'bundledDependencies']) {
+    for (const dep of extractManifestSectionPackages(rec, section)) {
+      if (CORE_SHADOW_PACKAGE_RE.test(dep.name)) {
+        shadowed.add(dep.name);
+      }
+    }
+  }
+  return [...shadowed].sort();
+}
+
+/**
+ * Shallowly inspects `<nodeModulesDir>/@deepseek-ai/*` (depth 1, skipping symlinks)
+ * for installed core packages that shadow the DSH host runtime (#13385).
+ */
+export function scanNodeModulesForCoreShadowing(
+  nodeModulesDir: string,
+  rootDir: string = nodeModulesDir,
+): readonly { readonly packageName: string; readonly entryPath: string }[] {
+  const scopeDir = path.join(nodeModulesDir, '@deepseek-ai');
+  let safeScopeDir: string;
+  try {
+    safeScopeDir = assertPathWithinRoot(rootDir, scopeDir);
+  } catch {
+    return [];
+  }
+
+  let lstat: fs.Stats;
+  try {
+    lstat = fs.lstatSync(safeScopeDir);
+  } catch {
+    return [];
+  }
+  if (lstat.isSymbolicLink() || !lstat.isDirectory()) {
+    return [];
+  }
+
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(safeScopeDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const found: Array<{ readonly packageName: string; readonly entryPath: string }> = [];
+  let inspected = 0;
+  for (const entry of entries) {
+    if (inspected >= MAX_SHALLOW_CORE_ENTRIES) {
+      break;
+    }
+    inspected += 1;
+    if (entry.isSymbolicLink()) {
+      continue;
+    }
+    const candidateName = `@deepseek-ai/${entry.name}`;
+    if (!CORE_SHADOW_PACKAGE_RE.test(candidateName)) {
+      continue;
+    }
+    const entryPath = path.join(safeScopeDir, entry.name);
+    try {
+      const entryStat = fs.lstatSync(entryPath);
+      if (entryStat.isSymbolicLink() || !entryStat.isDirectory()) {
+        continue;
+      }
+      assertPathWithinRoot(rootDir, entryPath);
+      found.push({ packageName: candidateName, entryPath });
+    } catch {
+      // Skip invalid or out-of-root entries
+    }
+  }
+
+  return found.sort((a, b) => a.packageName.localeCompare(b.packageName));
+}
+
 function scanPackageManifestRule(
   rawJson: string,
   relFile: string,
@@ -380,34 +468,63 @@ function scanPackageManifestRule(
   return hits;
 }
 
+/**
+ * Line-by-line bounded regex scanner that caps each scanned line at `MAX_SCAN_LINE_LENGTH` (4 KiB)
+ * to eliminate quadratic ReDoS on minified bundles and extracts a bounded ±200 char context window
+ * around each match before redaction.
+ */
 function scanTextAgainstRule(
   content: string,
   relFile: string,
   rule: BreakingRule,
 ): StaticScanHit[] {
   const hits: StaticScanHit[] = [];
+  const lines = content.split(/\r?\n/);
+  const upgradeGuideUrl = sanitizeHttpsUrl(rule.upgradeGuideUrl);
+
   for (const pattern of rule.patterns) {
-    const flags = pattern.flags?.includes('g') ? pattern.flags : `${pattern.flags ?? ''}g`;
+    const baseFlags = (pattern.flags ?? '').replace(/m/g, '');
+    const flags = baseFlags.includes('g') ? baseFlags : `${baseFlags}g`;
     const regex = new RegExp(pattern.regex, flags);
-    let match: RegExpExecArray | null = regex.exec(content);
-    let matchCount = 0;
-    while (match !== null && matchCount < 20) {
-      matchCount += 1;
-      const loc = getLineInfoAtOffset(content, match.index);
-      hits.push({
-        ruleId: rule.id,
-        severity: rule.severity,
-        introducedInDsh: rule.introducedInDsh,
-        symbolOrPattern: pattern.symbolOrPattern,
-        file: relFile,
-        line: loc.line,
-        snippet: sanitizeScanSnippet(loc.lineText),
-        upgradeGuideUrl: sanitizeHttpsUrl(rule.upgradeGuideUrl),
-      });
-      if (match[0].length === 0) {
-        regex.lastIndex += 1;
+    let patternMatchCount = 0;
+
+    for (let lineIdx = 0; lineIdx < lines.length && patternMatchCount < 20; lineIdx += 1) {
+      const rawLine = lines[lineIdx] ?? '';
+      if (rawLine.length === 0) {
+        continue;
       }
-      match = regex.exec(content);
+
+      // Skip or bound very long minified lines (> 4 KiB) to prevent O(N^2) regex backtracking
+      const lineToScan =
+        rawLine.length > MAX_SCAN_LINE_LENGTH ? rawLine.slice(0, MAX_SCAN_LINE_LENGTH) : rawLine;
+
+      regex.lastIndex = 0;
+      let match: RegExpExecArray | null = regex.exec(lineToScan);
+      while (match !== null && patternMatchCount < 20) {
+        patternMatchCount += 1;
+        const winStart = Math.max(0, match.index - SNIPPET_CONTEXT_RADIUS);
+        const winEnd = Math.min(
+          lineToScan.length,
+          match.index + match[0].length + SNIPPET_CONTEXT_RADIUS,
+        );
+        const snippetWindow = lineToScan.slice(winStart, winEnd);
+
+        hits.push({
+          ruleId: rule.id,
+          severity: rule.severity,
+          introducedInDsh: rule.introducedInDsh,
+          symbolOrPattern: pattern.symbolOrPattern,
+          file: relFile,
+          line: lineIdx + 1,
+          snippet: sanitizeScanSnippet(snippetWindow),
+          upgradeGuideUrl,
+        });
+
+        if (match[0].length === 0) {
+          regex.lastIndex += 1;
+        }
+        match = regex.exec(lineToScan);
+      }
     }
   }
   return hits;
@@ -490,27 +607,12 @@ export function scanCordisPatchFile(
     return [];
   }
 
-  if (!fs.existsSync(safePath)) {
+  const buffer = readBoundedFileBuffer(safePath, MAX_SCAN_FILE_BYTES);
+  if (!buffer || buffer.includes(0)) {
     return [];
   }
 
-  let stat: fs.Stats;
-  try {
-    stat = fs.statSync(safePath);
-  } catch {
-    return [];
-  }
-  if (!stat.isFile() || stat.size > MAX_SCAN_FILE_BYTES) {
-    return [];
-  }
-
-  let content: string;
-  try {
-    content = fs.readFileSync(safePath, 'utf8');
-  } catch {
-    return [];
-  }
-
+  const content = buffer.toString('utf8');
   const relFile = toPosixRelative(rootDir, safePath);
   const hits: StaticScanHit[] = [];
   for (const rule of patchRules) {
@@ -521,9 +623,11 @@ export function scanCordisPatchFile(
 
 /**
  * Performs read-only Tier 2 static scanning of an installed plugin directory.
- * - Strictly enforces `assertPathWithinRoot`, skipping symlinks escaping root
- * - Skips nested `node_modules` and enforces file/total byte limits to prevent DoS
+ * - Strictly enforces `assertPathWithinRoot`, skips ALL symlinks (prevents in-root symlink loops)
+ * - Caps total visited entries (<= 5000), files scanned, file size (<= 512 KiB), and total bytes
+ * - Shallowly inspects `<plugin>/node_modules/@deepseek-ai/` for #13385 core shadowing while skipping general `node_modules`
  * - Strictly honors `rule.manifestSections` so `core-package-shadowing-risk` NEVER flags `peerDependencies`
+ * - Scopes `cordis-patch` rules to `cordis.patch.yml` files only inside plugin directories
  * - Never executes plugin code.
  */
 export function scanPluginDirectory(
@@ -535,6 +639,7 @@ export function scanPluginDirectory(
   const maxTotalBytes = options.maxTotalBytes ?? MAX_PLUGIN_SCAN_BYTES;
   const maxFiles = options.maxFiles ?? MAX_PLUGIN_SCAN_FILES;
   const maxDepth = options.maxDepth ?? MAX_SCAN_DEPTH;
+  const maxWalkEntries = options.maxWalkEntries ?? MAX_WALK_ENTRIES;
 
   const emptyWarnings: PluginWarnings = {
     hasNativeAddon: false,
@@ -562,6 +667,7 @@ export function scanPluginDirectory(
   let overridesPresetOrProjection = false;
   let filesScanned = 0;
   let bytesScanned = 0;
+  let visitedEntries = 0;
   let truncated = false;
 
   const pushHit = (hit: StaticScanHit): void => {
@@ -578,9 +684,30 @@ export function scanPluginDirectory(
 
   const fileTreeRules = activeRules.filter((rule) => rule.targetKind === 'file-tree');
   const manifestRules = activeRules.filter((rule) => rule.targetKind === 'package-manifest');
-  const textRules = activeRules.filter(
-    (rule) => rule.targetKind === 'source-code' || rule.targetKind === 'cordis-patch',
+  const sourceCodeRules = activeRules.filter((rule) => rule.targetKind === 'source-code');
+  const cordisPatchRules = activeRules.filter((rule) => rule.targetKind === 'cordis-patch');
+  const shadowingRule = manifestRules.find((rule) => rule.id === 'core-package-shadowing-risk');
+
+  // Dedicated shallow scan of <plugin>/node_modules/@deepseek-ai/* for #13385 core shadowing
+  const nestedShadows = scanNodeModulesForCoreShadowing(
+    path.join(resolvedRoot, 'node_modules'),
+    resolvedRoot,
   );
+  for (const nested of nestedShadows) {
+    shadowedCorePackages.add(nested.packageName);
+    if (shadowingRule) {
+      pushHit({
+        ruleId: shadowingRule.id,
+        severity: shadowingRule.severity,
+        introducedInDsh: shadowingRule.introducedInDsh,
+        symbolOrPattern: `node_modules.${nested.packageName}`,
+        file: toPosixRelative(resolvedRoot, nested.entryPath),
+        line: 1,
+        snippet: sanitizeScanSnippet(`Nested core package detected: ${nested.packageName}`),
+        upgradeGuideUrl: sanitizeHttpsUrl(shadowingRule.upgradeGuideUrl),
+      });
+    }
+  }
 
   const walk = (dirPath: string, depth: number): void => {
     if (depth > maxDepth || truncated) {
@@ -598,31 +725,42 @@ export function scanPluginDirectory(
       if (truncated) {
         return;
       }
+      visitedEntries += 1;
+      if (visitedEntries > maxWalkEntries) {
+        truncated = true;
+        return;
+      }
       if (SKIPPED_DIR_NAMES.has(entry.name)) {
+        continue;
+      }
+      // Skip all symlinks immediately to prevent symlink-loop DoS and root escapes
+      if (entry.isSymbolicLink()) {
         continue;
       }
 
       const fullPath = path.join(dirPath, entry.name);
+      let lstat: fs.Stats;
+      try {
+        lstat = fs.lstatSync(fullPath);
+      } catch {
+        continue;
+      }
+      if (lstat.isSymbolicLink()) {
+        continue;
+      }
+
       let safePath: string;
       try {
         safePath = assertPathWithinRoot(resolvedRoot, fullPath);
       } catch {
-        // Symlink or traversal escaping plugin root: skip safely.
         continue;
       }
 
-      let stat: fs.Stats;
-      try {
-        stat = fs.statSync(safePath);
-      } catch {
-        continue;
-      }
-
-      if (stat.isDirectory()) {
+      if (lstat.isDirectory()) {
         walk(safePath, depth + 1);
         continue;
       }
-      if (!stat.isFile()) {
+      if (!lstat.isFile()) {
         continue;
       }
 
@@ -633,9 +771,10 @@ export function scanPluginDirectory(
 
       const relPosix = toPosixRelative(resolvedRoot, safePath);
       const lowerRel = relPosix.toLowerCase();
+      const baseLower = path.posix.basename(lowerRel);
 
       // 1. Binary / file-tree native addon checks (never read binary .node contents)
-      if (lowerRel.endsWith('.node') || path.posix.basename(lowerRel) === 'binding.gyp') {
+      if (lowerRel.endsWith('.node') || baseLower === 'binding.gyp') {
         hasNativeAddon = true;
         for (const rule of fileTreeRules) {
           if (matchesAnyGlob(relPosix, rule.fileGlobs)) {
@@ -658,10 +797,12 @@ export function scanPluginDirectory(
       }
 
       const isRootPackageJson = relPosix === 'package.json';
-      const isCordisPatch = path.posix.basename(lowerRel) === 'cordis.patch.yml';
-      const matchingTextRules = textRules.filter((rule) =>
+      const isCordisPatch = baseLower === 'cordis.patch.yml';
+      const matchingSourceRules = sourceCodeRules.filter((rule) =>
         matchesAnyGlob(relPosix, rule.fileGlobs),
       );
+      // Scope cordis-patch rules inside plugin packages strictly to cordis.patch.yml
+      const matchingPatchRules = isCordisPatch ? cordisPatchRules : [];
       const matchingFileTreeTextRules = isRootPackageJson
         ? fileTreeRules.filter((rule) => matchesAnyGlob(relPosix, rule.fileGlobs))
         : [];
@@ -670,25 +811,24 @@ export function scanPluginDirectory(
       if (
         !isRootPackageJson &&
         !isCordisPatch &&
-        matchingTextRules.length === 0 &&
+        matchingSourceRules.length === 0 &&
+        matchingPatchRules.length === 0 &&
         matchingFileTreeTextRules.length === 0 &&
         !isSourceFile
       ) {
         continue;
       }
 
-      if (stat.size > maxFileBytes) {
+      if (lstat.size > maxFileBytes) {
         continue;
       }
-      if (bytesScanned + stat.size > maxTotalBytes) {
+      if (bytesScanned + lstat.size > maxTotalBytes) {
         truncated = true;
         return;
       }
 
-      let buffer: Buffer;
-      try {
-        buffer = fs.readFileSync(safePath);
-      } catch {
+      const buffer = readBoundedFileBuffer(safePath, maxFileBytes);
+      if (!buffer) {
         continue;
       }
 
@@ -713,15 +853,10 @@ export function scanPluginDirectory(
             pushHit(hit);
           }
         }
-        // Also collect core shadowing warnings even if activeRules was customized
         try {
           const parsedPkg = JSON.parse(content) as Record<string, unknown>;
-          for (const section of ['dependencies', 'optionalDependencies', 'bundledDependencies']) {
-            for (const dep of extractManifestSectionPackages(parsedPkg, section)) {
-              if (CORE_SHADOW_PACKAGE_RE.test(dep.name)) {
-                shadowedCorePackages.add(dep.name);
-              }
-            }
+          for (const shadowed of extractShadowedCorePackagesFromManifest(parsedPkg)) {
+            shadowedCorePackages.add(shadowed);
           }
           if (parsedPkg.gypfile === true) {
             hasNativeAddon = true;
@@ -742,13 +877,22 @@ export function scanPluginDirectory(
         hasDoubleMount = true;
       }
 
-      // 4. Preset / Projection override warning check
-      if (isSourceFile && PRESET_OR_PROJECTION_OVERRIDE_RE.test(content)) {
-        overridesPresetOrProjection = true;
+      // 4. Preset / Projection override warning check (bounded line-by-line)
+      if (isSourceFile && !overridesPresetOrProjection) {
+        for (const rawLine of content.split(/\r?\n/)) {
+          const slice =
+            rawLine.length > MAX_SCAN_LINE_LENGTH
+              ? rawLine.slice(0, MAX_SCAN_LINE_LENGTH)
+              : rawLine;
+          if (PRESET_OR_PROJECTION_OVERRIDE_RE.test(slice)) {
+            overridesPresetOrProjection = true;
+            break;
+          }
+        }
       }
 
       // 5. Text-based source-code & cordis-patch breaking rules
-      for (const rule of matchingTextRules) {
+      for (const rule of [...matchingSourceRules, ...matchingPatchRules]) {
         for (const hit of scanTextAgainstRule(content, relPosix, rule)) {
           if (rule.category === 'native-addon') {
             hasNativeAddon = true;
