@@ -951,6 +951,33 @@ function mapErrorToResponse(error: unknown, logger?: DshLoggerLike): DshHttpResp
     return jsonError(413, 'PAYLOAD_TOO_LARGE', 'Request payload exceeds the allowed size limit.');
   }
 
+  if (rawCode === 'HOST_BLOCKERS_NOT_ACKNOWLEDGED') {
+    logger?.warn('[dsh-update-helper/httpApi] Host blockers not acknowledged:', rawMessage);
+    return jsonError(
+      409,
+      'HOST_BLOCKERS_NOT_ACKNOWLEDGED',
+      'Upgrade plan has unacknowledged host safety blockers and cannot be applied.',
+    );
+  }
+
+  if (rawCode === 'USER_APPROVAL_REQUIRED') {
+    logger?.warn('[dsh-update-helper/httpApi] User approval required:', rawMessage);
+    return jsonError(
+      403,
+      'USER_APPROVAL_REQUIRED',
+      'Explicit user approval is required to execute this operation.',
+    );
+  }
+
+  if (rawCode === 'DESKTOP_HOST_BINARY_FORBIDDEN') {
+    logger?.warn('[dsh-update-helper/httpApi] Desktop host binary forbidden:', rawMessage);
+    return jsonError(
+      409,
+      'DESKTOP_HOST_BINARY_FORBIDDEN',
+      'Modifying or rolling back the signed Electron Desktop host binary is forbidden.',
+    );
+  }
+
   if (LOCK_ERROR_CODES.has(rawCode) || numericStatus === 409) {
     logger?.warn('[dsh-update-helper/httpApi] Lock conflict:', rawCode || '409', rawMessage);
     return jsonError(
@@ -1377,6 +1404,7 @@ export function createHostHttpRoutes(
         }
         const reportId = validateSafeIdentifier(body.reportId, 'reportId');
         const profile = parseOptionalProfile(body.profile);
+        const cachedReport = state.getReportById(reportId);
 
         let targetDshVersion: string;
         if (body.targetDshVersion !== undefined) {
@@ -1389,7 +1417,6 @@ export function createHostHttpRoutes(
           }
           targetDshVersion = validateSemverVersion(body.targetDshVersion);
         } else {
-          const cachedReport = state.getReportById(reportId);
           if (!cachedReport) {
             throw new HttpApiError(
               400,
@@ -1403,10 +1430,24 @@ export function createHostHttpRoutes(
         const actions = parsePlanActions(body.actions);
         const createSnapshot = parseOptionalBoolean(body.createSnapshot, 'createSnapshot');
         const autoRollback = parseOptionalBoolean(body.autoRollback, 'autoRollback');
-        const hostBlockersAcknowledged = parseOptionalBoolean(
+        const requestedHostBlockersAcknowledged = parseOptionalBoolean(
           body.hostBlockersAcknowledged,
           'hostBlockersAcknowledged',
         );
+
+        const reportHasHardBlocker = cachedReport
+          ? cachedReport.hasHardHostBlocker ||
+            cachedReport.hostGates.some((gate) => gate.severity === 'blocker')
+          : null;
+
+        let hostBlockersAcknowledged: boolean | undefined;
+        if (reportHasHardBlocker === true) {
+          hostBlockersAcknowledged = requestedHostBlockersAcknowledged === true;
+        } else if (reportHasHardBlocker === false) {
+          hostBlockersAcknowledged = requestedHostBlockersAcknowledged === true ? true : undefined;
+        } else {
+          hostBlockersAcknowledged = requestedHostBlockersAcknowledged;
+        }
 
         const input: CreatePlanInput = {
           reportId,

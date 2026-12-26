@@ -277,13 +277,14 @@ describe('PreflightView', () => {
     await user.click(submitBtn);
 
     expect(onSubmitUpgrade).toHaveBeenCalledTimes(1);
+    const submittedPayload = onSubmitUpgrade.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(submittedPayload).not.toHaveProperty('hostBlockersAcknowledged');
     expect(onSubmitUpgrade).toHaveBeenCalledWith({
       reportId: 'rep-20261226-01',
       profile: 'web',
       targetDshVersion: '0.4.0',
       createSnapshot: true,
       autoRollback: true,
-      hostBlockersAcknowledged: false,
       actions: [
         expect.objectContaining({
           packageName: 'dsh-legacy-theme-bridge',
@@ -487,5 +488,59 @@ describe('PreflightView', () => {
       name: '正在生成并执行安全升级…',
     }) as HTMLButtonElement;
     expect(submitBtn.disabled).toBe(true);
+  });
+
+  it('excludes already-quarantined blocking plugins from top summary badge, header chip, group header, and rendered cards', () => {
+    const baseReport = createMockReport();
+    const activeBlocking = baseReport.plugins[0];
+    if (!activeBlocking) {
+      throw new Error('Expected active blocking fixture');
+    }
+
+    const reportWithQuarantined = createMockReport({
+      plugins: [
+        activeBlocking,
+        {
+          ...activeBlocking,
+          id: 'historical-quarantined',
+          packageName: 'dsh-historical-quarantined',
+          displayName: 'Historical Quarantined',
+          enabled: false,
+          quarantined: true,
+          fiberState: 'disabled',
+          risk: 'blocking',
+        },
+      ],
+      // Even if a caller passes stale counts including the quarantined plugin, UI stays 1:1 with active groups.
+      counts: {
+        total: 2,
+        blocking: 2,
+        coUpgradeAvailable: 0,
+        unknown: 0,
+        compatible: 0,
+        quarantined: 1,
+      },
+    });
+
+    render(
+      <div className="du-root">
+        <PreflightView report={reportWithQuarantined} onBack={vi.fn()} onSubmitUpgrade={vi.fn()} />
+      </div>,
+    );
+
+    // Header chip and top summary stat tile both show 1 (never 2).
+    expect(screen.getByText('含 1 项不兼容插件')).toBeTruthy();
+    const statStrip = screen.getByRole('region', { name: '风险分级统计' });
+    const statValues = Array.from(statStrip.querySelectorAll('.du-stat-value')).map(
+      (node) => node.textContent,
+    );
+    expect(statValues).toEqual(['1', '0', '0', '0']);
+
+    // Group header and rendered cards show exactly 1 active blocking plugin and exclude the quarantined one.
+    const blockingGroup = screen.getByRole('region', { name: '明确不兼容插件' });
+    expect(blockingGroup.textContent).toContain('明确不兼容（1）');
+    expect(blockingGroup.querySelectorAll('article')).toHaveLength(1);
+    expect(blockingGroup.textContent).toContain('dsh-legacy-theme-bridge');
+    expect(blockingGroup.textContent).not.toContain('dsh-historical-quarantined');
   });
 });

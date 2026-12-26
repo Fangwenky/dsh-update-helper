@@ -572,4 +572,109 @@ describe('PreflightEngine (PreflightService)', () => {
       '@deepseek-ai/dsh-storage-domain',
     ]);
   });
+
+  it('excludes already-quarantined plugins from active risk counts while tracking them in counts.quarantined', async () => {
+    const dshHome = createTempDir('dsh-preflight-quarantined-');
+    const profileDir = path.join(dshHome, 'profiles', 'web');
+    const fakeInstallDir = path.join(dshHome, 'npm-global', 'node_modules', '@deepseek-ai', 'dsh');
+
+    writeFile(
+      profileDir,
+      'package.json',
+      JSON.stringify({
+        name: 'dsh-profile-web',
+        dependencies: {
+          'plugin-active-blocking': '1.0.0',
+          'plugin-quarantined-blocking': '1.0.0',
+          'plugin-compatible': '2.0.0',
+        },
+      }),
+    );
+    writeFile(
+      dshHome,
+      'update-helper/quarantine/web.json',
+      JSON.stringify({
+        version: 1,
+        records: [
+          {
+            id: 'plugin-quarantined-blocking',
+            packageName: 'plugin-quarantined-blocking',
+            displayName: 'Quarantined Blocking',
+            previousVersion: '1.0.0',
+            previousEnabled: true,
+            quarantinedAt: '2026-12-20T00:00:00.000Z',
+            reason: 'Previously quarantined on earlier upgrade',
+            targetDshVersion: '0.4.0-alpha.1',
+          },
+        ],
+      }),
+    );
+
+    writeFile(
+      profileDir,
+      'node_modules/plugin-active-blocking/package.json',
+      JSON.stringify({
+        name: 'plugin-active-blocking',
+        version: '1.0.0',
+        engines: { dsh: '^0.3.0' },
+      }),
+    );
+    writeFile(
+      profileDir,
+      'node_modules/plugin-quarantined-blocking/package.json',
+      JSON.stringify({
+        name: 'plugin-quarantined-blocking',
+        version: '1.0.0',
+        engines: { dsh: '^0.3.0' },
+      }),
+    );
+    writeFile(
+      profileDir,
+      'node_modules/plugin-compatible/package.json',
+      JSON.stringify({
+        name: 'plugin-compatible',
+        version: '2.0.0',
+        engines: { dsh: '>=0.2.1-rc.2 <0.5.0-0' },
+      }),
+    );
+
+    const engine = createPreflightEngine({
+      dshHomeDir: dshHome,
+      hostDetectorDeps: {
+        platform: process.platform,
+        execPath: process.execPath,
+        versions: { node: '24.22.3' },
+        hostDshVersion: '0.3.0',
+        installDir: fakeInstallDir,
+        resolveDshPackageJsonPath: () => path.join(fakeInstallDir, 'package.json'),
+      },
+      registryClient: new RegistryClient({
+        fetchImpl: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+      }),
+      communityCatalog: new CommunityCatalogClient({
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => [] }),
+      }),
+    });
+
+    const report = await engine.runPreflight({
+      targetDshVersion: '0.4.0-alpha.1',
+      profile: 'web',
+      offline: true,
+    });
+
+    expect(report.counts).toEqual({
+      total: 3,
+      blocking: 1,
+      coUpgradeAvailable: 0,
+      unknown: 0,
+      compatible: 1,
+      quarantined: 1,
+    });
+    expect(
+      report.plugins.find((p) => p.packageName === 'plugin-quarantined-blocking')?.quarantined,
+    ).toBe(true);
+    expect(
+      report.plugins.find((p) => p.packageName === 'plugin-active-blocking')?.quarantined,
+    ).toBe(false);
+  });
 });

@@ -271,7 +271,7 @@ export function PreflightView({
       createSnapshot,
       autoRollback: createSnapshot,
       actions,
-      hostBlockersAcknowledged: false,
+      ...(hasHardBlocker ? { hostBlockersAcknowledged: false } : {}),
     });
   };
 
@@ -281,9 +281,9 @@ export function PreflightView({
       <span className="du-chip-dot" aria-hidden="true" />
       命中主机阻塞项
     </span>
-  ) : report.counts.blocking > 0 ? (
+  ) : groups.blocking.length > 0 ? (
     <span className="du-chip du-chip--warn">
-      <span className="du-chip-dot" aria-hidden="true" />含 {report.counts.blocking} 项不兼容插件
+      <span className="du-chip-dot" aria-hidden="true" />含 {groups.blocking.length} 项不兼容插件
     </span>
   ) : (
     <span className="du-chip du-chip--ok">
@@ -369,28 +369,28 @@ export function PreflightView({
                 <span className="du-sdot du-sdot--err" aria-hidden="true" />
                 明确不兼容 · 建议隔离
               </span>
-              <strong className="du-stat-value">{report.counts.blocking}</strong>
+              <strong className="du-stat-value">{groups.blocking.length}</strong>
             </div>
             <div className="du-stat-tile">
               <span className="du-stat-label">
                 <span className="du-sdot du-sdot--info" aria-hidden="true" />
                 有新版 · 协同升级
               </span>
-              <strong className="du-stat-value">{report.counts.coUpgradeAvailable}</strong>
+              <strong className="du-stat-value">{groups.coUpgrade.length}</strong>
             </div>
             <div className="du-stat-tile">
               <span className="du-stat-label">
                 <span className="du-sdot du-sdot--warn" aria-hidden="true" />
                 未知风险 · 待确认
               </span>
-              <strong className="du-stat-value">{report.counts.unknown}</strong>
+              <strong className="du-stat-value">{groups.unknown.length}</strong>
             </div>
             <div className="du-stat-tile">
               <span className="du-stat-label">
                 <span className="du-sdot du-sdot--ok" aria-hidden="true" />
                 已验证兼容
               </span>
-              <strong className="du-stat-value">{report.counts.compatible}</strong>
+              <strong className="du-stat-value">{groups.compatible.length}</strong>
             </div>
           </section>
 

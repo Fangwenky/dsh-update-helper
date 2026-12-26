@@ -311,7 +311,10 @@ function sanitizeSnapshotForToolOutput(snapshot: SnapshotManifest): Record<strin
 }
 
 function buildPreflightToolPayload(report: PreflightReport): PreflightToolCardPayload {
-  const blockingPlugins = report.plugins
+  const activePlugins = report.plugins.filter((plugin) => !plugin.quarantined);
+  const quarantinedCount = report.plugins.length - activePlugins.length;
+
+  const blockingPlugins = activePlugins
     .filter((plugin) => plugin.risk === 'blocking')
     .map((plugin) => ({
       packageName: plugin.packageName,
@@ -324,7 +327,7 @@ function buildPreflightToolPayload(report: PreflightReport): PreflightToolCardPa
       recommendedAction: plugin.recommendedAction,
     }));
 
-  const coUpgradePlugins = report.plugins
+  const coUpgradePlugins = activePlugins
     .filter((plugin) => plugin.risk === 'co-upgrade-available')
     .map((plugin) => ({
       packageName: plugin.packageName,
@@ -336,7 +339,7 @@ function buildPreflightToolPayload(report: PreflightReport): PreflightToolCardPa
       recommendedAction: plugin.recommendedAction,
     }));
 
-  const unknownPlugins = report.plugins
+  const unknownPlugins = activePlugins
     .filter((plugin) => plugin.risk === 'unknown')
     .map((plugin) => ({
       packageName: plugin.packageName,
@@ -346,11 +349,21 @@ function buildPreflightToolPayload(report: PreflightReport): PreflightToolCardPa
       recommendedAction: plugin.recommendedAction,
     }));
 
+  const compatibleCount = activePlugins.filter((plugin) => plugin.risk === 'compatible').length;
+  const counts: PreflightReport['counts'] = {
+    total: report.plugins.length,
+    blocking: blockingPlugins.length,
+    coUpgradeAvailable: coUpgradePlugins.length,
+    unknown: unknownPlugins.length,
+    compatible: compatibleCount,
+    quarantined: quarantinedCount,
+  };
+
   let nextStepHint: string;
   if (report.hasHardHostBlocker) {
     nextStepHint =
       'Resolve the blocking host safety gate(s) before generating or applying an upgrade plan.';
-  } else if (report.counts.blocking > 0 || report.counts.coUpgradeAvailable > 0) {
+  } else if (counts.blocking > 0 || counts.coUpgradeAvailable > 0) {
     nextStepHint =
       'Review the compatibility report in Settings > Update Helper to generate a dry-run UpgradePlan, then confirm before applying.';
   } else {
@@ -369,7 +382,7 @@ function buildPreflightToolPayload(report: PreflightReport): PreflightToolCardPa
     isDowngrade: report.isDowngrade,
     catalogDegraded: report.catalogDegraded,
     hasHardHostBlocker: report.hasHardHostBlocker,
-    counts: report.counts,
+    counts,
     hostGates: report.hostGates,
     breakingChangesSummary: report.breakingChangesSummary,
     blockingPlugins,

@@ -925,13 +925,14 @@ export class PreflightEngine implements PreflightService {
 
     const hostGates = evaluateHostSafetyGates(gateInput);
 
+    const activeAssessments = assessments.filter((p) => !p.quarantined);
     const counts: PreflightCounts = {
       total: assessments.length,
-      blocking: assessments.filter((p) => p.risk === 'blocking').length,
-      coUpgradeAvailable: assessments.filter((p) => p.risk === 'co-upgrade-available').length,
-      unknown: assessments.filter((p) => p.risk === 'unknown').length,
-      compatible: assessments.filter((p) => p.risk === 'compatible').length,
-      quarantined: assessments.filter((p) => p.quarantined).length,
+      blocking: activeAssessments.filter((p) => p.risk === 'blocking').length,
+      coUpgradeAvailable: activeAssessments.filter((p) => p.risk === 'co-upgrade-available').length,
+      unknown: activeAssessments.filter((p) => p.risk === 'unknown').length,
+      compatible: activeAssessments.filter((p) => p.risk === 'compatible').length,
+      quarantined: assessments.length - activeAssessments.length,
     };
 
     const report: PreflightReport = {

@@ -201,10 +201,16 @@ function normalizeFullReport(report: PreflightReport): NormalizedCardModel {
   const blockingPlugins: NormalizedBlockingPlugin[] = [];
   const coUpgradePlugins: NormalizedCoUpgradePlugin[] = [];
   const unknownPlugins: NormalizedUnknownPlugin[] = [];
+  let compatibleCount = 0;
+  let quarantinedCount = 0;
 
   for (let idx = 0; idx < safePlugins.length; idx += 1) {
     const plugin = safePlugins[idx];
-    if (!plugin || !isRecord(plugin) || plugin.quarantined) {
+    if (!plugin || !isRecord(plugin)) {
+      continue;
+    }
+    if (plugin.quarantined) {
+      quarantinedCount += 1;
       continue;
     }
     const pkg = typeof plugin.packageName === 'string' ? plugin.packageName : `plugin-${idx}`;
@@ -245,16 +251,18 @@ function normalizeFullReport(report: PreflightReport): NormalizedCardModel {
         reasons,
         linkUrl,
       });
+    } else if (plugin.risk === 'compatible') {
+      compatibleCount += 1;
     }
   }
 
-  const counts = toSafeCounts(report.counts) ?? {
+  const counts: PreflightCounts = {
     total: safePlugins.length,
     blocking: blockingPlugins.length,
     coUpgradeAvailable: coUpgradePlugins.length,
     unknown: unknownPlugins.length,
-    compatible: 0,
-    quarantined: 0,
+    compatible: compatibleCount,
+    quarantined: quarantinedCount,
   };
 
   return {

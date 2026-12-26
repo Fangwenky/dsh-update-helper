@@ -625,6 +625,9 @@ async function handlePlan(
     ...(plugin.reasons[0] ? { reason: plugin.reasons[0] } : {}),
   }));
 
+  const hasHardBlocker =
+    report.hasHardHostBlocker || report.hostGates.some((gate) => gate.severity === 'blocker');
+
   const plan = await tx.createPlan({
     reportId: report.reportId,
     profile: profile ?? report.env.activeProfile,
@@ -632,6 +635,7 @@ async function handlePlan(
     createSnapshot,
     autoRollback,
     actions,
+    ...(hasHardBlocker ? { hostBlockersAcknowledged: false } : {}),
   });
 
   let resolvedOutPath: string | undefined;
