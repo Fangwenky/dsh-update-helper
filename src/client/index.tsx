@@ -1,35 +1,177 @@
-import React from 'react';
-import { DSH_SLOT_IDS, type DshHostContextLike } from '../core/contracts.js';
+import { DSH_SLOT_IDS, type DshHostContextLike, type DshSlotsLike } from '../core/contracts.js';
+import {
+  DU_NAVIGATE_EVENT,
+  UpdateHelperApiError,
+  clearPendingNavigationIntent,
+  consumePendingNavigationIntent,
+  createApiClient,
+  defaultApiClient,
+  dispatchOpenPreflightView,
+  isAbortLikeError,
+  isValidExecutionState,
+  registerHostSettingsOpener,
+  toSafeHttpsUrl,
+} from './api.js';
+import { DashboardView } from './components/DashboardView.js';
+import { PreflightToolCard } from './components/PreflightToolCard.js';
+import { PreflightView } from './components/PreflightView.js';
+import { SnapshotDrawer } from './components/SnapshotDrawer.js';
+import { UpgradeProgressView } from './components/UpgradeProgressView.js';
+import { SettingsPanel } from './SettingsPanel.js';
+import { DU_STYLES, DU_STYLE_ATTRIBUTE, mountDuStyles, useDuStyles } from './styles.js';
 
-/**
- * Stage 0 placeholder client entrypoint.
- * Stage 1 Lane D replaces this with the full DSH native React Settings UI and toolview card.
- */
-export function PlaceholderPanel(): React.ReactElement {
-  return React.createElement(
-    'div',
-    {
-      className: 'du-root',
-      style: {
-        color: 'var(--dsw-alias-label-primary)',
-        backgroundColor: 'var(--dsw-alias-bg-base)',
-      },
-    },
-    'dsh-update-helper',
-  );
+export const SETTINGS_SECTION_TITLE = '更新与插件管理' as const;
+
+export const inject = {
+  optional: ['slots'],
+} as const;
+
+interface HostNavigationLike {
+  readonly settings?: {
+    readonly openSection?: (id: string) => void;
+    readonly open?: (id?: string) => void;
+  };
+  readonly navigation?: {
+    readonly openSettings?: (sectionId?: string) => void;
+  };
+  readonly router?: {
+    readonly push?: (path: string) => void;
+  };
 }
 
-export function apply(ctx: DshHostContextLike): void {
-  ctx.slots?.inject('settings.section', {
-    id: DSH_SLOT_IDS.SETTINGS_SECTION_ID,
-    group: DSH_SLOT_IDS.SETTINGS_SECTION_GROUP,
-    order: DSH_SLOT_IDS.SETTINGS_SECTION_ORDER,
-    registrant: DSH_SLOT_IDS.REGISTRANT,
-    component: PlaceholderPanel,
-  });
+function disposeHandle(handle: unknown): void {
+  try {
+    if (typeof handle === 'function') {
+      (handle as () => void)();
+    } else if (
+      typeof handle === 'object' &&
+      handle !== null &&
+      'dispose' in handle &&
+      typeof (handle as { dispose?: unknown }).dispose === 'function'
+    ) {
+      (handle as { dispose: () => void }).dispose();
+    }
+  } catch {
+    // Teardown errors from a single host slot handle must not abort remaining cleanups.
+  }
 }
+
+function resolveHostSettingsOpener(ctx: DshHostContextLike): (() => void) | null {
+  const host = ctx as DshHostContextLike & HostNavigationLike;
+  if (typeof host.settings?.openSection === 'function') {
+    return () => host.settings?.openSection?.(DSH_SLOT_IDS.SETTINGS_SECTION_ID);
+  }
+  if (typeof host.settings?.open === 'function') {
+    return () => host.settings?.open?.(DSH_SLOT_IDS.SETTINGS_SECTION_ID);
+  }
+  if (typeof host.navigation?.openSettings === 'function') {
+    return () => host.navigation?.openSettings?.(DSH_SLOT_IDS.SETTINGS_SECTION_ID);
+  }
+  if (typeof host.router?.push === 'function') {
+    return () => host.router?.push?.(`/settings/${DSH_SLOT_IDS.SETTINGS_SECTION_ID}`);
+  }
+  return null;
+}
+
+export function apply(ctx: DshHostContextLike): () => void {
+  const disposables: unknown[] = [];
+  let disposed = false;
+  let slotsRegistered = false;
+
+  const cleanupHostOpener = registerHostSettingsOpener(resolveHostSettingsOpener(ctx));
+
+  const rollbackDisposables = (): void => {
+    const handles = disposables.splice(0, disposables.length);
+    for (const handle of handles) {
+      disposeHandle(handle);
+    }
+  };
+
+  const registerSlots = (slots: DshSlotsLike): void => {
+    if (disposed || slotsRegistered) {
+      return;
+    }
+    slotsRegistered = true;
+
+    let settingsHandle: unknown;
+    try {
+      settingsHandle = slots.inject('settings.section', {
+        id: DSH_SLOT_IDS.SETTINGS_SECTION_ID,
+        group: DSH_SLOT_IDS.SETTINGS_SECTION_GROUP,
+        order: DSH_SLOT_IDS.SETTINGS_SECTION_ORDER,
+        registrant: DSH_SLOT_IDS.REGISTRANT,
+        title: SETTINGS_SECTION_TITLE,
+        component: SettingsPanel,
+      });
+      disposables.push(settingsHandle);
+
+      const toolHandle = slots.inject('tool.call.toolview', {
+        key: DSH_SLOT_IDS.TOOLVIEW_KEY,
+        registrant: DSH_SLOT_IDS.REGISTRANT,
+        component: PreflightToolCard,
+      });
+      disposables.push(toolHandle);
+    } catch (error) {
+      slotsRegistered = false;
+      rollbackDisposables();
+      cleanupHostOpener();
+      throw error;
+    }
+  };
+
+  if (ctx.slots) {
+    registerSlots(ctx.slots);
+  } else if (typeof ctx.inject === 'function') {
+    const injectHandle = ctx.inject(['slots'], (injectedCtx) => {
+      if (disposed) {
+        return;
+      }
+      if (injectedCtx.slots) {
+        registerSlots(injectedCtx.slots);
+      }
+    });
+    if (injectHandle !== undefined) {
+      disposables.push(injectHandle);
+    }
+  }
+
+  return () => {
+    if (disposed) {
+      return;
+    }
+    disposed = true;
+    cleanupHostOpener();
+    clearPendingNavigationIntent();
+    rollbackDisposables();
+  };
+}
+
+export {
+  DU_NAVIGATE_EVENT,
+  DU_STYLES,
+  DU_STYLE_ATTRIBUTE,
+  DashboardView,
+  PreflightToolCard,
+  PreflightView,
+  SettingsPanel,
+  SnapshotDrawer,
+  UpdateHelperApiError,
+  UpgradeProgressView,
+  clearPendingNavigationIntent,
+  consumePendingNavigationIntent,
+  createApiClient,
+  defaultApiClient,
+  dispatchOpenPreflightView,
+  isAbortLikeError,
+  isValidExecutionState,
+  mountDuStyles,
+  registerHostSettingsOpener,
+  toSafeHttpsUrl,
+  useDuStyles,
+};
 
 export default {
   name: DSH_SLOT_IDS.REGISTRANT,
+  inject,
   apply,
 };
