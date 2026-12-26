@@ -84,17 +84,24 @@ function isApiErrorResponse(value: unknown): value is ApiErrorResponse {
   return typeof value.error.code === 'string' && typeof value.error.message === 'string';
 }
 
+export function isAbortLikeError(error: unknown): boolean {
+  if (error instanceof UpdateHelperApiError) {
+    return error.code === 'ABORTED';
+  }
+  if (error instanceof DOMException && error.name === 'AbortError') {
+    return true;
+  }
+  return error instanceof Error && error.name === 'AbortError';
+}
+
 function normalizeError(error: unknown, fallbackStatus = 0): UpdateHelperApiError {
   if (error instanceof UpdateHelperApiError) {
     return error;
   }
-  if (error instanceof DOMException && error.name === 'AbortError') {
+  if (isAbortLikeError(error)) {
     return new UpdateHelperApiError('ABORTED', '请求已取消', fallbackStatus);
   }
   if (error instanceof Error) {
-    if (error.name === 'AbortError') {
-      return new UpdateHelperApiError('ABORTED', '请求已取消', fallbackStatus);
-    }
     return new UpdateHelperApiError(
       'NETWORK_ERROR',
       error.message || '网络请求失败',
@@ -131,8 +138,41 @@ function unwrapPayload<T>(payload: unknown): T {
   return payload as T;
 }
 
+export function isValidExecutionState(value: unknown): value is UpgradeExecutionState {
+  if (!isRecord(value)) {
+    return false;
+  }
+  return (
+    typeof value.executionId === 'string' &&
+    typeof value.planId === 'string' &&
+    typeof value.phase === 'string' &&
+    Array.isArray(value.steps)
+  );
+}
+
+function unwrapExecutionStatePayload(payload: unknown): UpgradeExecutionState | null {
+  if (payload === null || payload === undefined) {
+    return null;
+  }
+  if (isRecord(payload) && 'executionState' in payload) {
+    const inner = payload.executionState;
+    return isValidExecutionState(inner) ? inner : null;
+  }
+  return isValidExecutionState(payload) ? payload : null;
+}
+
+function unwrapSnapshotsPayload(payload: unknown): readonly SnapshotManifest[] {
+  if (Array.isArray(payload)) {
+    return payload as readonly SnapshotManifest[];
+  }
+  if (isRecord(payload) && Array.isArray(payload.snapshots)) {
+    return payload.snapshots as readonly SnapshotManifest[];
+  }
+  return [];
+}
+
 export function createApiClient(options: CreateApiClientOptions = {}): UpdateHelperApiClient {
-  const fetchFn = options.fetchImpl ?? globalThis.fetch?.bind(globalThis);
+  const explicitFetch = options.fetchImpl;
   const basePath = options.basePath;
 
   async function requestJson<T>(
@@ -141,7 +181,9 @@ export function createApiClient(options: CreateApiClientOptions = {}): UpdateHel
     body?: unknown,
     callOptions?: ApiCallOptions,
     query?: Record<string, string | undefined>,
+    allowNoContent = false,
   ): Promise<T> {
+    const fetchFn = explicitFetch ?? globalThis.fetch?.bind(globalThis);
     if (typeof fetchFn !== 'function') {
       throw new UpdateHelperApiError('FETCH_UNAVAILABLE', '当前环境不支持网络请求', 0);
     }
@@ -170,28 +212,46 @@ export function createApiClient(options: CreateApiClientOptions = {}): UpdateHel
     }
 
     if (response.status === 204) {
-      return null as T;
+      if (allowNoContent) {
+        return null as T;
+      }
+      throw new UpdateHelperApiError('INVALID_JSON', '服务端返回了空响应体（HTTP 204）', 204);
     }
 
-    const rawText = await response.text();
-    let parsed: unknown = null;
-    if (rawText.trim().length > 0) {
-      try {
-        parsed = JSON.parse(rawText);
-      } catch {
-        if (!response.ok) {
-          throw new UpdateHelperApiError(
-            'HTTP_ERROR',
-            rawText.slice(0, 200) || `请求失败（HTTP ${response.status}）`,
-            response.status,
-          );
-        }
+    let rawText: string;
+    try {
+      rawText = await response.text();
+    } catch (error) {
+      throw normalizeError(error, response.status);
+    }
+
+    if (rawText.trim().length === 0) {
+      if (!response.ok) {
         throw new UpdateHelperApiError(
-          'INVALID_JSON',
-          '服务端返回了无法解析的响应格式',
+          `HTTP_${response.status}`,
+          `请求失败（HTTP ${response.status}）`,
           response.status,
         );
       }
+      throw new UpdateHelperApiError('INVALID_JSON', '服务端返回了空响应体', response.status);
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      if (!response.ok) {
+        throw new UpdateHelperApiError(
+          'HTTP_ERROR',
+          rawText.slice(0, 200) || `请求失败（HTTP ${response.status}）`,
+          response.status,
+        );
+      }
+      throw new UpdateHelperApiError(
+        'INVALID_JSON',
+        '服务端返回了无法解析的响应格式',
+        response.status,
+      );
     }
 
     if (isApiErrorResponse(parsed)) {
@@ -249,8 +309,8 @@ export function createApiClient(options: CreateApiClientOptions = {}): UpdateHel
         callOptions,
       );
     },
-    listSnapshots(callOptions) {
-      return requestJson<readonly SnapshotManifest[]>(
+    async listSnapshots(callOptions) {
+      const payload = await requestJson<unknown>(
         'GET',
         API_ROUTES.SNAPSHOTS,
         undefined,
@@ -259,6 +319,7 @@ export function createApiClient(options: CreateApiClientOptions = {}): UpdateHel
           profile: callOptions?.profile,
         },
       );
+      return unwrapSnapshotsPayload(payload);
     },
     createSnapshot(input, callOptions) {
       return requestJson<SnapshotManifest>('POST', API_ROUTES.SNAPSHOTS, input ?? {}, callOptions);
@@ -272,13 +333,16 @@ export function createApiClient(options: CreateApiClientOptions = {}): UpdateHel
     applyPlan(input, callOptions) {
       return requestJson<UpgradeExecutionState>('POST', API_ROUTES.APPLY, input, callOptions);
     },
-    getExecutionState(callOptions) {
-      return requestJson<UpgradeExecutionState | null>(
+    async getExecutionState(callOptions) {
+      const payload = await requestJson<unknown>(
         'GET',
         API_ROUTES.EXECUTION_STATE,
         undefined,
         callOptions,
+        undefined,
+        true,
       );
+      return unwrapExecutionStatePayload(payload);
     },
   };
 }
@@ -305,24 +369,43 @@ export const DU_NAVIGATE_EVENT = 'dsh-update-helper:navigate';
 export interface DuNavigationIntent {
   readonly view: 'preflight' | 'dashboard' | 'progress';
   readonly report?: PreflightReport;
+  readonly targetDshVersion?: string;
+  readonly profile?: string;
   readonly focusIncompatible?: boolean;
 }
 
 let pendingNavigationIntent: DuNavigationIntent | null = null;
 let hostSettingsOpener: (() => void) | null = null;
 
-export function registerHostSettingsOpener(opener: (() => void) | null): void {
+/**
+ * Registers a host settings opener and returns a scoped cleanup closure that
+ * only clears the opener if it is still the active registration.
+ */
+export function registerHostSettingsOpener(opener: (() => void) | null): () => void {
   hostSettingsOpener = opener;
+  return () => {
+    if (opener !== null && hostSettingsOpener === opener) {
+      hostSettingsOpener = null;
+    }
+  };
 }
 
 export function dispatchOpenPreflightView(
   report?: PreflightReport,
-  options?: { readonly focusIncompatible?: boolean },
+  options?: {
+    readonly focusIncompatible?: boolean;
+    readonly targetDshVersion?: string;
+    readonly profile?: string;
+  },
 ): void {
   const intent: DuNavigationIntent = {
     view: 'preflight',
-    report,
-    focusIncompatible: options?.focusIncompatible,
+    ...(report ? { report } : {}),
+    ...(options?.targetDshVersion ? { targetDshVersion: options.targetDshVersion } : {}),
+    ...(options?.profile ? { profile: options.profile } : {}),
+    ...(options?.focusIncompatible !== undefined
+      ? { focusIncompatible: options.focusIncompatible }
+      : {}),
   };
   pendingNavigationIntent = intent;
 

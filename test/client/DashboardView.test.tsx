@@ -37,6 +37,7 @@ function createMockStatus(overrides: Partial<StatusResponseDto> = {}): StatusRes
       isUpToDate: false,
       isDowngrade: false,
       publishedAt: '2026-12-24T12:00:00.000Z',
+      releaseNotesUrl: 'https://github.com/deepseek-ai/deepseek-harness/releases/tag/v0.4.0',
       breakingChangesCount: 1,
       offlineDegraded: false,
       lastCheckedAt: '2026-12-26T04:00:00.000Z',
@@ -68,6 +69,10 @@ function createMockStatus(overrides: Partial<StatusResponseDto> = {}): StatusRes
           shadowsCorePackages: [],
           overridesPresetOrProjection: false,
         },
+        communityMeta: {
+          catalogSource: 'awesome-dsh-plugin',
+          dshPluginAppUrl: 'https://dshplugin.app/plugins/dsh-mcp-manager',
+        },
         recommendedAction: 'co-upgrade',
       },
       {
@@ -90,6 +95,10 @@ function createMockStatus(overrides: Partial<StatusResponseDto> = {}): StatusRes
           hasDoubleMount: false,
           shadowsCorePackages: [],
           overridesPresetOrProjection: false,
+        },
+        communityMeta: {
+          catalogSource: 'awesome-dsh-plugin',
+          dshPluginAppUrl: 'javascript:alert(1)',
         },
         recommendedAction: 'quarantine',
       },
@@ -201,7 +210,7 @@ function createMockStatus(overrides: Partial<StatusResponseDto> = {}): StatusRes
 }
 
 describe('DashboardView', () => {
-  it('renders host status card, filters tabs, search query, and triggers primary actions', async () => {
+  it('renders host status card, sanitized release/community links, filters tabs, and search query', async () => {
     const user = userEvent.setup();
     const onOpenPreflight = vi.fn();
     const onOpenSnapshots = vi.fn();
@@ -226,6 +235,19 @@ describe('DashboardView', () => {
     expect(screen.getByText('Desktop')).toBeTruthy();
     expect(screen.getByText('历史快照 (1)')).toBeTruthy();
 
+    // Release notes & safe plugin directory links are rendered, while javascript: URLs are stripped.
+    const releaseLink = screen.getByRole('link', { name: '查看发行说明 ↗' });
+    expect(releaseLink.getAttribute('href')).toBe(
+      'https://github.com/deepseek-ai/deepseek-harness/releases/tag/v0.4.0',
+    );
+    expect(releaseLink.getAttribute('rel')).toBe('noopener noreferrer');
+
+    const pluginLinks = screen.getAllByRole('link', { name: '插件详情 ↗' });
+    expect(pluginLinks).toHaveLength(1);
+    expect(pluginLinks[0]?.getAttribute('href')).toBe(
+      'https://dshplugin.app/plugins/dsh-mcp-manager',
+    );
+
     await user.click(screen.getByRole('button', { name: '更新前体检' }));
     expect(onOpenPreflight).toHaveBeenCalledTimes(1);
 
@@ -235,21 +257,17 @@ describe('DashboardView', () => {
     await user.click(screen.getByRole('button', { name: '刷新状态' }));
     expect(onRefresh).toHaveBeenCalledTimes(1);
 
-    // Filter to "不兼容" -> only dsh-legacy-theme-bridge (non-quarantined blocking).
     await user.click(screen.getByRole('tab', { name: /不兼容/ }));
     expect(screen.getByText('dsh-legacy-theme-bridge')).toBeTruthy();
     expect(screen.queryByText('@xxxyz/dsh-mcp-manager')).toBeNull();
 
-    // Filter to "有更新" -> only @xxxyz/dsh-mcp-manager.
     await user.click(screen.getByRole('tab', { name: /有更新/ }));
     expect(screen.getByText('@xxxyz/dsh-mcp-manager')).toBeTruthy();
     expect(screen.queryByText('dsh-legacy-theme-bridge')).toBeNull();
 
-    // Filter to "已禁用" -> quarantined plugin.
     await user.click(screen.getByRole('tab', { name: /已禁用/ }));
     expect(screen.getByText('dsh-auto-commit-helper')).toBeTruthy();
 
-    // Reset back to all and search.
     await user.click(screen.getByRole('tab', { name: /全部/ }));
     const searchInput = screen.getByRole('searchbox', { name: '搜索插件' });
     await user.type(searchInput, 'compare');
@@ -257,13 +275,13 @@ describe('DashboardView', () => {
     expect(screen.queryByText('@xxxyz/dsh-mcp-manager')).toBeNull();
   });
 
-  it('handles Pin toggle, normal switch toggle, quarantined force-enable confirmation, and readonly protection', async () => {
+  it('handles Pin toggle, switch toggle, quarantined confirmation, readonly protection, and busy disables', async () => {
     const user = userEvent.setup();
     const onTogglePin = vi.fn();
     const onTogglePlugin = vi.fn();
     const onUpdatePlugin = vi.fn();
 
-    render(
+    const { rerender } = render(
       <div className="du-root">
         <DashboardView
           status={createMockStatus()}
@@ -278,7 +296,6 @@ describe('DashboardView', () => {
       </div>,
     );
 
-    // Pin button for @xxxyz/dsh-mcp-manager.
     const pinBtn = screen.getByRole('button', { name: '锁定 @xxxyz/dsh-mcp-manager 版本' });
     expect(pinBtn.getAttribute('aria-pressed')).toBe('false');
     await user.click(pinBtn);
@@ -286,13 +303,11 @@ describe('DashboardView', () => {
       expect.objectContaining({ packageName: '@xxxyz/dsh-mcp-manager' }),
     );
 
-    // Single-plugin update button.
     await user.click(screen.getByRole('button', { name: '更新' }));
     expect(onUpdatePlugin).toHaveBeenCalledWith(
       expect.objectContaining({ packageName: '@xxxyz/dsh-mcp-manager' }),
     );
 
-    // Normal enabled switch toggles immediately.
     const mcpSwitch = screen.getByRole('switch', {
       name: '切换 @xxxyz/dsh-mcp-manager 启用状态',
     });
@@ -302,7 +317,6 @@ describe('DashboardView', () => {
       false,
     );
 
-    // Quarantined switch requires confirmation before calling onTogglePlugin with forceEnableQuarantined=true.
     const quarantinedSwitch = screen.getByRole('switch', {
       name: '切换 dsh-auto-commit-helper 启用状态',
     });
@@ -317,14 +331,36 @@ describe('DashboardView', () => {
       true,
     );
 
-    // Global readonly plugin has no toggle switch and displays "全局只读".
     expect(
       screen.queryByRole('switch', { name: '切换 dsh-global-readonly-plugin 启用状态' }),
     ).toBeNull();
     expect(screen.getAllByText('全局只读').length).toBeGreaterThanOrEqual(1);
+
+    // Verify busy states disable single-plugin "更新" and quarantined "检查新版".
+    rerender(
+      <div className="du-root">
+        <DashboardView
+          status={createMockStatus()}
+          isRunningPreflight={true}
+          busyQuarantinePackages={new Set(['dsh-auto-commit-helper'])}
+          onRefresh={vi.fn()}
+          onOpenPreflight={vi.fn()}
+          onOpenSnapshots={vi.fn()}
+          onTogglePlugin={onTogglePlugin}
+          onTogglePin={onTogglePin}
+          onUpdatePlugin={onUpdatePlugin}
+          onCheckQuarantinedPlugin={vi.fn()}
+        />
+      </div>,
+    );
+
+    expect((screen.getByRole('button', { name: '更新' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: '检查新版' }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
   });
 
-  it('displays offline degraded notice without blocking local plugin controls', async () => {
+  it('displays offline cache badge (never green up-to-date) and separates role=alert errors from offline banner', async () => {
     const user = userEvent.setup();
     const onTogglePin = vi.fn();
     const status = createMockStatus({
@@ -344,6 +380,7 @@ describe('DashboardView', () => {
       <div className="du-root">
         <DashboardView
           status={status}
+          errorMessage="切换插件状态失败"
           onRefresh={vi.fn()}
           onOpenPreflight={vi.fn()}
           onOpenSnapshots={vi.fn()}
@@ -355,8 +392,13 @@ describe('DashboardView', () => {
       </div>,
     );
 
+    // Error banner is announced via role="alert" AND does not hide the offline notice.
+    expect(screen.getByRole('alert').textContent).toContain('切换插件状态失败');
     expect(screen.getByText(/无法连接版本源/)).toBeTruthy();
-    expect(screen.getByRole('button', { name: '检查更新' })).toBeTruthy();
+
+    // Offline cache must NOT show green "已是最新".
+    expect(screen.queryByText(/已是最新/)).toBeNull();
+    expect(screen.getByText('离线缓存 v0.3.2')).toBeTruthy();
 
     await user.click(screen.getByRole('button', { name: '锁定 dsh-agent-compare 版本' }));
     expect(onTogglePin).toHaveBeenCalledTimes(1);

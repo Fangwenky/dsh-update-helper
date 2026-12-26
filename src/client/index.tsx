@@ -1,4 +1,4 @@
-import { DSH_SLOT_IDS, type DshHostContextLike } from '../core/contracts.js';
+import { DSH_SLOT_IDS, type DshHostContextLike, type DshSlotsLike } from '../core/contracts.js';
 import {
   DU_NAVIGATE_EVENT,
   UpdateHelperApiError,
@@ -7,6 +7,8 @@ import {
   createApiClient,
   defaultApiClient,
   dispatchOpenPreflightView,
+  isAbortLikeError,
+  isValidExecutionState,
   registerHostSettingsOpener,
   toSafeHttpsUrl,
 } from './api.js';
@@ -19,6 +21,10 @@ import { SettingsPanel } from './SettingsPanel.js';
 import { DU_STYLES, DU_STYLE_ATTRIBUTE, mountDuStyles, useDuStyles } from './styles.js';
 
 export const SETTINGS_SECTION_TITLE = '更新与插件管理' as const;
+
+export const inject = {
+  optional: ['slots'],
+} as const;
 
 interface HostNavigationLike {
   readonly settings?: {
@@ -34,15 +40,19 @@ interface HostNavigationLike {
 }
 
 function disposeHandle(handle: unknown): void {
-  if (typeof handle === 'function') {
-    (handle as () => void)();
-  } else if (
-    typeof handle === 'object' &&
-    handle !== null &&
-    'dispose' in handle &&
-    typeof (handle as { dispose?: unknown }).dispose === 'function'
-  ) {
-    (handle as { dispose: () => void }).dispose();
+  try {
+    if (typeof handle === 'function') {
+      (handle as () => void)();
+    } else if (
+      typeof handle === 'object' &&
+      handle !== null &&
+      'dispose' in handle &&
+      typeof (handle as { dispose?: unknown }).dispose === 'function'
+    ) {
+      (handle as { dispose: () => void }).dispose();
+    }
+  } catch {
+    // Teardown errors from a single host slot handle must not abort remaining cleanups.
   }
 }
 
@@ -65,35 +75,74 @@ function resolveHostSettingsOpener(ctx: DshHostContextLike): (() => void) | null
 
 export function apply(ctx: DshHostContextLike): () => void {
   const disposables: unknown[] = [];
+  let disposed = false;
+  let slotsRegistered = false;
 
-  registerHostSettingsOpener(resolveHostSettingsOpener(ctx));
+  const cleanupHostOpener = registerHostSettingsOpener(resolveHostSettingsOpener(ctx));
 
-  if (ctx.slots) {
-    disposables.push(
-      ctx.slots.inject('settings.section', {
+  const rollbackDisposables = (): void => {
+    const handles = disposables.splice(0, disposables.length);
+    for (const handle of handles) {
+      disposeHandle(handle);
+    }
+  };
+
+  const registerSlots = (slots: DshSlotsLike): void => {
+    if (disposed || slotsRegistered) {
+      return;
+    }
+    slotsRegistered = true;
+
+    let settingsHandle: unknown;
+    try {
+      settingsHandle = slots.inject('settings.section', {
         id: DSH_SLOT_IDS.SETTINGS_SECTION_ID,
         group: DSH_SLOT_IDS.SETTINGS_SECTION_GROUP,
         order: DSH_SLOT_IDS.SETTINGS_SECTION_ORDER,
         registrant: DSH_SLOT_IDS.REGISTRANT,
         title: SETTINGS_SECTION_TITLE,
         component: SettingsPanel,
-      }),
-    );
+      });
+      disposables.push(settingsHandle);
 
-    disposables.push(
-      ctx.slots.inject('tool.call.toolview', {
+      const toolHandle = slots.inject('tool.call.toolview', {
         key: DSH_SLOT_IDS.TOOLVIEW_KEY,
         registrant: DSH_SLOT_IDS.REGISTRANT,
         component: PreflightToolCard,
-      }),
-    );
+      });
+      disposables.push(toolHandle);
+    } catch (error) {
+      slotsRegistered = false;
+      rollbackDisposables();
+      cleanupHostOpener();
+      throw error;
+    }
+  };
+
+  if (ctx.slots) {
+    registerSlots(ctx.slots);
+  } else if (typeof ctx.inject === 'function') {
+    const injectHandle = ctx.inject(['slots'], (injectedCtx) => {
+      if (disposed) {
+        return;
+      }
+      if (injectedCtx.slots) {
+        registerSlots(injectedCtx.slots);
+      }
+    });
+    if (injectHandle !== undefined) {
+      disposables.push(injectHandle);
+    }
   }
 
   return () => {
-    registerHostSettingsOpener(null);
-    for (const handle of disposables) {
-      disposeHandle(handle);
+    if (disposed) {
+      return;
     }
+    disposed = true;
+    cleanupHostOpener();
+    clearPendingNavigationIntent();
+    rollbackDisposables();
   };
 }
 
@@ -113,12 +162,16 @@ export {
   createApiClient,
   defaultApiClient,
   dispatchOpenPreflightView,
+  isAbortLikeError,
+  isValidExecutionState,
   mountDuStyles,
+  registerHostSettingsOpener,
   toSafeHttpsUrl,
   useDuStyles,
 };
 
 export default {
   name: DSH_SLOT_IDS.REGISTRANT,
+  inject,
   apply,
 };

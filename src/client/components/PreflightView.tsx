@@ -39,10 +39,18 @@ function formatSourceLabel(source: PluginSourceKind): string {
   }
 }
 
+function canCoUpgradePlugin(plugin: PluginCompatibilityAssessment): boolean {
+  return plugin.source !== 'home-readonly' && Boolean(plugin.coUpgradeCandidate);
+}
+
 function buildInitialDecisions(report: PreflightReport): Record<string, UpgradePluginDecision> {
   const initial: Record<string, UpgradePluginDecision> = {};
   for (const plugin of report.plugins) {
     if (plugin.quarantined) {
+      continue;
+    }
+    if (plugin.source === 'home-readonly') {
+      initial[plugin.packageName] = 'keep';
       continue;
     }
     switch (plugin.risk) {
@@ -50,7 +58,11 @@ function buildInitialDecisions(report: PreflightReport): Record<string, UpgradeP
         initial[plugin.packageName] = 'quarantine';
         break;
       case 'co-upgrade-available':
-        initial[plugin.packageName] = plugin.pinned ? 'skip-pinned' : 'co-upgrade';
+        if (!plugin.coUpgradeCandidate) {
+          initial[plugin.packageName] = 'keep';
+        } else {
+          initial[plugin.packageName] = plugin.pinned ? 'skip-pinned' : 'co-upgrade';
+        }
         break;
       case 'unknown':
         initial[plugin.packageName] = 'keep';
@@ -63,7 +75,18 @@ function buildInitialDecisions(report: PreflightReport): Record<string, UpgradeP
   return initial;
 }
 
-function renderHostGate(gate: HostGateFinding): React.ReactElement {
+function deduplicateStrings(
+  values: readonly string[],
+): readonly { readonly value: string; readonly key: string }[] {
+  const seen = new Map<string, number>();
+  return values.map((value) => {
+    const count = (seen.get(value) ?? 0) + 1;
+    seen.set(value, count);
+    return { value, key: count === 1 ? value : `${value}#${count}` };
+  });
+}
+
+function renderHostGate(gate: HostGateFinding, key: string): React.ReactElement {
   const bannerClass =
     gate.severity === 'blocker'
       ? 'du-banner du-banner--err'
@@ -85,9 +108,9 @@ function renderHostGate(gate: HostGateFinding): React.ReactElement {
       {gate.evidencePaths && gate.evidencePaths.length > 0 && (
         <div className="du-status-meta">
           <span>涉及路径：</span>
-          {gate.evidencePaths.map((evidencePath) => (
-            <code key={evidencePath} className="du-code">
-              {evidencePath}
+          {deduplicateStrings(gate.evidencePaths).map((entry) => (
+            <code key={entry.key} className="du-code">
+              {entry.value}
             </code>
           ))}
         </div>
@@ -97,14 +120,14 @@ function renderHostGate(gate: HostGateFinding): React.ReactElement {
 
   if (gate.severity === 'blocker') {
     return (
-      <div key={gate.code} className={bannerClass} role="alert">
+      <div key={key} className={bannerClass} role="alert">
         {content}
       </div>
     );
   }
 
   return (
-    <output key={gate.code} className={bannerClass}>
+    <output key={key} className={bannerClass}>
       {content}
     </output>
   );
@@ -130,6 +153,11 @@ export function PreflightView({
     setCompatibleExpanded(false);
     setCreateSnapshot(true);
   }, [report]);
+
+  const hasHardBlocker = React.useMemo(
+    () => report.hasHardHostBlocker || report.hostGates.some((gate) => gate.severity === 'blocker'),
+    [report.hasHardHostBlocker, report.hostGates],
+  );
 
   const groups = React.useMemo(() => {
     const blocking: PluginCompatibilityAssessment[] = [];
@@ -209,7 +237,7 @@ export function PreflightView({
   }, [actionSummary, isSubmitting, report.targetDshVersion]);
 
   const handleSubmit = (): void => {
-    if (report.hasHardHostBlocker || isSubmitting) {
+    if (hasHardBlocker || isSubmitting) {
       return;
     }
 
@@ -218,7 +246,13 @@ export function PreflightView({
       if (plugin.quarantined) {
         continue;
       }
-      const decision = decisions[plugin.packageName] ?? plugin.recommendedAction;
+      const rawDecision =
+        plugin.source === 'home-readonly'
+          ? 'keep'
+          : (decisions[plugin.packageName] ?? plugin.recommendedAction);
+      const decision: UpgradePluginDecision =
+        rawDecision === 'co-upgrade' && !canCoUpgradePlugin(plugin) ? 'keep' : rawDecision;
+
       actions.push({
         id: plugin.id,
         packageName: plugin.packageName,
@@ -242,7 +276,7 @@ export function PreflightView({
   };
 
   const durationSeconds = (report.durationMs / 1000).toFixed(1);
-  const headerChip = report.hasHardHostBlocker ? (
+  const headerChip = hasHardBlocker ? (
     <span className="du-chip du-chip--err">
       <span className="du-chip-dot" aria-hidden="true" />
       命中主机阻塞项
@@ -264,7 +298,12 @@ export function PreflightView({
         <div className="du-container">
           <header className="du-page-head">
             <nav className="du-crumb" aria-label="面包屑导航">
-              <button type="button" className="du-crumb-btn" onClick={onBack}>
+              <button
+                type="button"
+                className="du-crumb-btn"
+                disabled={isSubmitting}
+                onClick={onBack}
+              >
                 ‹ 更新与插件管理
               </button>
               <span aria-hidden="true">/</span>
@@ -287,7 +326,15 @@ export function PreflightView({
 
           {report.hostGates.length > 0 && (
             <section className="du-rgroup" aria-label="主机安全门禁检查">
-              {report.hostGates.map(renderHostGate)}
+              {(() => {
+                const seen = new Map<string, number>();
+                return report.hostGates.map((gate) => {
+                  const base = `${gate.code}:${gate.title}`;
+                  const count = (seen.get(base) ?? 0) + 1;
+                  seen.set(base, count);
+                  return renderHostGate(gate, count === 1 ? base : `${base}#${count}`);
+                });
+              })()}
             </section>
           )}
 
@@ -307,8 +354,8 @@ export function PreflightView({
             {report.breakingChangesSummary.length > 0 ? (
               <div className="du-breaking-box">
                 <strong>API 破坏性变更：</strong>
-                {report.breakingChangesSummary.map((item) => (
-                  <div key={item}>• {item}</div>
+                {deduplicateStrings(report.breakingChangesSummary).map((entry) => (
+                  <div key={entry.key}>• {entry.value}</div>
                 ))}
               </div>
             ) : (
@@ -359,18 +406,21 @@ export function PreflightView({
                 </span>
               </div>
 
-              {groups.blocking.map((plugin) => {
-                const isQuarantineChecked = decisions[plugin.packageName] === 'quarantine';
+              {groups.blocking.map((plugin, idx) => {
+                const isReadonly = plugin.source === 'home-readonly';
+                const isQuarantineChecked =
+                  !isReadonly && decisions[plugin.packageName] === 'quarantine';
                 const isHitsOpen = expandedHits.has(plugin.packageName);
                 const safeCommunityUrl = toSafeHttpsUrl(plugin.communityMeta?.dshPluginAppUrl);
 
                 return (
-                  <article key={plugin.id} className="du-pcard du-pcard--err">
+                  <article key={`${plugin.id}-${idx}`} className="du-pcard du-pcard--err">
                     <div className="du-pcard-main">
                       <input
                         type="checkbox"
                         className="du-checkbox"
                         checked={isQuarantineChecked}
+                        disabled={isReadonly || isSubmitting}
                         aria-label={`临时隔离 ${plugin.packageName}`}
                         onChange={(event) =>
                           setPluginDecision(
@@ -386,16 +436,42 @@ export function PreflightView({
                             {formatSourceLabel(plugin.source)}
                           </span>
                           <span className="du-pver">{formatVersion(plugin.currentVersion)}</span>
-                          <span
-                            className={
-                              isQuarantineChecked ? 'du-chip du-chip--err' : 'du-chip du-chip--warn'
-                            }
-                          >
-                            {isQuarantineChecked ? '将临时隔离（保留配置）' : '强制保留（高风险）'}
-                          </span>
+                          {isReadonly ? (
+                            <span
+                              className="du-chip du-chip--neutral"
+                              title="该插件位于全局只读层，升级计划无法修改其状态"
+                            >
+                              全局只读
+                            </span>
+                          ) : (
+                            <span
+                              className={
+                                isQuarantineChecked
+                                  ? 'du-chip du-chip--err'
+                                  : 'du-chip du-chip--warn'
+                              }
+                            >
+                              {isQuarantineChecked
+                                ? '将临时隔离（保留配置）'
+                                : '强制保留（高风险）'}
+                            </span>
+                          )}
                         </div>
                         <div className="du-pdesc du-pdesc--err">
-                          {plugin.reasons.join('；') || '存在明确不兼容风险'}
+                          <span>{plugin.reasons.join('；') || '存在明确不兼容风险'}</span>
+                          {safeCommunityUrl && plugin.staticHits.length === 0 && (
+                            <>
+                              {' · '}
+                              <a
+                                className="du-link"
+                                href={safeCommunityUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                              >
+                                在插件目录查看详情 ↗
+                              </a>
+                            </>
+                          )}
                         </div>
                       </div>
 
@@ -415,11 +491,11 @@ export function PreflightView({
 
                     {isHitsOpen && plugin.staticHits.length > 0 && (
                       <div className="du-hits-box">
-                        {plugin.staticHits.map((hit) => {
+                        {plugin.staticHits.map((hit, hitIdx) => {
                           const safeGuideUrl = toSafeHttpsUrl(hit.upgradeGuideUrl);
                           return (
                             <div
-                              key={`${hit.ruleId}-${hit.file}-${hit.line}`}
+                              key={`${hit.ruleId}-${hit.file}-${hit.line}-${hitIdx}`}
                               className="du-hit-item"
                             >
                               <div className="du-hit-meta">
@@ -474,20 +550,26 @@ export function PreflightView({
                 </span>
               </div>
 
-              {groups.coUpgrade.map((plugin) => {
-                const decision = decisions[plugin.packageName];
-                const isChecked = decision === 'co-upgrade';
+              {groups.coUpgrade.map((plugin, idx) => {
+                const isReadonly = plugin.source === 'home-readonly';
                 const candidate = plugin.coUpgradeCandidate;
+                const canUpgrade = canCoUpgradePlugin(plugin);
+                const decision = decisions[plugin.packageName];
+                const isChecked = canUpgrade && decision === 'co-upgrade';
 
                 return (
-                  <article key={plugin.id} className="du-pcard">
+                  <article key={`${plugin.id}-${idx}`} className="du-pcard">
                     <div className="du-pcard-main">
                       <input
                         type="checkbox"
                         className="du-checkbox"
                         checked={isChecked}
+                        disabled={!canUpgrade || isSubmitting}
                         aria-label={`同步升级 ${plugin.packageName}`}
-                        onChange={(event) =>
+                        onChange={(event) => {
+                          if (!canUpgrade) {
+                            return;
+                          }
                           setPluginDecision(
                             plugin.packageName,
                             event.target.checked
@@ -495,8 +577,8 @@ export function PreflightView({
                               : plugin.pinned
                                 ? 'skip-pinned'
                                 : 'keep',
-                          )
-                        }
+                          );
+                        }}
                       />
                       <div className="du-pbody">
                         <div className="du-phead">
@@ -515,7 +597,15 @@ export function PreflightView({
                               </>
                             ) : null}
                           </span>
-                          {plugin.pinned && (
+                          {isReadonly && (
+                            <span
+                              className="du-chip du-chip--neutral"
+                              title="该插件位于全局只读层，升级计划无法修改其版本"
+                            >
+                              全局只读
+                            </span>
+                          )}
+                          {!isReadonly && plugin.pinned && (
                             <span className="du-chip du-chip--warn">已锁定（Pin）· 默认跳过</span>
                           )}
                         </div>
@@ -528,7 +618,15 @@ export function PreflightView({
                       <span
                         className={isChecked ? 'du-chip du-chip--info' : 'du-chip du-chip--neutral'}
                       >
-                        {isChecked ? '同步升级' : plugin.pinned ? '已锁定跳过' : '暂不升级'}
+                        {isReadonly
+                          ? '全局只读'
+                          : isChecked
+                            ? '同步升级'
+                            : !candidate
+                              ? '无可用候选版本'
+                              : plugin.pinned
+                                ? '已锁定跳过'
+                                : '暂不升级'}
                       </span>
                     </div>
                   </article>
@@ -549,10 +647,14 @@ export function PreflightView({
                 </span>
               </div>
 
-              {groups.unknown.map((plugin) => {
-                const decision = decisions[plugin.packageName] ?? 'keep';
+              {groups.unknown.map((plugin, idx) => {
+                const isReadonly = plugin.source === 'home-readonly';
+                const decision = isReadonly ? 'keep' : (decisions[plugin.packageName] ?? 'keep');
+                const isHitsOpen = expandedHits.has(plugin.packageName);
+                const safeCommunityUrl = toSafeHttpsUrl(plugin.communityMeta?.dshPluginAppUrl);
+
                 return (
-                  <article key={plugin.id} className="du-pcard">
+                  <article key={`${plugin.id}-${idx}`} className="du-pcard">
                     <div className="du-pcard-main">
                       <div className="du-pbody">
                         <div className="du-phead">
@@ -561,47 +663,118 @@ export function PreflightView({
                             {formatSourceLabel(plugin.source)}
                           </span>
                           <span className="du-pver">{formatVersion(plugin.currentVersion)}</span>
+                          {isReadonly && (
+                            <span
+                              className="du-chip du-chip--neutral"
+                              title="该插件位于全局只读层，升级计划无法修改其状态"
+                            >
+                              全局只读
+                            </span>
+                          )}
                         </div>
                         <div className="du-pdesc">
-                          {plugin.reasons.join('；') ||
-                            '未声明 engines.dsh，静态扫描未命中已知破坏性 API'}
+                          <span>
+                            {plugin.reasons.join('；') ||
+                              '未声明 engines.dsh，静态扫描未命中已知破坏性 API'}
+                          </span>
+                          {safeCommunityUrl && (
+                            <>
+                              {' · '}
+                              <a
+                                className="du-link"
+                                href={safeCommunityUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                              >
+                                在插件目录查看详情 ↗
+                              </a>
+                            </>
+                          )}
                         </div>
                       </div>
 
-                      <fieldset
-                        className="du-seg-tabs"
-                        aria-label={`${plugin.packageName} 处理方式`}
-                        style={{ margin: 0 }}
-                      >
-                        <button
-                          type="button"
-                          aria-pressed={decision === 'keep'}
-                          className={
-                            decision === 'keep' ? 'du-seg-tab du-seg-tab--on' : 'du-seg-tab'
-                          }
-                          onClick={() => setPluginDecision(plugin.packageName, 'keep')}
+                      <div className="du-pacts">
+                        {plugin.staticHits.length > 0 && (
+                          <button
+                            type="button"
+                            className="du-btn du-btn--sm"
+                            aria-expanded={isHitsOpen}
+                            onClick={() => toggleHits(plugin.packageName)}
+                          >
+                            {isHitsOpen ? '收起扫描线索' : '查看扫描线索'}
+                          </button>
+                        )}
+                        <fieldset
+                          className="du-seg-tabs"
+                          aria-label={`${plugin.packageName} 处理方式`}
+                          style={{ margin: 0 }}
                         >
-                          保持启用
-                        </button>
-                        <button
-                          type="button"
-                          aria-pressed={decision === 'quarantine'}
-                          className={
-                            decision === 'quarantine' ? 'du-seg-tab du-seg-tab--on' : 'du-seg-tab'
-                          }
-                          onClick={() => setPluginDecision(plugin.packageName, 'quarantine')}
-                        >
-                          临时隔离
-                        </button>
-                      </fieldset>
+                          <button
+                            type="button"
+                            aria-pressed={decision === 'keep'}
+                            disabled={isReadonly || isSubmitting}
+                            className={
+                              decision === 'keep' ? 'du-seg-tab du-seg-tab--on' : 'du-seg-tab'
+                            }
+                            onClick={() => setPluginDecision(plugin.packageName, 'keep')}
+                          >
+                            保持启用
+                          </button>
+                          <button
+                            type="button"
+                            aria-pressed={decision === 'quarantine'}
+                            disabled={isReadonly || isSubmitting}
+                            className={
+                              decision === 'quarantine' ? 'du-seg-tab du-seg-tab--on' : 'du-seg-tab'
+                            }
+                            onClick={() => setPluginDecision(plugin.packageName, 'quarantine')}
+                          >
+                            临时隔离
+                          </button>
+                        </fieldset>
+                      </div>
                     </div>
+
+                    {isHitsOpen && plugin.staticHits.length > 0 && (
+                      <div className="du-hits-box">
+                        {plugin.staticHits.map((hit, hitIdx) => {
+                          const safeGuideUrl = toSafeHttpsUrl(hit.upgradeGuideUrl);
+                          return (
+                            <div
+                              key={`${hit.ruleId}-${hit.file}-${hit.line}-${hitIdx}`}
+                              className="du-hit-item"
+                            >
+                              <div className="du-hit-meta">
+                                <span className="du-mono">
+                                  {hit.file}:{hit.line} · <code>{hit.symbolOrPattern}</code>
+                                </span>
+                                <span className="du-mono">
+                                  引入于 {formatVersion(hit.introducedInDsh)}
+                                </span>
+                              </div>
+                              <pre className="du-hit-snippet">{hit.snippet}</pre>
+                              {safeGuideUrl && (
+                                <a
+                                  className="du-link"
+                                  href={safeGuideUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                >
+                                  查看迁移指南 ↗
+                                </a>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </article>
                 );
               })}
             </section>
           )}
 
-          {groups.compatible.length > 0 && (
+          {groups.compatible.length > 0 ? (
             <section className="du-rgroup" aria-label="已验证兼容插件">
               <div className="du-rgroup-fold">
                 <span className="du-chip du-chip--ok">
@@ -631,8 +804,8 @@ export function PreflightView({
 
               {compatibleExpanded && (
                 <div className="du-plist">
-                  {groups.compatible.map((plugin) => (
-                    <article key={plugin.id} className="du-pcard">
+                  {groups.compatible.map((plugin, idx) => (
+                    <article key={`${plugin.id}-${idx}`} className="du-pcard">
                       <div className="du-pcard-main">
                         <div className="du-pbody">
                           <div className="du-phead">
@@ -656,7 +829,16 @@ export function PreflightView({
                 </div>
               )}
             </section>
-          )}
+          ) : groups.quarantinedCount > 0 ? (
+            <section className="du-rgroup" aria-label="已隔离插件说明">
+              <div className="du-rgroup-fold">
+                <span className="du-chip du-chip--neutral">
+                  已隔离（{groups.quarantinedCount}）
+                </span>
+                <span>另有 {groups.quarantinedCount} 个已隔离插件在本次升级中保持原态。</span>
+              </div>
+            </section>
+          ) : null}
         </div>
       </div>
 
@@ -667,6 +849,7 @@ export function PreflightView({
               type="checkbox"
               className="du-checkbox"
               checked={createSnapshot}
+              disabled={isSubmitting}
               onChange={(event) => setCreateSnapshot(event.target.checked)}
             />
             <span>
@@ -677,7 +860,7 @@ export function PreflightView({
           </label>
 
           <div className="du-status-acts">
-            {report.hasHardHostBlocker && (
+            {hasHardBlocker && (
               <span className="du-chip du-chip--err">已拦截一键升级：请先修复主机阻塞项</span>
             )}
             <button type="button" className="du-btn" onClick={onBack} disabled={isSubmitting}>
@@ -686,7 +869,7 @@ export function PreflightView({
             <button
               type="button"
               className="du-btn du-btn--primary"
-              disabled={report.hasHardHostBlocker || isSubmitting}
+              disabled={hasHardBlocker || isSubmitting}
               onClick={handleSubmit}
             >
               {ctaLabel}

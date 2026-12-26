@@ -193,7 +193,8 @@ export const DU_STYLES = `
 
 .du-root button:focus-visible,
 .du-root input:focus-visible,
-.du-root a:focus-visible {
+.du-root a:focus-visible,
+.du-root [tabindex]:focus-visible {
   outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: 2px;
 }

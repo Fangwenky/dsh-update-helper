@@ -14,9 +14,11 @@ import {
   DU_NAVIGATE_EVENT,
   type DuNavigationIntent,
   type UpdateHelperApiClient,
+  clearPendingNavigationIntent,
   consumePendingNavigationIntent,
   defaultApiClient,
   formatErrorMessage,
+  isAbortLikeError,
 } from './api.js';
 import { DashboardView } from './components/DashboardView.js';
 import { PreflightView } from './components/PreflightView.js';
@@ -31,6 +33,13 @@ export interface SettingsPanelProps {
   readonly initialView?: PanelView;
   readonly initialReport?: PreflightReport | null;
   readonly pollIntervalMs?: number;
+}
+
+interface OpenPreflightOptions {
+  readonly forceRefresh?: boolean;
+  readonly presetReport?: PreflightReport;
+  readonly targetDshVersion?: string;
+  readonly profile?: string;
 }
 
 export function SettingsPanel({
@@ -51,38 +60,71 @@ export function SettingsPanel({
   const [isRunningPreflight, setIsRunningPreflight] = React.useState(false);
   const [isSubmittingUpgrade, setIsSubmittingUpgrade] = React.useState(false);
   const [isCreatingSnapshot, setIsCreatingSnapshot] = React.useState(false);
+  const [isIsolatingFailed, setIsIsolatingFailed] = React.useState(false);
   const [busyPackages, setBusyPackages] = React.useState<ReadonlySet<string>>(() => new Set());
   const [busySnapshotId, setBusySnapshotId] = React.useState<string | null>(null);
-  const [busyQuarantinePackage, setBusyQuarantinePackage] = React.useState<string | null>(null);
+  const [busyQuarantinePackages, setBusyQuarantinePackages] = React.useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
 
   const [drawerOpen, setDrawerOpen] = React.useState(false);
   const [errorMessage, setErrorMessage] = React.useState<string | null>(null);
   const [noticeMessage, setNoticeMessage] = React.useState<string | null>(null);
 
+  const mountedRef = React.useRef(true);
+  const statusAbortRef = React.useRef<AbortController | null>(null);
+  const statusSeqRef = React.useRef(0);
+  const preflightAbortRef = React.useRef<AbortController | null>(null);
+  const preflightSeqRef = React.useRef(0);
+
+  const statusRef = React.useRef<StatusResponseDto | null>(status);
+  statusRef.current = status;
+  const executionStateRef = React.useRef<UpgradeExecutionState | null>(executionState);
+  executionStateRef.current = executionState;
+
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      statusAbortRef.current?.abort();
+      preflightAbortRef.current?.abort();
+    };
+  }, []);
+
   const loadStatus = React.useCallback(
-    async (signal?: AbortSignal, silent = false): Promise<StatusResponseDto | null> => {
-      if (!silent) {
+    async (silent = false): Promise<StatusResponseDto | null> => {
+      statusAbortRef.current?.abort();
+      const controller = new AbortController();
+      statusAbortRef.current = controller;
+      const seq = statusSeqRef.current + 1;
+      statusSeqRef.current = seq;
+
+      if (!silent && mountedRef.current) {
         setIsRefreshing(true);
       }
+
       try {
-        const nextStatus = await api.getStatus({ signal });
-        if (signal?.aborted) {
+        const nextStatus = await api.getStatus({ signal: controller.signal });
+        if (!mountedRef.current || controller.signal.aborted || seq !== statusSeqRef.current) {
           return null;
         }
         setStatus(nextStatus);
-        if (nextStatus.executionState) {
-          setExecutionState(nextStatus.executionState);
-        }
+        setExecutionState(nextStatus.executionState ?? null);
         setErrorMessage(null);
         return nextStatus;
       } catch (error) {
-        if (signal?.aborted) {
+        if (
+          !mountedRef.current ||
+          controller.signal.aborted ||
+          seq !== statusSeqRef.current ||
+          isAbortLikeError(error)
+        ) {
           return null;
         }
         setErrorMessage(formatErrorMessage(error, '无法加载更新与插件状态'));
         return null;
       } finally {
-        if (!signal?.aborted) {
+        if (mountedRef.current && seq === statusSeqRef.current) {
           setIsLoading(false);
           setIsRefreshing(false);
         }
@@ -92,59 +134,113 @@ export function SettingsPanel({
   );
 
   const handleOpenPreflight = React.useCallback(
-    async (forceRefresh = false, presetReport?: PreflightReport): Promise<void> => {
+    async (options: OpenPreflightOptions = {}): Promise<void> => {
+      const { forceRefresh = false, presetReport, targetDshVersion, profile } = options;
+
       if (presetReport) {
+        preflightAbortRef.current?.abort();
+        preflightSeqRef.current += 1;
+        if (!mountedRef.current) {
+          return;
+        }
         setReport(presetReport);
         setView('preflight');
         setErrorMessage(null);
+        setIsRunningPreflight(false);
         return;
       }
 
+      preflightAbortRef.current?.abort();
+      const controller = new AbortController();
+      preflightAbortRef.current = controller;
+      const seq = preflightSeqRef.current + 1;
+      preflightSeqRef.current = seq;
+
       setIsRunningPreflight(true);
       setErrorMessage(null);
+
+      const currentStatus = statusRef.current;
+      const resolvedProfile = profile ?? currentStatus?.env.activeProfile;
+      const resolvedTarget =
+        targetDshVersion ??
+        (currentStatus && !currentStatus.target.isUpToDate
+          ? currentStatus.target.targetVersion
+          : undefined);
+
       try {
-        const nextReport = await api.runPreflight({
-          profile: status?.env.activeProfile,
-          targetDshVersion: status?.target.isUpToDate ? undefined : status?.target.targetVersion,
-          forceRefresh,
-        });
+        const nextReport = await api.runPreflight(
+          {
+            ...(resolvedProfile ? { profile: resolvedProfile } : {}),
+            ...(resolvedTarget ? { targetDshVersion: resolvedTarget } : {}),
+            forceRefresh,
+          },
+          { signal: controller.signal },
+        );
+        if (!mountedRef.current || controller.signal.aborted || seq !== preflightSeqRef.current) {
+          return;
+        }
         setReport(nextReport);
         setView('preflight');
       } catch (error) {
+        if (
+          !mountedRef.current ||
+          controller.signal.aborted ||
+          seq !== preflightSeqRef.current ||
+          isAbortLikeError(error)
+        ) {
+          return;
+        }
         setErrorMessage(formatErrorMessage(error, '运行更新前兼容性体检失败'));
       } finally {
-        setIsRunningPreflight(false);
+        if (mountedRef.current && seq === preflightSeqRef.current) {
+          setIsRunningPreflight(false);
+        }
       }
     },
-    [api, status?.env.activeProfile, status?.target.isUpToDate, status?.target.targetVersion],
+    [api],
   );
 
+  const handleOpenPreflightRef = React.useRef(handleOpenPreflight);
+  handleOpenPreflightRef.current = handleOpenPreflight;
+
+  // Mount-only initial status load (depends strictly on loadStatus to prevent refetch loops).
   React.useEffect(() => {
-    const controller = new AbortController();
-    void loadStatus(controller.signal, false);
+    void loadStatus(false);
 
     const pending = consumePendingNavigationIntent();
     if (pending?.view === 'preflight') {
-      void handleOpenPreflight(false, pending.report);
+      void handleOpenPreflightRef.current({
+        presetReport: pending.report,
+        targetDshVersion: pending.targetDshVersion,
+        profile: pending.profile,
+      });
     }
+  }, [loadStatus]);
 
+  // Dedicated cross-surface navigation listener reading latest callbacks & state via refs.
+  React.useEffect(() => {
     const handleNavigate = (event: Event): void => {
       const detail = (event as CustomEvent<DuNavigationIntent>).detail;
+      clearPendingNavigationIntent();
       if (detail?.view === 'preflight') {
-        void handleOpenPreflight(false, detail.report);
+        void handleOpenPreflightRef.current({
+          presetReport: detail.report,
+          targetDshVersion: detail.targetDshVersion,
+          profile: detail.profile,
+        });
       } else if (detail?.view === 'dashboard') {
+        setErrorMessage(null);
         setView('dashboard');
-      } else if (detail?.view === 'progress' && executionState) {
+      } else if (detail?.view === 'progress' && executionStateRef.current) {
         setView('progress');
       }
     };
 
     window.addEventListener(DU_NAVIGATE_EVENT, handleNavigate);
     return () => {
-      controller.abort();
       window.removeEventListener(DU_NAVIGATE_EVENT, handleNavigate);
     };
-  }, [loadStatus, handleOpenPreflight, executionState]);
+  }, []);
 
   const markPackageBusy = (packageName: string, busy: boolean): void => {
     setBusyPackages((prev) => {
@@ -153,6 +249,20 @@ export function SettingsPanel({
         next.add(packageName);
       } else {
         next.delete(packageName);
+      }
+      return next;
+    });
+  };
+
+  const markQuarantinePackagesBusy = (packageNames: readonly string[], busy: boolean): void => {
+    setBusyQuarantinePackages((prev) => {
+      const next = new Set(prev);
+      for (const pkg of packageNames) {
+        if (busy) {
+          next.add(pkg);
+        } else {
+          next.delete(pkg);
+        }
       }
       return next;
     });
@@ -168,16 +278,20 @@ export function SettingsPanel({
     setNoticeMessage(null);
     try {
       await api.togglePlugin({
-        profile: status?.env.activeProfile,
+        profile: statusRef.current?.env.activeProfile,
         packageName: plugin.packageName,
         enabled: nextEnabled,
         forceEnableQuarantined: forceEnableQuarantined || undefined,
       });
-      await loadStatus(undefined, true);
+      await loadStatus(true);
     } catch (error) {
-      setErrorMessage(formatErrorMessage(error, `切换 ${plugin.packageName} 状态失败`));
+      if (mountedRef.current) {
+        setErrorMessage(formatErrorMessage(error, `切换 ${plugin.packageName} 状态失败`));
+      }
     } finally {
-      markPackageBusy(plugin.packageName, false);
+      if (mountedRef.current) {
+        markPackageBusy(plugin.packageName, false);
+      }
     }
   };
 
@@ -189,16 +303,20 @@ export function SettingsPanel({
         packageName: plugin.packageName,
         pinned: !plugin.pinned,
       });
-      await loadStatus(undefined, true);
+      await loadStatus(true);
     } catch (error) {
-      setErrorMessage(formatErrorMessage(error, `更新 ${plugin.packageName} 版本锁定状态失败`));
+      if (mountedRef.current) {
+        setErrorMessage(formatErrorMessage(error, `更新 ${plugin.packageName} 版本锁定状态失败`));
+      }
     } finally {
-      markPackageBusy(plugin.packageName, false);
+      if (mountedRef.current) {
+        markPackageBusy(plugin.packageName, false);
+      }
     }
   };
 
   const handleUpdatePlugin = async (_plugin: PluginCompatibilityAssessment): Promise<void> => {
-    await handleOpenPreflight(false);
+    await handleOpenPreflight({ forceRefresh: false });
   };
 
   const handleCheckQuarantinedPlugin = async (
@@ -210,14 +328,14 @@ export function SettingsPanel({
     );
     if (hasUpgrade) {
       await handleRestoreQuarantined({
-        profile: status?.env.activeProfile,
+        profile: statusRef.current?.env.activeProfile,
         packageNames: [plugin.packageName],
         upgradeBeforeRestore: true,
       });
       return;
     }
     setDrawerOpen(true);
-    await loadStatus(undefined, false);
+    await loadStatus(false);
   };
 
   const handleSubmitUpgrade = async (planInput: CreatePlanRequestDto): Promise<void> => {
@@ -230,100 +348,146 @@ export function SettingsPanel({
         planId: plan.planId,
         autoRollback: plan.autoRollback,
       });
+      if (!mountedRef.current) {
+        return;
+      }
       setExecutionState(nextExec);
       setView('progress');
     } catch (error) {
-      setErrorMessage(formatErrorMessage(error, '启动安全升级失败'));
+      if (mountedRef.current) {
+        setErrorMessage(formatErrorMessage(error, '启动安全升级失败'));
+      }
     } finally {
-      setIsSubmittingUpgrade(false);
+      if (mountedRef.current) {
+        setIsSubmittingUpgrade(false);
+      }
     }
   };
 
   const handleCreateSnapshot = async (): Promise<void> => {
+    if (isCreatingSnapshot || busySnapshotId !== null || busyQuarantinePackages.size > 0) {
+      return;
+    }
     setIsCreatingSnapshot(true);
     setErrorMessage(null);
     setNoticeMessage(null);
     try {
       const created = await api.createSnapshot({
-        profile: status?.env.activeProfile,
+        profile: statusRef.current?.env.activeProfile,
         note: '手动创建的配置与版本快照',
       });
+      if (!mountedRef.current) {
+        return;
+      }
       setNoticeMessage(`已创建手动快照 ${created.snapshotId}`);
-      await loadStatus(undefined, true);
+      await loadStatus(true);
     } catch (error) {
-      setErrorMessage(formatErrorMessage(error, '创建手动快照失败'));
+      if (mountedRef.current) {
+        setErrorMessage(formatErrorMessage(error, '创建手动快照失败'));
+      }
     } finally {
-      setIsCreatingSnapshot(false);
+      if (mountedRef.current) {
+        setIsCreatingSnapshot(false);
+      }
     }
   };
 
   const handleRollback = async (snapshotId?: string): Promise<void> => {
-    if (snapshotId) {
-      setBusySnapshotId(snapshotId);
+    if (busySnapshotId !== null) {
+      return;
     }
+    setBusySnapshotId(snapshotId ?? '__latest__');
     setErrorMessage(null);
     setNoticeMessage(null);
     try {
       const result = await api.rollback({
         snapshotId,
-        profile: status?.env.activeProfile,
-        restoreHostBinary: status?.env.canSelfUpgradeHostBinary,
+        profile: statusRef.current?.env.activeProfile,
+        restoreHostBinary: statusRef.current?.env.canSelfUpgradeHostBinary,
       });
+      if (!mountedRef.current) {
+        return;
+      }
       if (result.success) {
         setNoticeMessage(
           `已回滚至快照 ${result.snapshotId}（DSH ${result.restoredDshVersion}），对话记录与工作区文件未受影响。`,
         );
+        setExecutionState(null);
         setDrawerOpen(false);
         setView('dashboard');
-        await loadStatus(undefined, true);
+        await loadStatus(true);
       } else {
         setErrorMessage(result.error ?? '回滚执行未完成，请检查日志或使用局外急救 CLI。');
       }
     } catch (error) {
-      setErrorMessage(formatErrorMessage(error, '执行快照回滚失败'));
+      if (mountedRef.current) {
+        setErrorMessage(formatErrorMessage(error, '执行快照回滚失败'));
+      }
     } finally {
-      setBusySnapshotId(null);
+      if (mountedRef.current) {
+        setBusySnapshotId(null);
+      }
     }
   };
 
   const handleRestoreQuarantined = async (input: QuarantineRestoreRequestDto): Promise<void> => {
-    const firstPkg = input.packageNames?.[0] ?? null;
-    setBusyQuarantinePackage(firstPkg);
+    const targetPackages = input.packageNames ?? [];
+    markQuarantinePackagesBusy(targetPackages, true);
     setErrorMessage(null);
     setNoticeMessage(null);
     try {
       const result = await api.restoreQuarantined({
         ...input,
-        profile: input.profile ?? status?.env.activeProfile,
+        profile: input.profile ?? statusRef.current?.env.activeProfile,
       });
+      if (!mountedRef.current) {
+        return;
+      }
       if (result.failed.length > 0) {
         const failText = result.failed.map((f) => `${f.packageName}: ${f.error}`).join('；');
         setErrorMessage(`部分隔离插件恢复失败：${failText}`);
       } else if (result.restored.length > 0) {
         setNoticeMessage(`已恢复启用 ${result.restored.join('、')}`);
       }
-      await loadStatus(undefined, true);
+      await loadStatus(true);
     } catch (error) {
-      setErrorMessage(formatErrorMessage(error, '恢复已隔离插件失败'));
+      if (mountedRef.current) {
+        setErrorMessage(formatErrorMessage(error, '恢复已隔离插件失败'));
+      }
     } finally {
-      setBusyQuarantinePackage(null);
+      if (mountedRef.current) {
+        markQuarantinePackagesBusy(targetPackages, false);
+      }
     }
   };
 
   const handleIsolateFailedPlugins = async (packageNames: readonly string[]): Promise<void> => {
+    if (isIsolatingFailed) {
+      return;
+    }
+    setIsIsolatingFailed(true);
     setErrorMessage(null);
     try {
       for (const packageName of packageNames) {
         await api.togglePlugin({
-          profile: status?.env.activeProfile,
+          profile: statusRef.current?.env.activeProfile,
           packageName,
           enabled: false,
         });
       }
+      if (!mountedRef.current) {
+        return;
+      }
       setNoticeMessage(`已临时隔离异常插件：${packageNames.join('、')}`);
-      await loadStatus(undefined, true);
+      await loadStatus(true);
     } catch (error) {
-      setErrorMessage(formatErrorMessage(error, '隔离异常插件失败'));
+      if (mountedRef.current) {
+        setErrorMessage(formatErrorMessage(error, '隔离异常插件失败'));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setIsIsolatingFailed(false);
+      }
     }
   };
 
@@ -357,7 +521,10 @@ export function SettingsPanel({
           report={report}
           isSubmitting={isSubmittingUpgrade}
           errorMessage={errorMessage}
-          onBack={() => setView('dashboard')}
+          onBack={() => {
+            setErrorMessage(null);
+            setView('dashboard');
+          }}
           onSubmitUpgrade={(planInput) => {
             void handleSubmitUpgrade(planInput);
           }}
@@ -367,10 +534,13 @@ export function SettingsPanel({
           executionState={executionState}
           api={api}
           pollIntervalMs={pollIntervalMs}
+          isRollbackBusy={busySnapshotId !== null}
+          isIsolateBusy={isIsolatingFailed}
           onStateChange={setExecutionState}
           onBack={() => {
+            setErrorMessage(null);
             setView('dashboard');
-            void loadStatus(undefined, true);
+            void loadStatus(true);
           }}
           onOpenSnapshots={() => setDrawerOpen(true)}
           onRollback={(snapshotId) => {
@@ -386,12 +556,13 @@ export function SettingsPanel({
           isRefreshing={isRefreshing}
           isRunningPreflight={isRunningPreflight}
           busyPackages={busyPackages}
+          busyQuarantinePackages={busyQuarantinePackages}
           errorMessage={errorMessage}
           onRefresh={() => {
-            void loadStatus(undefined, false);
+            void loadStatus(false);
           }}
           onOpenPreflight={() => {
-            void handleOpenPreflight(false);
+            void handleOpenPreflight({ forceRefresh: false });
           }}
           onOpenSnapshots={() => setDrawerOpen(true)}
           onOpenProgress={executionState ? () => setView('progress') : undefined}
@@ -420,7 +591,7 @@ export function SettingsPanel({
                 type="button"
                 className="du-btn du-btn--sm"
                 onClick={() => {
-                  void loadStatus(undefined, false);
+                  void loadStatus(false);
                 }}
               >
                 重试
@@ -437,7 +608,7 @@ export function SettingsPanel({
         activeSnapshotId={executionState?.snapshotId}
         isCreatingSnapshot={isCreatingSnapshot}
         busySnapshotId={busySnapshotId}
-        busyQuarantinePackage={busyQuarantinePackage}
+        busyQuarantinePackages={busyQuarantinePackages}
         onClose={() => setDrawerOpen(false)}
         onCreateSnapshot={() => {
           void handleCreateSnapshot();

@@ -6,6 +6,7 @@ import type {
   PluginSourceKind,
   QuarantineRecord,
 } from '../../core/types.js';
+import { toSafeHttpsUrl } from '../api.js';
 
 export type DashboardFilter = 'all' | 'updatable' | 'incompatible' | 'disabled';
 
@@ -14,6 +15,7 @@ export interface DashboardViewProps {
   readonly isRefreshing?: boolean;
   readonly isRunningPreflight?: boolean;
   readonly busyPackages?: ReadonlySet<string>;
+  readonly busyQuarantinePackages?: ReadonlySet<string>;
   readonly errorMessage?: string | null;
   readonly onRefresh: () => void;
   readonly onOpenPreflight: () => void;
@@ -256,6 +258,7 @@ export function DashboardView({
   isRefreshing = false,
   isRunningPreflight = false,
   busyPackages,
+  busyQuarantinePackages,
   errorMessage,
   onRefresh,
   onOpenPreflight,
@@ -315,6 +318,7 @@ export function DashboardView({
 
   const { env, target } = status;
   const hasUpgrade = !target.isUpToDate;
+  const safeReleaseNotesUrl = toSafeHttpsUrl(target.releaseNotesUrl);
   const shieldClass = target.offlineDegraded
     ? 'du-shield-box du-shield-box--warn'
     : hasUpgrade
@@ -376,13 +380,26 @@ export function DashboardView({
           </p>
         </header>
 
-        {(target.offlineDegraded || errorMessage) && (
+        {errorMessage && (
+          <div className="du-banner du-banner--err" role="alert">
+            <div className="du-banner-body">
+              <span>{errorMessage}</span>
+            </div>
+            <button
+              type="button"
+              className="du-btn du-btn--sm"
+              onClick={onRefresh}
+              disabled={isRefreshing}
+            >
+              重试
+            </button>
+          </div>
+        )}
+
+        {target.offlineDegraded && (
           <output className="du-banner du-banner--warn">
             <div className="du-banner-body">
-              <span>
-                {errorMessage ||
-                  '无法连接版本源，当前展示上次缓存结果（本地插件管理与快照回滚不受影响）。'}
-              </span>
+              <span>无法连接版本源，当前展示上次缓存结果（本地插件管理与快照回滚不受影响）。</span>
             </div>
             <button
               type="button"
@@ -441,6 +458,11 @@ export function DashboardView({
                   <span className="du-chip-dot" aria-hidden="true" />
                   {target.isDowngrade ? '目标版本低于当前版本' : '有新版本可升级'}
                 </span>
+              ) : target.offlineDegraded ? (
+                <span className="du-chip du-chip--warn">
+                  <span className="du-chip-dot" aria-hidden="true" />
+                  离线缓存 {formatVersion(target.currentVersion)}
+                </span>
               ) : (
                 <span className="du-chip du-chip--ok">
                   <span className="du-chip-dot" aria-hidden="true" />
@@ -448,7 +470,19 @@ export function DashboardView({
                 </span>
               )}
             </div>
-            <div className="du-status-meta">{metaParts.join(' · ')}</div>
+            <div className="du-status-meta">
+              <span>{metaParts.join(' · ')}</span>
+              {safeReleaseNotesUrl && (
+                <a
+                  className="du-link"
+                  href={safeReleaseNotesUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  查看发行说明 ↗
+                </a>
+              )}
+            </div>
           </div>
 
           <div className="du-status-acts">
@@ -529,12 +563,14 @@ export function DashboardView({
           </div>
         ) : (
           <ul className="du-plist" aria-label="插件健康清单">
-            {filteredPlugins.map((plugin) => {
+            {filteredPlugins.map((plugin, idx) => {
               const isBusy = busyPackages?.has(plugin.packageName) ?? false;
+              const isQuarantineBusy = busyQuarantinePackages?.has(plugin.packageName) ?? false;
               const isReadonly = plugin.source === 'home-readonly';
               const quarantineRecord = quarantineByPkg.get(plugin.packageName);
               const availableQuarantineUpgrade =
                 quarantineRecord?.availableUpgradeVersion ?? plugin.coUpgradeCandidate?.version;
+              const safeCommunityUrl = toSafeHttpsUrl(plugin.communityMeta?.dshPluginAppUrl);
               const isIncompatibleRow = !plugin.quarantined && plugin.risk === 'blocking';
               const isDimRow = plugin.quarantined || !plugin.enabled;
               const showingConfirm = confirmForceEnablePkg === plugin.packageName;
@@ -554,7 +590,7 @@ export function DashboardView({
                   : '未声明 engines.dsh 兼容区间');
 
               return (
-                <li key={plugin.id} className={cardClasses}>
+                <li key={`${plugin.id}-${idx}`} className={cardClasses}>
                   <div className="du-pcard-main">
                     <div className="du-pbody">
                       <div className="du-phead">
@@ -579,7 +615,20 @@ export function DashboardView({
                         )}
                       </div>
                       <div className={isIncompatibleRow ? 'du-pdesc du-pdesc--err' : 'du-pdesc'}>
-                        {primaryReason}
+                        <span>{primaryReason}</span>
+                        {safeCommunityUrl && (
+                          <>
+                            {' · '}
+                            <a
+                              className="du-link"
+                              href={safeCommunityUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                            >
+                              插件详情 ↗
+                            </a>
+                          </>
+                        )}
                       </div>
                     </div>
 
@@ -588,7 +637,7 @@ export function DashboardView({
                         <button
                           type="button"
                           className="du-btn du-btn--sm"
-                          disabled={isBusy}
+                          disabled={isBusy || isRunningPreflight}
                           onClick={() => onUpdatePlugin(plugin)}
                         >
                           更新
@@ -603,7 +652,7 @@ export function DashboardView({
                               ? 'du-btn du-btn--sm du-btn--primary'
                               : 'du-btn du-btn--sm du-btn--ghost'
                           }
-                          disabled={isBusy}
+                          disabled={isBusy || isQuarantineBusy || isRefreshing}
                           onClick={() => onCheckQuarantinedPlugin(plugin, quarantineRecord)}
                         >
                           {availableQuarantineUpgrade ? '升级并恢复' : '检查新版'}

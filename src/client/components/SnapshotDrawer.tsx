@@ -10,11 +10,21 @@ export interface SnapshotDrawerProps {
   readonly isCreatingSnapshot?: boolean;
   readonly busySnapshotId?: string | null;
   readonly busyQuarantinePackage?: string | null;
+  readonly busyQuarantinePackages?: ReadonlySet<string>;
   readonly onClose: () => void;
   readonly onCreateSnapshot: () => void;
   readonly onRollback: (snapshotId: string) => void;
   readonly onRestoreQuarantined: (input: QuarantineRestoreRequestDto) => void;
 }
+
+const FOCUSABLE_SELECTOR = [
+  'button:not([disabled])',
+  '[href]',
+  'input:not([disabled])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ');
 
 function formatVersion(version: string): string {
   return version.startsWith('v') ? version : `v${version}`;
@@ -52,6 +62,7 @@ export function SnapshotDrawer({
   isCreatingSnapshot = false,
   busySnapshotId = null,
   busyQuarantinePackage = null,
+  busyQuarantinePackages,
   onClose,
   onCreateSnapshot,
   onRollback,
@@ -63,22 +74,99 @@ export function SnapshotDrawer({
     () => new Set(),
   );
 
+  const drawerRef = React.useRef<HTMLDialogElement | null>(null);
+  const previousFocusRef = React.useRef<HTMLElement | null>(null);
+  const onCloseRef = React.useRef(onClose);
+  onCloseRef.current = onClose;
+  const confirmRollbackIdRef = React.useRef<string | null>(confirmRollbackId);
+  confirmRollbackIdRef.current = confirmRollbackId;
+  const prevBusySnapshotRef = React.useRef<string | null>(busySnapshotId);
+
+  const busyQuarantineSet = React.useMemo(() => {
+    const next = new Set<string>(busyQuarantinePackages ?? []);
+    if (busyQuarantinePackage) {
+      next.add(busyQuarantinePackage);
+    }
+    return next;
+  }, [busyQuarantinePackage, busyQuarantinePackages]);
+
+  const isMutating = isCreatingSnapshot || busySnapshotId !== null || busyQuarantineSet.size > 0;
+
+  // Clear rollback confirmation once an active rollback settles back to idle.
+  React.useEffect(() => {
+    if (prevBusySnapshotRef.current !== null && busySnapshotId === null) {
+      setConfirmRollbackId(null);
+    }
+    prevBusySnapshotRef.current = busySnapshotId;
+  }, [busySnapshotId]);
+
+  // Manage focus entry, Tab focus trap, Escape precedence, and focus restoration.
   React.useEffect(() => {
     if (!open) {
       setConfirmRollbackId(null);
       return;
     }
 
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+    const drawerEl = drawerRef.current;
+    if (drawerEl) {
+      const focusables = drawerEl.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR);
+      const firstFocusable = focusables[0];
+      if (firstFocusable) {
+        firstFocusable.focus();
+      } else {
+        drawerEl.focus();
+      }
+    }
+
     const handleKeyDown = (event: KeyboardEvent): void => {
       if (event.key === 'Escape') {
-        onClose();
+        if (confirmRollbackIdRef.current !== null) {
+          event.preventDefault();
+          setConfirmRollbackId(null);
+          return;
+        }
+        event.preventDefault();
+        onCloseRef.current();
+        return;
+      }
+
+      if (event.key === 'Tab' && drawerRef.current) {
+        const focusables = Array.from(
+          drawerRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+        );
+        if (focusables.length === 0) {
+          event.preventDefault();
+          drawerRef.current.focus();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement;
+        if (event.shiftKey) {
+          if (active === first || !drawerRef.current.contains(active)) {
+            event.preventDefault();
+            last?.focus();
+          }
+        } else if (active === last || !drawerRef.current.contains(active)) {
+          event.preventDefault();
+          first?.focus();
+        }
       }
     };
+
     window.addEventListener('keydown', handleKeyDown);
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
+      const prev = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (prev?.isConnected) {
+        prev.focus();
+      }
     };
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) {
     return null;
@@ -93,10 +181,18 @@ export function SnapshotDrawer({
       <button
         type="button"
         className="du-drawer-scrim"
+        tabIndex={-1}
         aria-label="关闭快照抽屉"
         onClick={onClose}
       />
-      <dialog open className="du-drawer" aria-label="快照回滚与隔离恢复">
+      <dialog
+        ref={drawerRef}
+        open
+        tabIndex={-1}
+        aria-modal="true"
+        className="du-drawer"
+        aria-label="快照回滚与隔离恢复"
+      >
         <div className="du-drawer-hd">
           <h3 className="du-drawer-title">快照回滚与隔离恢复</h3>
           <button type="button" className="du-btn du-btn--sm du-btn--ghost" onClick={onClose}>
@@ -118,13 +214,13 @@ export function SnapshotDrawer({
               </div>
 
               <div className="du-plist">
-                {quarantined.map((record) => {
-                  const isBusy = busyQuarantinePackage === record.packageName;
+                {quarantined.map((record, idx) => {
+                  const isRecordBusy = busyQuarantineSet.has(record.packageName);
                   const isKept = keptQuarantined.has(record.packageName);
                   const hasUpgrade = Boolean(record.availableUpgradeVersion);
 
                   return (
-                    <article key={record.packageName} className="du-qcard">
+                    <article key={`${record.packageName}-${idx}`} className="du-qcard">
                       <div className="du-phead">
                         <span className="du-pname">{record.packageName}</span>
                         <span className="du-pver">
@@ -152,7 +248,7 @@ export function SnapshotDrawer({
                             <button
                               type="button"
                               className="du-btn du-btn--sm du-btn--ghost"
-                              disabled={isBusy}
+                              disabled={isMutating}
                               onClick={() =>
                                 setKeptQuarantined((prev) => {
                                   const next = new Set(prev);
@@ -166,7 +262,7 @@ export function SnapshotDrawer({
                             <button
                               type="button"
                               className="du-btn du-btn--sm du-btn--primary"
-                              disabled={isBusy}
+                              disabled={isMutating}
                               onClick={() =>
                                 onRestoreQuarantined({
                                   packageNames: [record.packageName],
@@ -174,14 +270,14 @@ export function SnapshotDrawer({
                                 })
                               }
                             >
-                              {isBusy ? '恢复中…' : '升级并恢复启用'}
+                              {isRecordBusy ? '恢复中…' : '升级并恢复启用'}
                             </button>
                           </>
                         ) : (
                           <button
                             type="button"
                             className="du-btn du-btn--sm"
-                            disabled={isBusy}
+                            disabled={isMutating}
                             onClick={() =>
                               onRestoreQuarantined({
                                 packageNames: [record.packageName],
@@ -189,7 +285,7 @@ export function SnapshotDrawer({
                               })
                             }
                           >
-                            {isBusy ? '恢复中…' : '恢复启用'}
+                            {isRecordBusy ? '恢复中…' : '恢复启用'}
                           </button>
                         )}
                       </div>
@@ -209,7 +305,7 @@ export function SnapshotDrawer({
               <button
                 type="button"
                 className="du-btn du-btn--sm"
-                disabled={isCreatingSnapshot}
+                disabled={isMutating}
                 onClick={onCreateSnapshot}
               >
                 {isCreatingSnapshot ? '创建中…' : '+ 手动快照'}
@@ -221,15 +317,15 @@ export function SnapshotDrawer({
                 <span>暂无历史快照，点击上方「+ 手动快照」即可立即备份当前版本与配置。</span>
               </div>
             ) : (
-              snapshots.map((snapshot) => {
+              snapshots.map((snapshot, idx) => {
                 const isCurrent = snapshot.snapshotId === activeSnapshotId;
                 const isExpanded = expandedManifestId === snapshot.snapshotId;
-                const isConfirming = confirmRollbackId === snapshot.snapshotId;
                 const isRollingBack = busySnapshotId === snapshot.snapshotId;
+                const isConfirming = confirmRollbackId === snapshot.snapshotId || isRollingBack;
 
                 return (
                   <article
-                    key={snapshot.snapshotId}
+                    key={`${snapshot.snapshotId}-${idx}`}
                     className={isCurrent ? 'du-snap-card du-snap-card--cur' : 'du-snap-card'}
                   >
                     <div className="du-snap-top">
@@ -274,7 +370,7 @@ export function SnapshotDrawer({
                           className={
                             isCurrent ? 'du-btn du-btn--sm' : 'du-btn du-btn--sm du-btn--ghost'
                           }
-                          disabled={isRollingBack}
+                          disabled={isMutating}
                           onClick={() => setConfirmRollbackId(snapshot.snapshotId)}
                         >
                           回滚到此快照
@@ -290,8 +386,11 @@ export function SnapshotDrawer({
                             ? snapshot.enabledPlugins.join('、')
                             : '无'}
                         </div>
-                        {snapshot.files.map((file) => (
-                          <div key={file.relativePath} className="du-hit-meta du-mono">
+                        {snapshot.files.map((file, fileIdx) => (
+                          <div
+                            key={`${file.relativePath}-${fileIdx}`}
+                            className="du-hit-meta du-mono"
+                          >
                             <span>{file.relativePath}</span>
                             <span>
                               {formatSize(file.sizeBytes)} · {file.sha256.slice(0, 10)}
@@ -312,11 +411,8 @@ export function SnapshotDrawer({
                           <button
                             type="button"
                             className="du-btn du-btn--sm du-btn--danger"
-                            disabled={isRollingBack}
-                            onClick={() => {
-                              setConfirmRollbackId(null);
-                              onRollback(snapshot.snapshotId);
-                            }}
+                            disabled={isMutating}
+                            onClick={() => onRollback(snapshot.snapshotId)}
                           >
                             {isRollingBack ? '回滚中…' : '确认回滚'}
                           </button>

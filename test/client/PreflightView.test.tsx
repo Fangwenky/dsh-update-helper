@@ -208,25 +208,21 @@ describe('PreflightView', () => {
       </div>,
     );
 
-    // Pinned co-upgrade plugin is unchecked by default and marked as pinned.
     const pinnedCheckbox = screen.getByRole('checkbox', {
       name: '同步升级 @deepseek-ai/dsh-notion',
     }) as HTMLInputElement;
     expect(pinnedCheckbox.checked).toBe(false);
     expect(screen.getByText('已锁定（Pin）· 默认跳过')).toBeTruthy();
 
-    // Unpinned co-upgrade plugin is checked by default.
     const mcpCheckbox = screen.getByRole('checkbox', {
       name: '同步升级 @xxxyz/dsh-mcp-manager',
     }) as HTMLInputElement;
     expect(mcpCheckbox.checked).toBe(true);
 
-    // Compatible group is collapsed by default; clicking "展开" reveals details.
     expect(screen.queryByText('声明支持 dsh >=0.3.0 <0.5.0')).toBeNull();
     await user.click(screen.getByRole('button', { name: '展开' }));
     expect(screen.getByText('声明支持 dsh >=0.3.0 <0.5.0')).toBeTruthy();
 
-    // Expand blocking plugin static hits panel and verify sanitized links.
     await user.click(screen.getByRole('button', { name: '查看源码命中' }));
     expect(screen.getByText(/lib\/client\.js:42/)).toBeTruthy();
     expect(screen.getByText(/lib\/index\.js:18/)).toBeTruthy();
@@ -239,7 +235,7 @@ describe('PreflightView', () => {
     expect(guideLinks[0]?.getAttribute('rel')).toBe('noopener noreferrer');
   });
 
-  it('assembles exact CreatePlanRequestDto payload when toggling unknown risk radio and snapshot option', async () => {
+  it('assembles exact CreatePlanRequestDto payload when toggling unknown risk segmented control and snapshot option', async () => {
     const user = userEvent.setup();
     const onSubmitUpgrade = vi.fn();
 
@@ -253,12 +249,10 @@ describe('PreflightView', () => {
       </div>,
     );
 
-    // Initially: 1 co-upgrade (@xxxyz/dsh-mcp-manager) + 1 quarantine (dsh-legacy-theme-bridge).
     expect(
       screen.getByRole('button', { name: '安全升级（协同更新 1 个、临时隔离 1 个）' }),
     ).toBeTruthy();
 
-    // Switch unknown risk plugin to "临时隔离".
     const unknownGroup = screen.getByRole('group', {
       name: 'local-workflow-hooks 处理方式',
     });
@@ -268,12 +262,10 @@ describe('PreflightView', () => {
       await user.click(quarantineBtn);
     }
 
-    // CTA dynamically updates to 2 temporary quarantines.
     const submitBtn = screen.getByRole('button', {
       name: '安全升级（协同更新 1 个、临时隔离 2 个）',
     });
 
-    // Uncheck automatic snapshot shows warning; re-check before submitting.
     const snapCheckbox = screen.getByRole('checkbox', {
       name: /升级前自动创建回滚快照/,
     });
@@ -319,9 +311,139 @@ describe('PreflightView', () => {
     });
   });
 
-  it('blocks one-click safe upgrade with red host gate banner when hasHardHostBlocker is true', () => {
+  it('guards home-readonly plugins as fixed keep, disallows co-upgrade without candidate, and shows quarantined summary when 0 compatible', async () => {
+    const user = userEvent.setup();
+    const onSubmitUpgrade = vi.fn();
+
+    const edgeReport = createMockReport({
+      plugins: [
+        {
+          id: 'readonly-blocking',
+          packageName: 'dsh-home-readonly-legacy',
+          displayName: 'Home Readonly Legacy',
+          source: 'home-readonly',
+          currentVersion: '1.0.0',
+          enabled: true,
+          pinned: false,
+          quarantined: false,
+          fiberState: 'active',
+          risk: 'blocking',
+          reasons: ['位于全局只读层'],
+          evidenceBadges: [],
+          declaredDshRange: '<0.4.0',
+          staticHits: [],
+          warnings: {
+            hasNativeAddon: false,
+            hasDoubleMount: false,
+            shadowsCorePackages: [],
+            overridesPresetOrProjection: false,
+          },
+          communityMeta: {
+            catalogSource: 'awesome-dsh-plugin',
+            dshPluginAppUrl: 'https://dshplugin.app/plugins/dsh-home-readonly-legacy',
+          },
+          recommendedAction: 'quarantine',
+        },
+        {
+          id: 'missing-candidate',
+          packageName: 'dsh-missing-candidate',
+          displayName: 'Missing Candidate',
+          source: 'npm',
+          currentVersion: '1.0.0',
+          enabled: true,
+          pinned: false,
+          quarantined: false,
+          fiberState: 'active',
+          risk: 'co-upgrade-available',
+          reasons: ['元数据缺少候选版本'],
+          evidenceBadges: [],
+          declaredDshRange: '<0.4.0',
+          staticHits: [],
+          warnings: {
+            hasNativeAddon: false,
+            hasDoubleMount: false,
+            shadowsCorePackages: [],
+            overridesPresetOrProjection: false,
+          },
+          recommendedAction: 'co-upgrade',
+        },
+        {
+          id: 'already-quarantined',
+          packageName: 'dsh-prev-quarantined',
+          displayName: 'Prev Quarantined',
+          source: 'github',
+          currentVersion: '0.5.0',
+          enabled: false,
+          pinned: false,
+          quarantined: true,
+          fiberState: 'disabled',
+          risk: 'blocking',
+          reasons: ['已隔离'],
+          evidenceBadges: [],
+          declaredDshRange: '<0.4.0',
+          staticHits: [],
+          warnings: {
+            hasNativeAddon: false,
+            hasDoubleMount: false,
+            shadowsCorePackages: [],
+            overridesPresetOrProjection: false,
+          },
+          recommendedAction: 'quarantine',
+        },
+      ],
+      counts: {
+        total: 3,
+        blocking: 1,
+        coUpgradeAvailable: 1,
+        unknown: 0,
+        compatible: 0,
+        quarantined: 1,
+      },
+    });
+
+    render(
+      <div className="du-root">
+        <PreflightView report={edgeReport} onBack={vi.fn()} onSubmitUpgrade={onSubmitUpgrade} />
+      </div>,
+    );
+
+    // Home-readonly checkbox is disabled and unchecked.
+    const readonlyCheckbox = screen.getByRole('checkbox', {
+      name: '临时隔离 dsh-home-readonly-legacy',
+    }) as HTMLInputElement;
+    expect(readonlyCheckbox.disabled).toBe(true);
+    expect(readonlyCheckbox.checked).toBe(false);
+
+    // Blocking plugin with 0 staticHits still exposes its sanitized community link.
+    expect(screen.getByRole('link', { name: '在插件目录查看详情 ↗' }).getAttribute('href')).toBe(
+      'https://dshplugin.app/plugins/dsh-home-readonly-legacy',
+    );
+
+    // Missing coUpgradeCandidate checkbox is disabled and cannot produce a co-upgrade action.
+    const missingCandidateCheckbox = screen.getByRole('checkbox', {
+      name: '同步升级 dsh-missing-candidate',
+    }) as HTMLInputElement;
+    expect(missingCandidateCheckbox.disabled).toBe(true);
+    expect(missingCandidateCheckbox.checked).toBe(false);
+
+    // Quarantined plugin count is still surfaced even when compatible count is 0.
+    expect(screen.getByText(/另有 1 个已隔离插件在本次升级中保持原态/)).toBeTruthy();
+
+    await user.click(screen.getByRole('button', { name: '一键安全升级至 v0.4.0' }));
+    expect(onSubmitUpgrade).toHaveBeenCalledWith(
+      expect.objectContaining({
+        actions: [
+          expect.objectContaining({ packageName: 'dsh-home-readonly-legacy', action: 'keep' }),
+          expect.objectContaining({ packageName: 'dsh-missing-candidate', action: 'keep' }),
+        ],
+      }),
+    );
+  });
+
+  it('blocks one-click safe upgrade via defense-in-depth host gate blocker and disables back nav while submitting', () => {
     const blockedReport = createMockReport({
-      hasHardHostBlocker: true,
+      // Even if flag is false, severity='blocker' in hostGates must still block.
+      hasHardHostBlocker: false,
       hostGates: [
         {
           code: 'WINDOWS_WORKSPACE_IN_INSTALL_DIR',
@@ -344,7 +466,12 @@ describe('PreflightView', () => {
 
     render(
       <div className="du-root">
-        <PreflightView report={blockedReport} onBack={vi.fn()} onSubmitUpgrade={vi.fn()} />
+        <PreflightView
+          report={blockedReport}
+          isSubmitting={true}
+          onBack={vi.fn()}
+          onSubmitUpgrade={vi.fn()}
+        />
       </div>,
     );
 
@@ -353,8 +480,11 @@ describe('PreflightView', () => {
     expect(screen.getByText(/请先将工作区目录迁移至独立数据盘/)).toBeTruthy();
     expect(screen.getByText('已拦截一键升级：请先修复主机阻塞项')).toBeTruthy();
 
+    const backBtn = screen.getByRole('button', { name: '‹ 更新与插件管理' }) as HTMLButtonElement;
+    expect(backBtn.disabled).toBe(true);
+
     const submitBtn = screen.getByRole('button', {
-      name: '安全升级（协同更新 1 个、临时隔离 1 个）',
+      name: '正在生成并执行安全升级…',
     }) as HTMLButtonElement;
     expect(submitBtn.disabled).toBe(true);
   });

@@ -6,12 +6,14 @@ import type {
   UpgradeStepState,
   UpgradeStepStatus,
 } from '../../core/types.js';
-import type { UpdateHelperApiClient } from '../api.js';
+import { type UpdateHelperApiClient, isAbortLikeError, isValidExecutionState } from '../api.js';
 
 export interface UpgradeProgressViewProps {
   readonly executionState: UpgradeExecutionState;
   readonly api?: Pick<UpdateHelperApiClient, 'getExecutionState'>;
   readonly pollIntervalMs?: number;
+  readonly isRollbackBusy?: boolean;
+  readonly isIsolateBusy?: boolean;
   readonly onStateChange?: (nextState: UpgradeExecutionState) => void;
   readonly onBack: () => void;
   readonly onOpenSnapshots: () => void;
@@ -27,8 +29,12 @@ const CANONICAL_STEP_IDS: readonly UpgradeStepId[] = [
   'watchdog',
 ];
 
-function isPollingPhase(phase: UpgradeExecutionPhase): boolean {
-  return phase === 'prepared' || phase === 'running' || phase === 'awaiting-desktop-restart';
+/**
+ * High-frequency polling applies ONLY to active non-blocking execution phases.
+ * Electron Desktop handoff (`awaiting-desktop-restart`) uses explicit manual refresh.
+ */
+function isAutoPollingPhase(phase: UpgradeExecutionPhase): boolean {
+  return phase === 'prepared' || phase === 'running';
 }
 
 function formatVersion(version: string): string {
@@ -36,7 +42,7 @@ function formatVersion(version: string): string {
 }
 
 function formatDuration(durationMs?: number): string | null {
-  if (typeof durationMs !== 'number' || Number.isNaN(durationMs) || durationMs < 0) {
+  if (typeof durationMs !== 'number' || !Number.isFinite(durationMs) || durationMs < 0) {
     return null;
   }
   return `${(durationMs / 1000).toFixed(1)}s`;
@@ -94,7 +100,8 @@ function getStepGlyph(status: UpgradeStepStatus, index: number): string {
 
 function normalizeSteps(state: UpgradeExecutionState): readonly UpgradeStepState[] {
   const byId = new Map<UpgradeStepId, UpgradeStepState>();
-  for (const step of state.steps) {
+  const rawSteps = Array.isArray(state.steps) ? state.steps : [];
+  for (const step of rawSteps) {
     byId.set(step.id, step);
   }
   const isDesktop = state.track === 'electron-desktop';
@@ -115,6 +122,8 @@ export function UpgradeProgressView({
   executionState,
   api,
   pollIntervalMs = 1500,
+  isRollbackBusy = false,
+  isIsolateBusy = false,
   onStateChange,
   onBack,
   onOpenSnapshots,
@@ -124,53 +133,143 @@ export function UpgradeProgressView({
   const [state, setState] = React.useState<UpgradeExecutionState>(executionState);
   const [showDetailedLog, setShowDetailedLog] = React.useState(false);
   const [reconnecting, setReconnecting] = React.useState(false);
+  const [isManualChecking, setIsManualChecking] = React.useState(false);
+
+  const onStateChangeRef = React.useRef(onStateChange);
+  onStateChangeRef.current = onStateChange;
+  const pollSeqRef = React.useRef(0);
+  const manualControllerRef = React.useRef<AbortController | null>(null);
+  const mountedRef = React.useRef(true);
+
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      manualControllerRef.current?.abort();
+    };
+  }, []);
 
   React.useEffect(() => {
     setState(executionState);
   }, [executionState]);
 
   React.useEffect(() => {
-    if (!api || !isPollingPhase(state.phase)) {
+    if (!api || !isAutoPollingPhase(state.phase)) {
+      setReconnecting(false);
       return;
     }
 
     let cancelled = false;
+    let timeoutId: ReturnType<typeof globalThis.setTimeout> | null = null;
     let activeController: AbortController | null = null;
 
+    const scheduleNext = (): void => {
+      if (cancelled) {
+        return;
+      }
+      timeoutId = globalThis.setTimeout(() => {
+        void pollOnce();
+      }, pollIntervalMs);
+    };
+
     const pollOnce = async (): Promise<void> => {
-      activeController?.abort();
-      activeController = new AbortController();
+      if (cancelled) {
+        return;
+      }
+      const seq = pollSeqRef.current + 1;
+      pollSeqRef.current = seq;
+      const controller = new AbortController();
+      activeController = controller;
+      let shouldContinue = true;
+
       try {
-        const latest = await api.getExecutionState({ signal: activeController.signal });
-        if (cancelled) {
+        const latest = await api.getExecutionState({ signal: controller.signal });
+        if (cancelled || controller.signal.aborted || seq !== pollSeqRef.current) {
+          shouldContinue = false;
           return;
         }
         setReconnecting(false);
-        if (latest) {
+        if (isValidExecutionState(latest)) {
           setState(latest);
-          onStateChange?.(latest);
+          onStateChangeRef.current?.(latest);
+          if (!isAutoPollingPhase(latest.phase)) {
+            shouldContinue = false;
+          }
         }
-      } catch {
-        if (!cancelled) {
-          // During Web/CLI detached restart the host HTTP server transiently drops; keep polling.
-          setReconnecting(true);
+      } catch (error) {
+        if (
+          cancelled ||
+          controller.signal.aborted ||
+          seq !== pollSeqRef.current ||
+          isAbortLikeError(error)
+        ) {
+          shouldContinue = false;
+          return;
+        }
+        // During Web/CLI detached restart the host HTTP server transiently drops; keep polling.
+        setReconnecting(true);
+      } finally {
+        if (!cancelled && shouldContinue) {
+          scheduleNext();
         }
       }
     };
 
-    const timer = globalThis.setInterval(() => {
-      void pollOnce();
-    }, pollIntervalMs);
+    scheduleNext();
 
     return () => {
       cancelled = true;
-      globalThis.clearInterval(timer);
+      pollSeqRef.current += 1;
+      if (timeoutId !== null) {
+        globalThis.clearTimeout(timeoutId);
+      }
       activeController?.abort();
+      setReconnecting(false);
     };
-  }, [api, pollIntervalMs, state.phase, onStateChange]);
+  }, [api, pollIntervalMs, state.phase]);
+
+  const handleManualCheckState = async (): Promise<void> => {
+    if (!api || isManualChecking) {
+      return;
+    }
+    manualControllerRef.current?.abort();
+    const controller = new AbortController();
+    manualControllerRef.current = controller;
+    const seq = pollSeqRef.current + 1;
+    pollSeqRef.current = seq;
+    setIsManualChecking(true);
+
+    try {
+      const latest = await api.getExecutionState({ signal: controller.signal });
+      if (!mountedRef.current || controller.signal.aborted || seq !== pollSeqRef.current) {
+        return;
+      }
+      setReconnecting(false);
+      if (isValidExecutionState(latest)) {
+        setState(latest);
+        onStateChangeRef.current?.(latest);
+      }
+    } catch (error) {
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        seq !== pollSeqRef.current ||
+        isAbortLikeError(error)
+      ) {
+        return;
+      }
+      setReconnecting(true);
+    } finally {
+      if (mountedRef.current && seq === pollSeqRef.current) {
+        setIsManualChecking(false);
+      }
+    }
+  };
 
   const steps = React.useMemo(() => normalizeSteps(state), [state]);
-  const progress = Math.max(0, Math.min(100, Math.round(state.progressPercent)));
+  const progress = Number.isFinite(state.progressPercent)
+    ? Math.max(0, Math.min(100, Math.round(state.progressPercent)))
+    : 0;
 
   const currentStepIndex = React.useMemo(() => {
     if (state.currentStepId) {
@@ -215,6 +314,18 @@ export function UpgradeProgressView({
   const isFailed = state.phase === 'failed';
   const isRolledBack = state.phase === 'rolled-back';
   const failedPlugins = state.failedPlugins ?? [];
+  const hasSnapshotProtection =
+    typeof state.snapshotId === 'string' && state.snapshotId.trim().length > 0;
+
+  const breadcrumbText = isCommitted
+    ? '安全升级已完成'
+    : isRolledBack
+      ? '已自动回滚'
+      : isFailed
+        ? '安全升级异常'
+        : isDesktopHandoff
+          ? '等待 Desktop 更新器交接'
+          : '安全升级执行中';
 
   const titleText = isCommitted
     ? `已安全升级至 ${formatVersion(state.targetDshVersion)}`
@@ -241,13 +352,7 @@ export function UpgradeProgressView({
               ‹ 更新与插件管理
             </button>
             <span aria-hidden="true">/</span>
-            <span className="du-crumb-cur">
-              {isCommitted
-                ? '安全升级已完成'
-                : isDesktopHandoff
-                  ? '等待 Desktop 更新器交接'
-                  : '安全升级执行中'}
-            </span>
+            <span className="du-crumb-cur">{breadcrumbText}</span>
           </nav>
 
           <div className="du-page-head-row">
@@ -303,11 +408,24 @@ export function UpgradeProgressView({
               <span>
                 为保护 Electron 代码签名完整，本插件不会覆写 Desktop
                 应用二进制。请先关闭占用重启的长连接，再点击 DeepSeek Harness 官方更新弹窗安装{' '}
-                {formatVersion(state.targetDshVersion)}
-                ；新版首启后将自动读取 <code className="du-code">pending-plan.json</code>{' '}
-                续跑插件协同升级与健康自检。
+                {formatVersion(state.targetDshVersion)}；新版首启后将自动读取{' '}
+                <code className="du-code">pending-plan.json</code> 续跑插件协同升级与健康自检。
               </span>
             </div>
+            {api && (
+              <div className="du-status-acts">
+                <button
+                  type="button"
+                  className="du-btn du-btn--sm"
+                  disabled={isManualChecking}
+                  onClick={() => {
+                    void handleManualCheckState();
+                  }}
+                >
+                  {isManualChecking ? '检查中…' : '重新检查状态'}
+                </button>
+              </div>
+            )}
           </output>
         )}
 
@@ -330,7 +448,28 @@ export function UpgradeProgressView({
           </output>
         )}
 
-        {(isFailed || failedPlugins.length > 0) && (
+        {isRolledBack && (
+          <output className="du-banner du-banner--warn">
+            <div className="du-banner-body">
+              <span className="du-banner-title">
+                已自动回滚至 {formatVersion(state.fromDshVersion)}
+              </span>
+              <span>
+                {state.error
+                  ? `触发原因：${state.error}。`
+                  : '升级过程中检测到异常，系统已自动恢复至升级前快照。'}
+                对话记录与本地工作区文件未受任何影响。
+              </span>
+            </div>
+            <div className="du-status-acts">
+              <button type="button" className="du-btn du-btn--sm du-btn--primary" onClick={onBack}>
+                返回总览
+              </button>
+            </div>
+          </output>
+        )}
+
+        {!isRolledBack && (isFailed || failedPlugins.length > 0) && (
           <div className="du-banner du-banner--err" role="alert">
             <div className="du-banner-body">
               <span className="du-banner-title">首启健康自检或升级步骤检测到异常</span>
@@ -338,11 +477,18 @@ export function UpgradeProgressView({
               {failedPlugins.length > 0 && (
                 <div>
                   异常插件：
-                  {failedPlugins.map((pkg) => (
-                    <code key={pkg} className="du-code">
-                      {pkg}
-                    </code>
-                  ))}
+                  {(() => {
+                    const seen = new Map<string, number>();
+                    return failedPlugins.map((pkg) => {
+                      const count = (seen.get(pkg) ?? 0) + 1;
+                      seen.set(pkg, count);
+                      return (
+                        <code key={count === 1 ? pkg : `${pkg}#${count}`} className="du-code">
+                          {pkg}
+                        </code>
+                      );
+                    });
+                  })()}
                 </div>
               )}
             </div>
@@ -351,18 +497,20 @@ export function UpgradeProgressView({
                 <button
                   type="button"
                   className="du-btn du-btn--sm"
+                  disabled={isIsolateBusy || isRollbackBusy}
                   onClick={() => onIsolateFailedPlugins(failedPlugins)}
                 >
-                  仅隔离异常插件
+                  {isIsolateBusy ? '隔离中…' : '仅隔离异常插件'}
                 </button>
               )}
               {onRollback && (
                 <button
                   type="button"
                   className="du-btn du-btn--sm du-btn--danger"
+                  disabled={isRollbackBusy || isIsolateBusy}
                   onClick={() => onRollback(state.snapshotId)}
                 >
-                  一键回滚至 {formatVersion(state.fromDshVersion)}
+                  {isRollbackBusy ? '回滚中…' : `一键回滚至 ${formatVersion(state.fromDshVersion)}`}
                 </button>
               )}
             </div>
@@ -400,14 +548,18 @@ export function UpgradeProgressView({
         </section>
 
         <section className="du-status-card" aria-label="快照保护与日志操作">
-          <span className="du-chip du-chip--ok">
-            <span className="du-chip-dot" aria-hidden="true" />
-            已受快照保护
-          </span>
+          {hasSnapshotProtection ? (
+            <span className="du-chip du-chip--ok">
+              <span className="du-chip-dot" aria-hidden="true" />
+              已受快照保护
+            </span>
+          ) : (
+            <span className="du-chip du-chip--neutral">未创建回滚快照</span>
+          )}
           <span className="du-tdesc" style={{ flex: 1 }}>
-            {state.snapshotId ? `快照 ${state.snapshotId} · ` : ''}
-            即使重启失败或插件异常，也可随时通过快照一键回滚到 {formatVersion(state.fromDshVersion)}
-            ，不丢失任何会话。
+            {hasSnapshotProtection
+              ? `快照 ${state.snapshotId} · 即使重启失败或插件异常，也可随时通过快照一键回滚到 ${formatVersion(state.fromDshVersion)}，不丢失任何会话。`
+              : '本次升级未启用自动快照；您仍可在历史快照抽屉中查看或恢复既有快照。'}
           </span>
           <div className="du-status-acts">
             <button

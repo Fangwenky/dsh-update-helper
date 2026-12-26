@@ -1,6 +1,7 @@
 import { cleanup } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { API_ROUTES, DSH_SLOT_IDS, type DshHostContextLike } from '../../src/core/contracts.js';
+import type { SnapshotManifest, UpgradeExecutionState } from '../../src/core/types.js';
 import {
   DU_STYLES,
   DU_STYLE_ATTRIBUTE,
@@ -9,23 +10,32 @@ import {
   SettingsPanel,
   UpdateHelperApiError,
   apply,
+  clearPendingNavigationIntent,
+  consumePendingNavigationIntent,
   createApiClient,
+  defaultApiClient,
   dispatchOpenPreflightView,
+  inject,
   mountDuStyles,
+  registerHostSettingsOpener,
   toSafeHttpsUrl,
 } from '../../src/client/index.js';
 
 afterEach(() => {
   cleanup();
+  clearPendingNavigationIntent();
+  vi.restoreAllMocks();
   for (const el of document.head.querySelectorAll(`style[${DU_STYLE_ATTRIBUTE}]`)) {
     el.remove();
   }
 });
 
 describe('DSH dual slot registration & styles isolation', () => {
-  it('registers both settings.section (order 18) and tool.call.toolview slots and cleans up on dispose', () => {
+  it('registers both settings.section (order 18) and tool.call.toolview slots, cleans up idempotently, and clears pending intent', () => {
     const injected: Array<{ slotName: string; entry: Readonly<Record<string, unknown>> }> = [];
-    const disposeFirst = vi.fn();
+    const disposeFirst = vi.fn(() => {
+      throw new Error('slot dispose failure should not break remaining cleanups');
+    });
     const disposeSecond = vi.fn();
     const openSection = vi.fn();
 
@@ -40,6 +50,7 @@ describe('DSH dual slot registration & styles isolation', () => {
       },
     };
 
+    expect(inject).toEqual({ optional: ['slots'] });
     const dispose = apply(ctx);
 
     expect(injected).toHaveLength(2);
@@ -67,9 +78,65 @@ describe('DSH dual slot registration & styles isolation', () => {
     dispatchOpenPreflightView();
     expect(openSection).toHaveBeenCalledWith('dsh-update-helper');
 
+    // Dispose is idempotent, tolerates throwing disposables, and clears pending navigation intent.
+    dispose();
     dispose();
     expect(disposeFirst).toHaveBeenCalledTimes(1);
     expect(disposeSecond).toHaveBeenCalledTimes(1);
+    expect(consumePendingNavigationIntent()).toBeNull();
+  });
+
+  it('rolls back first slot registration when second slot injection throws and supports async ctx.inject fallback', () => {
+    const rollbackFirst = vi.fn();
+    const failingCtx: DshHostContextLike = {
+      inject: vi.fn(),
+      slots: {
+        inject(slotName) {
+          if (slotName === 'settings.section') {
+            return rollbackFirst;
+          }
+          throw new Error('toolview slot unavailable');
+        },
+      },
+    };
+
+    expect(() => apply(failingCtx)).toThrow('toolview slot unavailable');
+    expect(rollbackFirst).toHaveBeenCalledTimes(1);
+
+    // Async ctx.inject(['slots'], ...) fallback when ctx.slots is absent initially.
+    const asyncSlotsInject = vi.fn();
+    let capturedCallback: ((ctx: DshHostContextLike) => unknown) | undefined;
+    const asyncCtx: DshHostContextLike = {
+      inject(deps, cb) {
+        expect(deps).toEqual(['slots']);
+        capturedCallback = cb;
+      },
+    };
+
+    const disposeAsync = apply(asyncCtx);
+    expect(asyncSlotsInject).not.toHaveBeenCalled();
+    capturedCallback?.({
+      inject: vi.fn(),
+      slots: { inject: asyncSlotsInject },
+    });
+    expect(asyncSlotsInject).toHaveBeenCalledTimes(2);
+    disposeAsync();
+  });
+
+  it('prevents stale hot-reload cleanup from clobbering newer host settings opener', () => {
+    const openerOld = vi.fn();
+    const openerNew = vi.fn();
+
+    const cleanupOld = registerHostSettingsOpener(openerOld);
+    const cleanupNew = registerHostSettingsOpener(openerNew);
+
+    // Stale cleanup must NOT clear openerNew.
+    cleanupOld();
+    dispatchOpenPreflightView();
+    expect(openerNew).toHaveBeenCalledTimes(1);
+    expect(openerOld).not.toHaveBeenCalled();
+
+    cleanupNew();
   });
 
   it('mounts a single <style data-du-styles> idempotently and removes it when last consumer unmounts', () => {
@@ -81,16 +148,14 @@ describe('DSH dual slot registration & styles isolation', () => {
     expect(tags[0]?.textContent).toContain('.du-root');
     expect(tags[0]?.textContent).toContain('--dsw-alias-bg-base');
     expect(tags[0]?.textContent).toContain('prefers-reduced-motion: reduce');
+    expect(tags[0]?.textContent).toContain('[tabindex]:focus-visible');
 
-    // First unmount keeps the shared style tag alive for second consumer.
     unmountA();
     expect(document.head.querySelectorAll(`style[${DU_STYLE_ATTRIBUTE}]`)).toHaveLength(1);
 
-    // Calling unmountA again is a no-op (idempotent).
     unmountA();
     expect(document.head.querySelectorAll(`style[${DU_STYLE_ATTRIBUTE}]`)).toHaveLength(1);
 
-    // Final unmount cleans up the style tag.
     unmountB();
     expect(document.head.querySelectorAll(`style[${DU_STYLE_ATTRIBUTE}]`)).toHaveLength(0);
   });
@@ -122,7 +187,7 @@ describe('createApiClient & URL sanitizer', () => {
         return mockJsonResponse(null, 204);
       }
       if (url.startsWith(API_ROUTES.SNAPSHOTS) && init?.method === 'GET') {
-        return mockJsonResponse({ ok: true, data: [] });
+        return mockJsonResponse({ snapshots: [] });
       }
       return mockJsonResponse({ ok: true, data: { mocked: true } });
     }) as unknown as typeof fetch;
@@ -164,7 +229,60 @@ describe('createApiClient & URL sanitizer', () => {
     expect(calls[10]?.url).toBe(API_ROUTES.EXECUTION_STATE);
   });
 
-  it('normalizes structured ApiErrorResponse and network failures into UpdateHelperApiError', async () => {
+  it('unwraps Lane C { executionState } and { snapshots } response envelopes alongside bare payloads', async () => {
+    const sampleExec: UpgradeExecutionState = {
+      executionId: 'exec-1',
+      planId: 'plan-1',
+      track: 'cli-detached',
+      profile: 'web',
+      fromDshVersion: '0.3.2',
+      targetDshVersion: '0.4.0',
+      phase: 'running',
+      progressPercent: 50,
+      steps: [],
+      startedAt: '2026-12-26T04:00:00.000Z',
+      updatedAt: '2026-12-26T04:00:10.000Z',
+    };
+
+    const sampleSnapshot: SnapshotManifest = {
+      snapshotId: 'snap-1',
+      createdAt: '2026-12-26T04:00:00.000Z',
+      trigger: 'manual',
+      profile: 'web',
+      dshVersion: '0.3.2',
+      distribution: 'npm-global',
+      nodeVersion: '22.15.0',
+      pluginCount: 2,
+      enabledPlugins: ['demo'],
+      files: [],
+      totalSizeBytes: 1024,
+    };
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(mockJsonResponse({ executionState: sampleExec }))
+      .mockResolvedValueOnce(mockJsonResponse({ executionState: null }))
+      .mockResolvedValueOnce(mockJsonResponse(sampleExec))
+      .mockResolvedValueOnce(mockJsonResponse({ snapshots: [sampleSnapshot] }))
+      .mockResolvedValueOnce(mockJsonResponse([sampleSnapshot])) as unknown as typeof fetch;
+
+    const api = createApiClient({ fetchImpl: fetchMock });
+
+    expect(await api.getExecutionState()).toEqual(sampleExec);
+    expect(await api.getExecutionState()).toBeNull();
+    expect(await api.getExecutionState()).toEqual(sampleExec);
+    expect(await api.listSnapshots()).toEqual([sampleSnapshot]);
+    expect(await api.listSnapshots()).toEqual([sampleSnapshot]);
+  });
+
+  it('normalizes ApiErrorResponse, response.text() AbortError, empty 200 body, and dynamically reads globalThis.fetch', async () => {
+    const abortErr = new DOMException('Body stream aborted', 'AbortError');
+    const brokenBodyResponse = {
+      ok: true,
+      status: 200,
+      text: vi.fn().mockRejectedValueOnce(abortErr),
+    } as unknown as Response;
+
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(
@@ -180,6 +298,8 @@ describe('createApiClient & URL sanitizer', () => {
           409,
         ),
       )
+      .mockResolvedValueOnce(brokenBodyResponse)
+      .mockResolvedValueOnce(new Response('', { status: 200 }))
       .mockRejectedValueOnce(new Error('Failed to fetch')) as unknown as typeof fetch;
 
     const api = createApiClient({ fetchImpl: fetchMock });
@@ -191,7 +311,26 @@ describe('createApiClient & URL sanitizer', () => {
       status: 409,
     });
 
+    await expect(api.getStatus()).rejects.toMatchObject({
+      name: 'UpdateHelperApiError',
+      code: 'ABORTED',
+      status: 200,
+    });
+
+    await expect(api.getStatus()).rejects.toMatchObject({
+      name: 'UpdateHelperApiError',
+      code: 'INVALID_JSON',
+      status: 200,
+    });
+
     await expect(api.getStatus()).rejects.toBeInstanceOf(UpdateHelperApiError);
+
+    // defaultApiClient resolves globalThis.fetch dynamically at request time.
+    const spyFetch = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(mockJsonResponse({ snapshots: [] }));
+    expect(await defaultApiClient.listSnapshots()).toEqual([]);
+    expect(spyFetch).toHaveBeenCalledTimes(1);
   });
 
   it('sanitizes external URLs to allow only clean https:// links', () => {

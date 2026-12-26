@@ -74,7 +74,7 @@ function createWebExecutionState(
 }
 
 describe('UpgradeProgressView', () => {
-  it('polls /execution-state in Web detached mode, tolerates restart disconnect, and transitions to committed', async () => {
+  it('polls serially via setTimeout, tolerates slow/disconnected polls without aborting in-flight requests, and stops on committed', async () => {
     vi.useFakeTimers();
 
     const committedState = createWebExecutionState({
@@ -87,10 +87,16 @@ describe('UpgradeProgressView', () => {
       })),
     });
 
+    let resolveSlowPoll: ((val: UpgradeExecutionState) => void) | undefined;
     const getExecutionState = vi
       .fn()
       .mockRejectedValueOnce(new Error('Connection reset during restart'))
-      .mockResolvedValueOnce(committedState);
+      .mockImplementationOnce(
+        () =>
+          new Promise<UpgradeExecutionState>((resolve) => {
+            resolveSlowPoll = resolve;
+          }),
+      );
 
     const onStateChange = vi.fn();
 
@@ -111,34 +117,42 @@ describe('UpgradeProgressView', () => {
     expect(screen.getByText('Web / CLI 脱离守护轨')).toBeTruthy();
     expect(screen.getByText(/verify sha512 integrity OK/)).toBeTruthy();
 
-    // First poll fails transiently (detached restart): shows reconnecting notice, does not crash.
+    // First poll fails transiently -> shows reconnecting banner.
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1000);
     });
     expect(screen.getByText('脱离守护进程正在重启宿主服务…')).toBeTruthy();
 
-    // Second poll succeeds with committed state.
+    // Second poll starts after 1000ms and stays pending for 3500ms -> serial setTimeout MUST NOT overlap a 3rd poll.
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(1000);
+      await vi.advanceTimersByTimeAsync(3500);
+    });
+    expect(getExecutionState).toHaveBeenCalledTimes(2);
+
+    // Resolve slow poll with committed state -> clears reconnecting and stops polling.
+    await act(async () => {
+      resolveSlowPoll?.(committedState);
+      await Promise.resolve();
     });
     expect(screen.getByText('已安全升级至 v0.4.0')).toBeTruthy();
-    expect(screen.getByText(/所有活跃插件运行正常/)).toBeTruthy();
+    expect(screen.queryByText('脱离守护进程正在重启宿主服务…')).toBeNull();
     expect(onStateChange).toHaveBeenCalledWith(committedState);
 
-    // Polling stops once terminal phase is reached.
     await act(async () => {
       await vi.advanceTimersByTimeAsync(3000);
     });
     expect(getExecutionState).toHaveBeenCalledTimes(2);
   });
 
-  it('renders Electron Desktop official updater handoff instructions and expandable detailed logs', async () => {
-    const user = userEvent.setup();
+  it('does NOT auto-poll during Electron Desktop handoff and provides manual recheck button', async () => {
+    vi.useFakeTimers();
+
     const desktopState = createWebExecutionState({
       track: 'electron-desktop',
       profile: 'desktop',
       phase: 'awaiting-desktop-restart',
-      progressPercent: 60,
+      progressPercent: Number.NaN,
+      snapshotId: undefined,
       currentStepId: 'host-upgrade',
       steps: [
         { id: 'snapshot', title: '创建配置与版本快照', status: 'completed', durationMs: 300 },
@@ -160,10 +174,14 @@ describe('UpgradeProgressView', () => {
       ],
     });
 
+    const getExecutionState = vi.fn().mockResolvedValue(desktopState);
+
     render(
       <div className="du-root">
         <UpgradeProgressView
           executionState={desktopState}
+          api={{ getExecutionState }}
+          pollIntervalMs={1000}
           onBack={vi.fn()}
           onOpenSnapshots={vi.fn()}
         />
@@ -173,6 +191,23 @@ describe('UpgradeProgressView', () => {
     expect(screen.getByText('Desktop 官方交接轨')).toBeTruthy();
     expect(screen.getByText(/请移交官方签名更新器/)).toBeTruthy();
     expect(screen.getAllByText(/pending-plan\.json/).length).toBeGreaterThanOrEqual(1);
+    // NaN progressPercent is safely clamped to 0%.
+    expect(screen.getByText('第 4 / 5 步 · 0%')).toBeTruthy();
+    // Missing snapshotId shows neutral badge instead of "已受快照保护".
+    expect(screen.queryByText('已受快照保护')).toBeNull();
+    expect(screen.getByText('未创建回滚快照')).toBeTruthy();
+
+    // Advance timers: ZERO background polls during awaiting-desktop-restart.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(getExecutionState).not.toHaveBeenCalled();
+
+    // Clicking manual "重新检查状态" triggers one check.
+    vi.useRealTimers();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: '重新检查状态' }));
+    expect(getExecutionState).toHaveBeenCalledTimes(1);
 
     // Toggle detailed logs.
     await user.click(screen.getByRole('button', { name: '查看详细日志' }));
@@ -181,7 +216,7 @@ describe('UpgradeProgressView', () => {
     );
   });
 
-  it('offers isolate-failed-plugins and one-click rollback controls when watchdog detects failure', async () => {
+  it('guards failure actions against double-click and renders dedicated rolled-back banner without rollback button', async () => {
     const user = userEvent.setup();
     const onRollback = vi.fn();
     const onIsolateFailedPlugins = vi.fn();
@@ -193,7 +228,7 @@ describe('UpgradeProgressView', () => {
       error: 'dsh-broken-plugin 首启挂载超时',
     });
 
-    render(
+    const { rerender } = render(
       <div className="du-root">
         <UpgradeProgressView
           executionState={failedState}
@@ -210,6 +245,44 @@ describe('UpgradeProgressView', () => {
 
     await user.click(screen.getByRole('button', { name: '一键回滚至 v0.3.2' }));
     expect(onRollback).toHaveBeenCalledWith('snap-20261226-0442');
+
+    // Busy flags disable both recovery buttons.
+    rerender(
+      <div className="du-root">
+        <UpgradeProgressView
+          executionState={failedState}
+          isRollbackBusy={true}
+          onBack={vi.fn()}
+          onOpenSnapshots={vi.fn()}
+          onRollback={onRollback}
+          onIsolateFailedPlugins={onIsolateFailedPlugins}
+        />
+      </div>,
+    );
+    expect((screen.getByRole('button', { name: '回滚中…' }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    expect(
+      (screen.getByRole('button', { name: '仅隔离异常插件' }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    // Rolled-back phase renders dedicated banner & hides rollback button.
+    rerender(
+      <div className="du-root">
+        <UpgradeProgressView
+          executionState={createWebExecutionState({
+            phase: 'rolled-back',
+            progressPercent: 100,
+            error: '首启健康自检失败，已自动回滚',
+          })}
+          onBack={vi.fn()}
+          onOpenSnapshots={vi.fn()}
+          onRollback={onRollback}
+        />
+      </div>,
+    );
+    expect(screen.getByText('已自动回滚至 v0.3.2')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /一键回滚/ })).toBeNull();
   });
 });
 
@@ -252,14 +325,19 @@ describe('SnapshotDrawer', () => {
     },
   ];
 
-  it('supports quarantined recovery, manifest inspection, two-step rollback confirmation, and Escape close', async () => {
+  it('supports quarantined recovery, manifest inspection, Escape precedence (confirm -> drawer), focus restore, and shared mutation lock', async () => {
     const user = userEvent.setup();
     const onClose = vi.fn();
     const onCreateSnapshot = vi.fn();
     const onRollback = vi.fn();
     const onRestoreQuarantined = vi.fn();
 
-    render(
+    const triggerBtn = document.createElement('button');
+    triggerBtn.textContent = 'open trigger';
+    document.body.appendChild(triggerBtn);
+    triggerBtn.focus();
+
+    const { rerender } = render(
       <div className="du-root">
         <SnapshotDrawer
           open={true}
@@ -274,14 +352,21 @@ describe('SnapshotDrawer', () => {
       </div>,
     );
 
-    // Safety commitment text is always visible.
+    const dialogEl = screen.getByRole('dialog', { name: '快照回滚与隔离恢复' });
+    expect(dialogEl.getAttribute('aria-modal')).toBe('true');
+    expect(document.activeElement).not.toBe(triggerBtn);
+    expect(dialogEl.contains(document.activeElement)).toBe(true);
+
+    // Scrim button is excluded from Tab order.
+    const scrimBtn = screen.getByRole('button', { name: '关闭快照抽屉' });
+    expect(scrimBtn.getAttribute('tabindex')).toBe('-1');
+
     expect(
       screen.getByText(
         '回滚仅恢复 DSH 版本、插件版本与启停配置，绝不修改对话记录与本地工作区文件。',
       ),
     ).toBeTruthy();
 
-    // Quarantined recovery: upgrade and restore.
     expect(screen.getByText('1 个已有适配新版')).toBeTruthy();
     await user.click(screen.getByRole('button', { name: '保持隔离' }));
     expect(screen.getByRole('button', { name: '已保持隔离' })).toBeTruthy();
@@ -292,24 +377,85 @@ describe('SnapshotDrawer', () => {
       upgradeBeforeRestore: true,
     });
 
-    // Manual snapshot button.
     await user.click(screen.getByRole('button', { name: '+ 手动快照' }));
     expect(onCreateSnapshot).toHaveBeenCalledTimes(1);
 
-    // Expand manifest files.
     await user.click(screen.getByRole('button', { name: '清单' }));
     expect(screen.getByText('profile-package.json')).toBeTruthy();
 
-    // Two-step rollback confirmation.
+    // Open two-step rollback confirmation; first Escape closes confirm box ONLY (not drawer!).
     await user.click(screen.getByRole('button', { name: '回滚到此快照' }));
-    expect(onRollback).not.toHaveBeenCalled();
+    expect(screen.getByRole('alertdialog', { name: '确认回滚快照' })).toBeTruthy();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('alertdialog', { name: '确认回滚快照' })).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
 
+    // Open confirm box again and confirm rollback.
+    await user.click(screen.getByRole('button', { name: '回滚到此快照' }));
     const confirmDialog = screen.getByRole('alertdialog', { name: '确认回滚快照' });
     await user.click(within(confirmDialog).getByRole('button', { name: '确认回滚' }));
     expect(onRollback).toHaveBeenCalledWith('snap-20261226-0442');
 
-    // Escape closes drawer.
+    // While busySnapshotId is set, confirmation shows "回滚中…" and locks all other mutation actions.
+    rerender(
+      <div className="du-root">
+        <SnapshotDrawer
+          open={true}
+          snapshots={snapshots}
+          quarantined={quarantined}
+          activeSnapshotId="snap-20261226-0442"
+          busySnapshotId="snap-20261226-0442"
+          onClose={onClose}
+          onCreateSnapshot={onCreateSnapshot}
+          onRollback={onRollback}
+          onRestoreQuarantined={onRestoreQuarantined}
+        />
+      </div>,
+    );
+    expect((screen.getByRole('button', { name: '回滚中…' }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    expect((screen.getByRole('button', { name: '+ 手动快照' }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    expect(
+      (screen.getByRole('button', { name: '升级并恢复启用' }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    // Clear busySnapshotId -> confirm dialog auto-closes; Escape now closes drawer.
+    rerender(
+      <div className="du-root">
+        <SnapshotDrawer
+          open={true}
+          snapshots={snapshots}
+          quarantined={quarantined}
+          activeSnapshotId="snap-20261226-0442"
+          busySnapshotId={null}
+          onClose={onClose}
+          onCreateSnapshot={onCreateSnapshot}
+          onRollback={onRollback}
+          onRestoreQuarantined={onRestoreQuarantined}
+        />
+      </div>,
+    );
     await user.keyboard('{Escape}');
     expect(onClose).toHaveBeenCalledTimes(1);
+
+    // Closing restores focus back to original trigger button.
+    rerender(
+      <div className="du-root">
+        <SnapshotDrawer
+          open={false}
+          snapshots={snapshots}
+          quarantined={quarantined}
+          onClose={onClose}
+          onCreateSnapshot={onCreateSnapshot}
+          onRollback={onRollback}
+          onRestoreQuarantined={onRestoreQuarantined}
+        />
+      </div>,
+    );
+    expect(document.activeElement).toBe(triggerBtn);
+    triggerBtn.remove();
   });
 });
