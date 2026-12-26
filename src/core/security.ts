@@ -2,33 +2,30 @@ import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import semver from 'semver';
+import { SecurityValidationError } from './validators.js';
 
-const NPM_PACKAGE_NAME_RE = /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
-const GITHUB_PLUGIN_SPEC_RE =
-  /^github:([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9._-]{1,100})(?:#([A-Za-z0-9._/-]{1,120}))?$/;
-const SAFE_IDENTIFIER_RE = /^[a-zA-Z0-9._-]{1,80}$/;
-// biome-ignore lint/suspicious/noControlCharactersInRegex: intentional check to reject ASCII control chars in URLs and identifiers
-const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
+export {
+  CONTROL_CHARS_RE,
+  SecurityValidationError,
+  type SecurityValidationErrorCode,
+  sanitizeHttpsUrl,
+  validateGitHubPluginSpec,
+  validateNpmPackageName,
+  validateSafeIdentifier,
+  validateSemverVersion,
+} from './validators.js';
 
 const TRANSIENT_RENAME_ERROR_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 const ATOMIC_RENAME_BACKOFF_MS = [25, 75, 150] as const;
-
-export class SecurityValidationError extends Error {
-  readonly code: string;
-
-  constructor(code: string, message: string) {
-    super(message);
-    this.name = 'SecurityValidationError';
-    this.code = code;
-  }
-}
+const MAX_SYMLINK_HOPS = 40;
+const WINDOWS_BATCH_EXTENSION_RE = /\.(?:cmd|bat)$/i;
 
 export interface SafeExecFileOptions {
   readonly cwd?: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly timeoutMs?: number;
   readonly maxBufferBytes?: number;
+  readonly signal?: AbortSignal;
 }
 
 export interface SafeExecFileResult {
@@ -44,138 +41,31 @@ export interface AtomicWriteOptions {
 }
 
 /**
- * Validates an npm package name (scoped or unscoped) against a strict allowlist.
- * Rejects uppercase, whitespace, control characters, path traversal (`..`), and shell metacharacters.
+ * Normalizes a filesystem path for containment comparisons.
+ * On Windows, strips extended-length prefixes (`\\?\UNC\server\share` -> `\\server\share`,
+ * `\\?\C:\...` -> `C:\...`) and lowercases for case-insensitive comparison.
  */
-export function validateNpmPackageName(name: string): string {
-  if (typeof name !== 'string' || name.length === 0 || name.length > 214) {
-    throw new SecurityValidationError(
-      'INVALID_NPM_PACKAGE_NAME',
-      'Package name must be a non-empty string up to 214 characters.',
-    );
+export function normalizePathForComparison(
+  filePath: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (platform !== 'win32') {
+    return filePath;
   }
-  if (name !== name.trim() || CONTROL_CHARS_RE.test(name)) {
-    throw new SecurityValidationError(
-      'INVALID_NPM_PACKAGE_NAME',
-      `Package name contains forbidden whitespace or control characters: ${JSON.stringify(name)}`,
-    );
+  let normalized = filePath;
+  if (/^\\\\\?\\UNC\\/i.test(normalized)) {
+    normalized = `\\\\${normalized.slice(8)}`;
+  } else if (normalized.startsWith('\\\\?\\')) {
+    normalized = normalized.slice(4);
   }
-  if (name.includes('..') || !NPM_PACKAGE_NAME_RE.test(name)) {
-    throw new SecurityValidationError(
-      'INVALID_NPM_PACKAGE_NAME',
-      `Invalid npm package name: ${JSON.stringify(name)}`,
-    );
-  }
-  return name;
-}
-
-/**
- * Strictly validates an exact SemVer version string (rejecting leading `v`, whitespace, or loose syntax).
- */
-export function validateSemverVersion(version: string): string {
-  if (typeof version !== 'string' || version.length === 0 || version.length > 128) {
-    throw new SecurityValidationError(
-      'INVALID_SEMVER_VERSION',
-      'SemVer version must be a non-empty string up to 128 characters.',
-    );
-  }
-  if (version !== version.trim() || CONTROL_CHARS_RE.test(version)) {
-    throw new SecurityValidationError(
-      'INVALID_SEMVER_VERSION',
-      `SemVer version contains forbidden whitespace or control characters: ${JSON.stringify(version)}`,
-    );
-  }
-  const normalized = semver.valid(version);
-  if (!normalized || normalized !== version) {
-    throw new SecurityValidationError(
-      'INVALID_SEMVER_VERSION',
-      `Invalid strict SemVer version: ${JSON.stringify(version)}`,
-    );
-  }
-  return version;
-}
-
-/**
- * Strictly validates a GitHub plugin specifier (`github:owner/repo` or `github:owner/repo#ref`).
- */
-export function validateGitHubPluginSpec(spec: string): string {
-  if (typeof spec !== 'string' || spec.length === 0 || spec.length > 256) {
-    throw new SecurityValidationError(
-      'INVALID_GITHUB_SPEC',
-      'GitHub plugin spec must be a non-empty string up to 256 characters.',
-    );
-  }
-  if (spec !== spec.trim() || CONTROL_CHARS_RE.test(spec) || spec.includes('..')) {
-    throw new SecurityValidationError(
-      'INVALID_GITHUB_SPEC',
-      `Invalid GitHub plugin spec: ${JSON.stringify(spec)}`,
-    );
-  }
-  const match = GITHUB_PLUGIN_SPEC_RE.exec(spec);
-  if (!match) {
-    throw new SecurityValidationError(
-      'INVALID_GITHUB_SPEC',
-      `GitHub plugin spec does not match github:owner/repo(#ref)?: ${JSON.stringify(spec)}`,
-    );
-  }
-  const repo = match[2] ?? '';
-  const ref = match[3];
-  if (repo === '.' || repo === '..') {
-    throw new SecurityValidationError(
-      'INVALID_GITHUB_SPEC',
-      `Invalid GitHub repository name in spec: ${JSON.stringify(spec)}`,
-    );
-  }
-  if (
-    ref !== undefined &&
-    (ref.startsWith('-') ||
-      ref.startsWith('/') ||
-      ref.endsWith('/') ||
-      ref.includes('//') ||
-      ref === '.' ||
-      ref.includes('..'))
-  ) {
-    throw new SecurityValidationError(
-      'INVALID_GITHUB_SPEC',
-      `Invalid GitHub ref in spec: ${JSON.stringify(spec)}`,
-    );
-  }
-  return spec;
-}
-
-/**
- * Validates safe single-segment identifiers such as profile names, snapshot IDs, and plan IDs.
- */
-export function validateSafeIdentifier(id: string, label = 'identifier'): string {
-  if (typeof id !== 'string' || id.length === 0 || id.length > 80) {
-    throw new SecurityValidationError(
-      'INVALID_IDENTIFIER',
-      `Invalid ${label}: must be 1-80 characters.`,
-    );
-  }
-  if (
-    CONTROL_CHARS_RE.test(id) ||
-    !SAFE_IDENTIFIER_RE.test(id) ||
-    id === '.' ||
-    id === '..' ||
-    id.includes('..') ||
-    id.startsWith('.')
-  ) {
-    throw new SecurityValidationError(
-      'INVALID_IDENTIFIER',
-      `Invalid ${label}: ${JSON.stringify(id)}`,
-    );
-  }
-  return id;
-}
-
-function normalizeForComparison(filePath: string): string {
-  return process.platform === 'win32' ? filePath.toLowerCase() : filePath;
+  return normalized.toLowerCase();
 }
 
 function isPathContained(rootDir: string, candidatePath: string): boolean {
-  const normRoot = normalizeForComparison(path.resolve(rootDir));
-  const normCandidate = normalizeForComparison(path.resolve(candidatePath));
+  const normRoot = normalizePathForComparison(path.resolve(normalizePathForComparison(rootDir)));
+  const normCandidate = normalizePathForComparison(
+    path.resolve(normalizePathForComparison(candidatePath)),
+  );
   const rel = path.relative(normRoot, normCandidate);
   if (rel === '') {
     return true;
@@ -186,7 +76,19 @@ function isPathContained(rootDir: string, candidatePath: string): boolean {
   return true;
 }
 
-function resolveRealpathWithMissingTail(targetPath: string): string {
+function isMissingPathError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
+function resolveRealpathWithMissingTail(targetPath: string, hops = 0): string {
+  if (hops > MAX_SYMLINK_HOPS) {
+    throw new SecurityValidationError(
+      'SYMLINK_OUTSIDE_ROOT',
+      `Exceeded maximum symlink resolution depth (${MAX_SYMLINK_HOPS}) while resolving: ${targetPath}`,
+    );
+  }
+
   const resolved = path.resolve(targetPath);
   const missingSegments: string[] = [];
   let cursor = resolved;
@@ -197,7 +99,49 @@ function resolveRealpathWithMissingTail(targetPath: string): string {
       return missingSegments.length > 0
         ? path.join(realAncestor, ...missingSegments.reverse())
         : realAncestor;
-    } catch {
+    } catch (error) {
+      if (!isMissingPathError(error)) {
+        const code = (error as NodeJS.ErrnoException | null)?.code ?? 'UNKNOWN';
+        throw new SecurityValidationError(
+          'SYMLINK_OUTSIDE_ROOT',
+          `Failed to safely resolve realpath for ${cursor} (${code}).`,
+        );
+      }
+
+      let lstat: fs.Stats | null = null;
+      try {
+        lstat = fs.lstatSync(cursor);
+      } catch (lstatError) {
+        if (!isMissingPathError(lstatError)) {
+          const code = (lstatError as NodeJS.ErrnoException | null)?.code ?? 'UNKNOWN';
+          throw new SecurityValidationError(
+            'SYMLINK_OUTSIDE_ROOT',
+            `Failed to inspect path entry ${cursor} (${code}).`,
+          );
+        }
+      }
+
+      if (lstat?.isSymbolicLink()) {
+        let rawLinkTarget: string;
+        try {
+          rawLinkTarget = fs.readlinkSync(cursor);
+        } catch (readlinkError) {
+          const code = (readlinkError as NodeJS.ErrnoException | null)?.code ?? 'UNKNOWN';
+          throw new SecurityValidationError(
+            'SYMLINK_OUTSIDE_ROOT',
+            `Failed to read symlink target for ${cursor} (${code}).`,
+          );
+        }
+
+        const parentReal = resolveRealpathWithMissingTail(path.dirname(cursor), hops + 1);
+        const resolvedLinkTarget = path.resolve(parentReal, rawLinkTarget);
+        const nextTarget =
+          missingSegments.length > 0
+            ? path.join(resolvedLinkTarget, ...missingSegments.reverse())
+            : resolvedLinkTarget;
+        return resolveRealpathWithMissingTail(nextTarget, hops + 1);
+      }
+
       const parent = path.dirname(cursor);
       if (parent === cursor) {
         // Reached filesystem root without finding an existing ancestor.
@@ -210,8 +154,9 @@ function resolveRealpathWithMissingTail(targetPath: string): string {
 }
 
 /**
- * Dual path-containment guard (lexical `path.resolve` + `fs.realpathSync` ancestor walk)
- * that blocks `../` traversal, sibling prefix collisions, cross-drive escapes, and symlink escapes.
+ * Dual path-containment guard (lexical `path.resolve` + `fs.realpathSync` ancestor walk with
+ * dangling/circular symlink resolution) that blocks `../` traversal, sibling prefix collisions,
+ * cross-drive escapes, circular symlinks (`ELOOP`), and dangling or live symlink escapes.
  */
 export function assertPathWithinRoot(rootDir: string, targetPath: string): string {
   if (
@@ -260,49 +205,6 @@ export function assertPathWithinRoot(rootDir: string, targetPath: string): strin
 }
 
 /**
- * Sanitizes external links: permits ONLY `https://` URLs with no embedded credentials or control chars.
- */
-export function sanitizeHttpsUrl(rawUrl: string): string {
-  if (typeof rawUrl !== 'string' || rawUrl.length === 0) {
-    throw new SecurityValidationError('INVALID_HTTPS_URL', 'URL must be a non-empty string.');
-  }
-  if (rawUrl !== rawUrl.trim() || CONTROL_CHARS_RE.test(rawUrl)) {
-    throw new SecurityValidationError(
-      'INVALID_HTTPS_URL',
-      `URL contains forbidden whitespace or control characters: ${JSON.stringify(rawUrl)}`,
-    );
-  }
-
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    throw new SecurityValidationError(
-      'INVALID_HTTPS_URL',
-      `Malformed URL: ${JSON.stringify(rawUrl)}`,
-    );
-  }
-
-  if (parsed.protocol !== 'https:') {
-    throw new SecurityValidationError(
-      'INVALID_HTTPS_URL',
-      `Only https:// URLs are permitted, received protocol: ${parsed.protocol}`,
-    );
-  }
-  if (parsed.username !== '' || parsed.password !== '') {
-    throw new SecurityValidationError(
-      'INVALID_HTTPS_URL',
-      'URLs with embedded credentials are not permitted.',
-    );
-  }
-  if (!parsed.hostname) {
-    throw new SecurityValidationError('INVALID_HTTPS_URL', 'URL must include a hostname.');
-  }
-
-  return parsed.toString();
-}
-
-/**
  * Executes a binary strictly via `execFile` with array arguments, `shell: false`, and `windowsHide: true`.
  */
 export function safeExecFile(
@@ -310,11 +212,20 @@ export function safeExecFile(
   args: readonly string[],
   options: SafeExecFileOptions = {},
 ): Promise<SafeExecFileResult> {
-  if (typeof bin !== 'string' || bin.length === 0 || bin.includes('\0')) {
+  const trimmedBin = typeof bin === 'string' ? bin.trim() : '';
+  if (typeof bin !== 'string' || trimmedBin.length === 0 || bin.includes('\0')) {
     return Promise.reject(
       new SecurityValidationError(
         'INVALID_EXECUTABLE',
         'Executable path must be a non-empty string without null bytes.',
+      ),
+    );
+  }
+  if (WINDOWS_BATCH_EXTENSION_RE.test(trimmedBin)) {
+    return Promise.reject(
+      new SecurityValidationError(
+        'INVALID_EXECUTABLE',
+        `Refusing to execute batch shim ${JSON.stringify(bin)} with shell: false; invoke the JavaScript entrypoint directly via process.execPath instead.`,
       ),
     );
   }
@@ -328,6 +239,32 @@ export function safeExecFile(
       );
     }
   }
+  if (
+    options.timeoutMs !== undefined &&
+    (typeof options.timeoutMs !== 'number' ||
+      !Number.isFinite(options.timeoutMs) ||
+      options.timeoutMs <= 0)
+  ) {
+    return Promise.reject(
+      new SecurityValidationError(
+        'INVALID_EXEC_OPTION',
+        `timeoutMs must be a finite positive number, received: ${String(options.timeoutMs)}`,
+      ),
+    );
+  }
+  if (
+    options.maxBufferBytes !== undefined &&
+    (typeof options.maxBufferBytes !== 'number' ||
+      !Number.isFinite(options.maxBufferBytes) ||
+      options.maxBufferBytes <= 0)
+  ) {
+    return Promise.reject(
+      new SecurityValidationError(
+        'INVALID_EXEC_OPTION',
+        `maxBufferBytes must be a finite positive number, received: ${String(options.maxBufferBytes)}`,
+      ),
+    );
+  }
 
   return new Promise<SafeExecFileResult>((resolve, reject) => {
     execFile(
@@ -338,6 +275,7 @@ export function safeExecFile(
         env: options.env,
         timeout: options.timeoutMs ?? 60_000,
         maxBuffer: options.maxBufferBytes ?? 4 * 1024 * 1024,
+        signal: options.signal,
         encoding: 'utf8',
         shell: false,
         windowsHide: true,
@@ -347,8 +285,17 @@ export function safeExecFile(
           resolve({ stdout: stdout ?? '', stderr: stderr ?? '', exitCode: 0 });
           return;
         }
-        const execError = error as NodeJS.ErrnoException & { code?: number | string };
-        if (typeof execError.code === 'number') {
+        const execError = error as NodeJS.ErrnoException & {
+          code?: number | string;
+          killed?: boolean;
+          signal?: NodeJS.Signals | null;
+        };
+        if (
+          !execError.killed &&
+          !execError.signal &&
+          !options.signal?.aborted &&
+          typeof execError.code === 'number'
+        ) {
           resolve({
             stdout: stdout ?? '',
             stderr: stderr ?? '',
@@ -386,8 +333,9 @@ async function renameWithWindowsRetry(tempPath: string, targetPath: string): Pro
 }
 
 /**
- * Atomically writes a file by writing to a same-directory temp file, calling `fsync()`,
- * and renaming into place (with bounded retries for transient Windows EPERM/EBUSY locks).
+ * Atomically writes a file by writing to a same-directory temp file, enforcing permissions via fd
+ * (`fchmod`), calling `fsync()`, and renaming into place (with bounded retries for transient
+ * Windows EPERM/EBUSY locks).
  */
 export async function atomicWriteFile(
   targetPath: string,
@@ -422,13 +370,12 @@ export async function atomicWriteFile(
     } else {
       await handle.writeFile(content);
     }
+    if (process.platform !== 'win32') {
+      await handle.chmod(fileMode);
+    }
     await handle.sync();
     await handle.close();
     handle = null;
-
-    if (process.platform !== 'win32') {
-      await fs.promises.chmod(tempPath, fileMode);
-    }
 
     await renameWithWindowsRetry(tempPath, resolvedTarget);
   } catch (error) {

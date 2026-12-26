@@ -424,6 +424,7 @@ export interface BreakingRule {
   readonly crossVersion: boolean;
   readonly targetKind: BreakingRuleTargetKind;
   readonly fileGlobs: readonly string[];
+  readonly manifestSections?: readonly string[];
   readonly patterns: readonly BreakingRulePattern[];
   readonly description: string;
   readonly remediation: string;

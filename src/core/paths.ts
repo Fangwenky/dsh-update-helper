@@ -1,6 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
-import { assertPathWithinRoot, validateSafeIdentifier } from './security.js';
+import { assertPathWithinRoot } from './security.js';
+import { CONTROL_CHARS_RE, SecurityValidationError, validateSafeIdentifier } from './validators.js';
 
 export const DSH_HOME_DIR_NAME = '.dsh' as const;
 export const UPDATE_HELPER_DIR_NAME = 'update-helper' as const;
@@ -38,10 +39,35 @@ export interface ProfileControlFilePaths {
 
 /**
  * Resolves `DSH_HOME` honoring explicit override > `process.env.DSH_HOME` > `~/.dsh`.
+ * Rejects paths containing null bytes or ASCII control characters (`[\x00-\x1f\x7f]`).
  */
 export function resolveDshHomeDir(override?: string, env: NodeJS.ProcessEnv = process.env): string {
-  const raw =
-    override?.trim() || env.DSH_HOME?.trim() || path.join(os.homedir(), DSH_HOME_DIR_NAME);
+  if (override !== undefined && CONTROL_CHARS_RE.test(override)) {
+    throw new SecurityValidationError(
+      'INVALID_DSH_HOME',
+      `DSH_HOME override contains forbidden control characters: ${JSON.stringify(override)}`,
+    );
+  }
+  const trimmedOverride = override?.trim();
+  let raw: string;
+  if (trimmedOverride) {
+    raw = trimmedOverride;
+  } else {
+    if (env.DSH_HOME !== undefined && CONTROL_CHARS_RE.test(env.DSH_HOME)) {
+      throw new SecurityValidationError(
+        'INVALID_DSH_HOME',
+        `DSH_HOME environment variable contains forbidden control characters: ${JSON.stringify(env.DSH_HOME)}`,
+      );
+    }
+    const trimmedEnv = env.DSH_HOME?.trim();
+    raw = trimmedEnv || path.join(os.homedir(), DSH_HOME_DIR_NAME);
+  }
+  if (CONTROL_CHARS_RE.test(raw)) {
+    throw new SecurityValidationError(
+      'INVALID_DSH_HOME',
+      `Resolved DSH_HOME path contains forbidden control characters: ${JSON.stringify(raw)}`,
+    );
+  }
   return path.resolve(raw);
 }
 

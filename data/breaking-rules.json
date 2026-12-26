@@ -157,6 +157,7 @@
       "crossVersion": true,
       "targetKind": "package-manifest",
       "fileGlobs": ["package.json"],
+      "manifestSections": ["dependencies", "optionalDependencies", "bundledDependencies"],
       "patterns": [
         {
           "regex": "\"@deepseek-ai/(?:dsh|dsh-storage-domain|dsh-agent|dsh-core|cordis|dsh-host-[^\"]+|dsh-client-[^\"]+)\"\\s*:",
