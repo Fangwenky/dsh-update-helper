@@ -1,19 +1,25 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { CLI_EXIT_CODES } from '../core/types.js';
+import type { CliExitCode } from '../core/types.js';
+import { type CliDependencies, runCli } from './commands.js';
+
+export { type CliDependencies, type CliOutputStream, type CliStreams, runCli } from './commands.js';
+export * from './formatters.js';
+export * from './rescueScripts.js';
 
 /**
- * Stage 0 placeholder CLI entrypoint.
- * Stage 1 Lane C replaces this with the full offline rescue & upgrade CLI.
+ * Main CLI entrypoint supporting dependency injection (wired by Stage 2 bootstrap) and tests.
  */
-export function main(argv: readonly string[] = process.argv.slice(2)): number {
-  if (argv.includes('--version') || argv.includes('-v')) {
-    process.stdout.write('dsh-update-helper 0.1.0\n');
-    return CLI_EXIT_CODES.OK;
-  }
-  process.stdout.write('dsh-update-helper CLI (Stage 0 contract freeze placeholder)\n');
-  return CLI_EXIT_CODES.OK;
+export async function main(
+  argv: readonly string[] = process.argv.slice(2),
+  deps: CliDependencies = {},
+): Promise<CliExitCode> {
+  const cliBinPath = deps.cliBinPath ?? fileURLToPath(import.meta.url);
+  return await runCli(argv, {
+    ...deps,
+    cliBinPath,
+  });
 }
 
 /**
@@ -45,5 +51,7 @@ export function isDirectCliExecution(
 }
 
 if (isDirectCliExecution()) {
-  process.exitCode = main();
+  void main().then((exitCode) => {
+    process.exitCode = exitCode;
+  });
 }
