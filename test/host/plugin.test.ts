@@ -223,4 +223,71 @@ describe('Cordis Host plugin (soft dependencies, cross-version compat & teardown
       vi.useRealTimers();
     }
   });
+
+  it('resolves waitForStartupTasks() immediately on early dispose without hanging (P1-9)', async () => {
+    vi.useFakeTimers();
+    try {
+      const { preflight, tx } = createMinimalServices(null);
+      const { ctx } = createMockHostContext();
+
+      const handle = apply(ctx, {
+        services: { preflight, tx },
+        resumeCheckDelayMs: 60_000,
+      });
+
+      const waitPromise = handle.waitForStartupTasks();
+      handle.dispose();
+      // Must resolve immediately without advancing timers
+      await expect(waitPromise).resolves.toBeUndefined();
+      expect(tx.checkPendingDesktopPlan).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('disposes routes and tools when scopedCtx fires dispose on Cordis hot-reload and merges services in createUpdateHelperPlugin (P1-10, P2-4)', () => {
+    const scopedDisposers: Array<() => void> = [];
+    const disposedRoutes: string[] = [];
+    const { preflight, tx } = createMinimalServices(null);
+
+    const webserver = {
+      registerRoute(route: DshWebRouteDefinition) {
+        return () => disposedRoutes.push(`${route.method} ${route.path}`);
+      },
+    };
+
+    const scopedCtx: DshHostContextLike = {
+      webserver,
+      inject: vi.fn(),
+      on: vi.fn((event: string, listener: (...args: unknown[]) => unknown) => {
+        if (event === 'dispose') {
+          scopedDisposers.push(() => listener());
+        }
+        return () => undefined;
+      }),
+    };
+
+    const rootCtx: DshHostContextLike = {
+      inject: vi.fn((deps: readonly string[], cb: (c: DshHostContextLike) => unknown) => {
+        if (deps.includes('webserver')) {
+          return cb(scopedCtx);
+        }
+        return () => undefined;
+      }),
+      on: vi.fn(),
+    };
+
+    // Also verify createUpdateHelperPlugin shallowly merges default + override services
+    const bound = createUpdateHelperPlugin({ services: { preflight } });
+    const handle = bound.apply(rootCtx, { services: { tx } });
+    expect(handle.degraded).toBe(false);
+
+    // Hot-reload disposes scopedCtx -> routes must be torn down immediately
+    expect(scopedDisposers.length).toBeGreaterThan(0);
+    for (const fn of scopedDisposers) {
+      fn();
+    }
+    expect(disposedRoutes).toHaveLength(11);
+    handle.dispose();
+  });
 });

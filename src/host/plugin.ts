@@ -97,7 +97,7 @@ export function resolveOptionalHostAdapters(ctx: DshHostContextLike): {
  * - Uses v0.2/v0.3/v0.4-safe `EventOptions` objects for all event subscriptions.
  * - Gracefully degrades to read-only hints if `PreflightService` / `TransactionService` are absent.
  * - Automatically resumes `pending-plan.json` on Desktop first boot when detected.
- * - Cleans up all routes, model tools, event listeners, and timers on unload.
+ * - Cleans up all routes, model tools, event listeners, and timers on unload (including scoped hot-reload).
  */
 export function apply(
   ctx: DshHostContextLike,
@@ -107,7 +107,7 @@ export function apply(
     typeof ctx.logger === 'function' ? ctx.logger(name) : undefined;
   const runtimeState = createHostRuntimeState();
   const disposables: unknown[] = [];
-  const timers = new Set<ReturnType<typeof setTimeout>>();
+  const timers = new Map<ReturnType<typeof setTimeout>, () => void>();
   const startupPromises: Promise<void>[] = [];
 
   const preflight = config.services?.preflight;
@@ -129,7 +129,39 @@ export function apply(
     disposables.push(handle as DshDisposable);
   };
 
-  const mountWebserver = (webserver: DshWebServerLike | undefined): (() => void) | undefined => {
+  const attachScopedDispose = (
+    scopedCtx: DshHostContextLike | undefined,
+    teardown: () => void,
+  ): (() => void) => {
+    let offScoped: unknown;
+    let done = false;
+    const wrapped = (): void => {
+      if (done) {
+        return;
+      }
+      done = true;
+      if (offScoped !== undefined && offScoped !== null) {
+        const handle = offScoped;
+        offScoped = undefined;
+        try {
+          invokeDisposable(handle);
+        } catch {
+          // Ignore scoped listener cleanup error.
+        }
+      }
+      teardown();
+    };
+
+    if (scopedCtx && typeof scopedCtx.on === 'function' && scopedCtx !== ctx) {
+      offScoped = scopedCtx.on('dispose', wrapped, DEFAULT_EVENT_OPTIONS);
+    }
+    return wrapped;
+  };
+
+  const mountWebserver = (
+    webserver: DshWebServerLike | undefined,
+    scopedCtx?: DshHostContextLike,
+  ): (() => void) | undefined => {
     if (!webserver || disposed || httpApiDispose) {
       return undefined;
     }
@@ -140,14 +172,20 @@ export function apply(
       logger,
       allowedOrigins: config.allowedOrigins,
     });
-    httpApiDispose = () => {
-      httpApiDispose = null;
+    const release = attachScopedDispose(scopedCtx, () => {
+      if (httpApiDispose === release) {
+        httpApiDispose = null;
+      }
       teardown();
-    };
-    return httpApiDispose;
+    });
+    httpApiDispose = release;
+    return release;
   };
 
-  const mountTools = (tools: DshToolsServiceLike | undefined): (() => void) | undefined => {
+  const mountTools = (
+    tools: DshToolsServiceLike | undefined,
+    scopedCtx?: DshHostContextLike,
+  ): (() => void) | undefined => {
     if (!tools || disposed || modelToolsDispose) {
       return undefined;
     }
@@ -158,11 +196,14 @@ export function apply(
       logger,
       approvalHook: config.approvalHook,
     });
-    modelToolsDispose = () => {
-      modelToolsDispose = null;
+    const release = attachScopedDispose(scopedCtx, () => {
+      if (modelToolsDispose === release) {
+        modelToolsDispose = null;
+      }
       teardown();
-    };
-    return modelToolsDispose;
+    });
+    modelToolsDispose = release;
+    return release;
   };
 
   if (degraded) {
@@ -177,7 +218,7 @@ export function apply(
       const server =
         probeHostService<DshWebServerLike>(scopedCtx, 'webserver') ??
         probeHostService<DshWebServerLike>(ctx, 'webserver');
-      return mountWebserver(server);
+      return mountWebserver(server, scopedCtx);
     });
     trackDisposable(injectWebHandle);
   }
@@ -194,7 +235,7 @@ export function apply(
       const toolsService =
         probeHostService<DshToolsServiceLike>(scopedCtx, 'tools') ??
         probeHostService<DshToolsServiceLike>(ctx, 'tools');
-      return mountTools(toolsService);
+      return mountTools(toolsService, scopedCtx);
     });
     trackDisposable(injectToolsHandle);
   }
@@ -248,12 +289,20 @@ export function apply(
     const delayMs = config.resumeCheckDelayMs ?? 0;
     if (delayMs > 0) {
       const deferred = new Promise<void>((resolve) => {
+        let settled = false;
+        const finish = (): void => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          resolve();
+        };
         const timer = setTimeout(() => {
           timers.delete(timer);
-          void runDesktopResumeCheck().finally(resolve);
+          void runDesktopResumeCheck().finally(finish);
         }, delayMs);
         timer.unref?.();
-        timers.add(timer);
+        timers.set(timer, finish);
       });
       startupPromises.push(deferred);
     } else {
@@ -267,8 +316,9 @@ export function apply(
     }
     disposed = true;
 
-    for (const timer of timers) {
+    for (const [timer, resolveTimer] of timers.entries()) {
       clearTimeout(timer);
+      resolveTimer();
     }
     timers.clear();
 
@@ -331,10 +381,17 @@ export function createUpdateHelperPlugin(defaultConfig: DshUpdateHelperPluginCon
     name,
     inject,
     apply(ctx: DshHostContextLike, overrideConfig?: DshUpdateHelperPluginConfig) {
+      const mergedServices =
+        defaultConfig.services || overrideConfig?.services
+          ? {
+              ...defaultConfig.services,
+              ...overrideConfig?.services,
+            }
+          : undefined;
       return apply(ctx, {
         ...defaultConfig,
         ...overrideConfig,
-        services: overrideConfig?.services ?? defaultConfig.services,
+        services: mergedServices,
       });
     },
   };

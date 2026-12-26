@@ -529,4 +529,164 @@ describe('CLI commands & all 6 exit codes (0/1/2/3/4/5)', () => {
       CLI_EXIT_CODES.RUNTIME_ERROR,
     );
   });
+
+  it('rejects malformed, oversized, directory, or unregistered --plan files (P1-11)', async () => {
+    const { preflight, tx, plan } = createFixture();
+    const dir = createTempDir();
+
+    // 1. Directory path as --plan -> exit 1
+    const capDir = createCaptureStreams();
+    expect(await runCli(['apply', '--plan', dir], { preflight, tx, streams: capDir.streams })).toBe(
+      CLI_EXIT_CODES.RUNTIME_ERROR,
+    );
+
+    // 2. Oversized plan file (> 1 MiB) -> exit 1
+    const bigFile = path.join(dir, 'huge-plan.json');
+    fs.writeFileSync(bigFile, ' '.repeat(1024 * 1024 + 10), 'utf8');
+    const capBig = createCaptureStreams();
+    expect(
+      await runCli(['apply', '--plan', bigFile], { preflight, tx, streams: capBig.streams }),
+    ).toBe(CLI_EXIT_CODES.RUNTIME_ERROR);
+
+    // 3. Incomplete UpgradePlan JSON -> exit 1
+    const incompleteFile = path.join(dir, 'bad-plan.json');
+    fs.writeFileSync(incompleteFile, JSON.stringify({ planId: 'plan-cli-01' }), 'utf8');
+    const capBad = createCaptureStreams();
+    expect(
+      await runCli(['apply', '--plan', incompleteFile], { preflight, tx, streams: capBad.streams }),
+    ).toBe(CLI_EXIT_CODES.RUNTIME_ERROR);
+
+    // 4. Valid schema file whose planId is NOT found in tx.loadPlan -> exit 1
+    const unregisteredFile = path.join(dir, 'unregistered-plan.json');
+    fs.writeFileSync(
+      unregisteredFile,
+      JSON.stringify({ ...plan, planId: 'plan-not-in-store' }),
+      'utf8',
+    );
+    const capUnreg = createCaptureStreams();
+    expect(
+      await runCli(['apply', '--plan', unregisteredFile], {
+        preflight,
+        tx,
+        streams: capUnreg.streams,
+      }),
+    ).toBe(CLI_EXIT_CODES.RUNTIME_ERROR);
+    expect(tx.applyPlan).not.toHaveBeenCalled();
+  });
+
+  it('returns exit 1 on non-terminal apply phases and does NOT skip auto-rollback on pnpm-lock.yaml or mid-upgrade npm timeout (P1-12, P1-13)', async () => {
+    const { preflight, tx, committedState } = createFixture();
+
+    // Non-terminal phase (`running`) must return 1, NEVER 0
+    vi.mocked(tx.applyPlan).mockResolvedValueOnce({
+      ...committedState,
+      phase: 'running',
+      progressPercent: 50,
+    });
+    const capRunning = createCaptureStreams();
+    expect(
+      await runCli(['apply', '--plan', 'plan-cli-01'], {
+        preflight,
+        tx,
+        streams: capRunning.streams,
+      }),
+    ).toBe(CLI_EXIT_CODES.RUNTIME_ERROR);
+
+    // Mid-upgrade npm timeout mentioning pnpm-lock.yaml must trigger auto-rollback (exit 4), NOT exit 3!
+    vi.mocked(tx.applyPlan).mockResolvedValueOnce({
+      ...committedState,
+      phase: 'failed',
+      currentStepId: 'co-upgrade',
+      steps: [
+        { id: 'snapshot', title: 'Snapshot', status: 'completed' },
+        {
+          id: 'co-upgrade',
+          title: 'Co-upgrade',
+          status: 'failed',
+          error: 'pnpm-lock.yaml timed out',
+        },
+      ],
+      error: 'Failed updating pnpm-lock.yaml: network timed out',
+    });
+    const capNpm = createCaptureStreams();
+    expect(
+      await runCli(['apply', '--plan', 'plan-cli-01', '--auto-rollback'], {
+        preflight,
+        tx,
+        streams: capNpm.streams,
+      }),
+    ).toBe(CLI_EXIT_CODES.UPGRADE_FAILED_ROLLED_BACK);
+    expect(tx.rollback).toHaveBeenCalledOnce();
+  });
+
+  it('strips ANSI escapes in CLI output, aligns rollback exit-code guidance, marks JSON exit 5 manualRecoveryRequired, rejects flag-eating, and unifies -v/--version (P2-5, P2-6)', async () => {
+    const { preflight, tx, compatibleReport, committedState, rollbackOk } = createFixture();
+
+    // ANSI escape sequence in plugin reason must be stripped from human output
+    const firstPlugin = compatibleReport.plugins[0];
+    if (!firstPlugin) {
+      throw new Error('Expected fixture plugin');
+    }
+    vi.mocked(preflight.runPreflight).mockResolvedValueOnce({
+      ...compatibleReport,
+      plugins: [
+        {
+          ...firstPlugin,
+          reasons: ['\u001b[31mSPOOFED RED\u001b[0m\u001b]0;evil-title\u0007'],
+        },
+      ],
+    });
+    const capAnsi = createCaptureStreams();
+    await runCli(['check'], { preflight, tx, streams: capAnsi.streams });
+    expect(capAnsi.getStdout()).not.toContain('\u001b');
+    expect(capAnsi.getStdout()).toContain('SPOOFED RED');
+
+    // Failed rollback command shows Exit Code 1 (not Exit Code 5)
+    vi.mocked(tx.rollback).mockResolvedValueOnce({
+      ...rollbackOk,
+      success: false,
+      error: 'Corrupt manifest',
+    });
+    const capRbFail = createCaptureStreams();
+    expect(
+      await runCli(['rollback', 'snap-cli-01'], { preflight, tx, streams: capRbFail.streams }),
+    ).toBe(CLI_EXIT_CODES.RUNTIME_ERROR);
+    expect(capRbFail.getStderr()).toContain('Exit Code 1');
+    expect(capRbFail.getStderr()).not.toContain('Exit Code 5');
+
+    // JSON exit 5 when rollbackAlreadyFailed includes manualRecoveryRequired: true
+    vi.mocked(tx.applyPlan).mockResolvedValueOnce({
+      ...committedState,
+      phase: 'failed',
+      error: 'Upgrade failed and rollback failed with I/O error',
+    });
+    const capJson5 = createCaptureStreams();
+    expect(
+      await runCli(['apply', '--plan', 'plan-cli-01', '--json'], {
+        preflight,
+        tx,
+        streams: capJson5.streams,
+      }),
+    ).toBe(CLI_EXIT_CODES.UPGRADE_FAILED_ROLLBACK_FAILED);
+    expect(JSON.parse(capJson5.getStdout()).manualRecoveryRequired).toBe(true);
+
+    // Missing value followed immediately by another --flag must NOT eat the flag
+    const capEat = createCaptureStreams();
+    expect(
+      await runCli(['plan', '--target', '--json'], { preflight, tx, streams: capEat.streams }),
+    ).toBe(CLI_EXIT_CODES.RUNTIME_ERROR);
+
+    // Subcommand -v and --version work uniformly
+    const capV = createCaptureStreams();
+    expect(await runCli(['check', '-v'], { preflight, tx, streams: capV.streams })).toBe(
+      CLI_EXIT_CODES.OK,
+    );
+    expect(capV.getStdout()).toContain('dsh-update-helper 0.1.0');
+
+    const capVersion = createCaptureStreams();
+    expect(
+      await runCli(['check', '--version'], { preflight, tx, streams: capVersion.streams }),
+    ).toBe(CLI_EXIT_CODES.OK);
+    expect(capVersion.getStdout()).toContain('dsh-update-helper 0.1.0');
+  });
 });

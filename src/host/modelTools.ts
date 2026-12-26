@@ -18,7 +18,6 @@ import type {
 import {
   CONTROL_CHARS_RE,
   SecurityValidationError,
-  sanitizeHttpsUrl,
   validateNpmPackageName,
   validateSafeIdentifier,
   validateSemverVersion,
@@ -27,10 +26,12 @@ import {
   type HostRuntimeState,
   buildUpgradeTargetInfo,
   createHostRuntimeState,
+  safeOptionalHttpsUrl,
   sanitizeErrorMessage,
 } from './httpApi.js';
 
 const VALID_CHANNELS = new Set<DshReleaseChannel>(['latest', 'next', 'alpha', 'nightly', 'custom']);
+const LOCK_ERROR_CODES = new Set(['LOCK_CONFLICT', 'LOCK_HELD', 'ELOCKED', 'CONCURRENT_OPERATION']);
 const MAX_NOTE_LENGTH = 500;
 
 export interface ToolApprovalRequest {
@@ -114,6 +115,16 @@ export interface RollbackDiffSummary {
   readonly pluginsToDisable?: readonly string[];
 }
 
+class ToolInputError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = 'ToolInputError';
+    this.code = code;
+  }
+}
+
 function asRecord(input: unknown): Record<string, unknown> {
   if (input && typeof input === 'object' && !Array.isArray(input)) {
     return input as Record<string, unknown>;
@@ -149,7 +160,7 @@ function parseOptionalBoolean(value: unknown, field: string): boolean | undefine
     return undefined;
   }
   if (typeof value !== 'boolean') {
-    throw new Error(`${field} must be a boolean.`);
+    throw new ToolInputError('INVALID_REQUEST', `${field} must be a boolean.`);
   }
   return value;
 }
@@ -159,7 +170,10 @@ function parseOptionalChannel(value: unknown): DshReleaseChannel | undefined {
     return undefined;
   }
   if (typeof value !== 'string' || !VALID_CHANNELS.has(value as DshReleaseChannel)) {
-    throw new Error('channel must be one of: latest, next, alpha, nightly, custom.');
+    throw new ToolInputError(
+      'INVALID_REQUEST',
+      'channel must be one of: latest, next, alpha, nightly, custom.',
+    );
   }
   return value as DshReleaseChannel;
 }
@@ -169,40 +183,131 @@ function parseOptionalNote(value: unknown): string | undefined {
     return undefined;
   }
   if (typeof value !== 'string' || value.length > MAX_NOTE_LENGTH || CONTROL_CHARS_RE.test(value)) {
-    throw new Error(
+    throw new ToolInputError(
+      'INVALID_REQUEST',
       `note must be a string up to ${MAX_NOTE_LENGTH} characters without control characters.`,
     );
   }
   return value;
 }
 
-function safeOptionalHttpsUrl(rawUrl: string | undefined): string | undefined {
-  if (!rawUrl) {
-    return undefined;
-  }
-  try {
-    return sanitizeHttpsUrl(rawUrl);
-  } catch {
-    return undefined;
-  }
-}
-
 /**
  * Resolves explicit user approval strictly from the host tool execution context or host approval
  * hook — NEVER trusting AI-supplied tool arguments alone.
+ * Explicit `context.approved === false` always takes precedence; hook errors fail closed.
  */
 async function checkExplicitApproval(
   context: { readonly approved?: boolean; readonly [key: string]: unknown } | undefined,
   approvalHook: ToolApprovalHook | undefined,
   request: ToolApprovalRequest,
+  logger?: DshLoggerLike,
 ): Promise<boolean> {
+  if (context?.approved === false) {
+    return false;
+  }
   if (context?.approved === true) {
     return true;
   }
   if (approvalHook) {
-    return (await approvalHook(request)) === true;
+    try {
+      return (await approvalHook(request)) === true;
+    } catch (error) {
+      logger?.warn(
+        '[dsh-update-helper/modelTools] Approval hook threw; failing closed:',
+        error instanceof Error ? error.message : String(error),
+      );
+      return false;
+    }
   }
   return false;
+}
+
+/**
+ * Wraps every Model Tool `execute` handler so exceptions are converted into structured,
+ * sanitized payloads with zero stack traces or host path leakage.
+ */
+function wrapToolExecute(
+  options: {
+    readonly isWriteTool: boolean;
+    readonly toolName: string;
+    readonly logger?: DshLoggerLike;
+  },
+  fn: DshModelToolDefinition['execute'],
+): DshModelToolDefinition['execute'] {
+  return async (rawInput, context) => {
+    try {
+      return await fn(rawInput, context);
+    } catch (error) {
+      let code = 'INTERNAL_ERROR';
+      let message = 'An unexpected internal error occurred.';
+
+      if (error instanceof SecurityValidationError || error instanceof ToolInputError) {
+        code = error.code;
+        message = sanitizeErrorMessage(error.message);
+      } else {
+        const errObj = error as { readonly code?: unknown; readonly message?: unknown } | null;
+        const rawCode = typeof errObj?.code === 'string' ? errObj.code.toUpperCase() : '';
+        const rawMsg = typeof errObj?.message === 'string' ? errObj.message : String(error);
+
+        if (LOCK_ERROR_CODES.has(rawCode)) {
+          code = 'LOCK_CONFLICT';
+          message = 'Another update-helper operation is currently in progress.';
+        } else {
+          options.logger?.error(
+            `[dsh-update-helper/modelTools] Unhandled error in ${options.toolName}:`,
+            rawCode || 'INTERNAL_ERROR',
+            rawMsg,
+          );
+        }
+      }
+
+      if (options.isWriteTool) {
+        return {
+          executed: false,
+          ok: false,
+          code,
+          message,
+        };
+      }
+      if (options.toolName === MODEL_TOOL_NAMES.EXPLAIN_ISSUE) {
+        return {
+          ok: false,
+          found: false,
+          code,
+          message,
+        };
+      }
+      return {
+        ok: false,
+        code,
+        message,
+      };
+    }
+  };
+}
+
+function sanitizeSnapshotForToolOutput(snapshot: SnapshotManifest): Record<string, unknown> {
+  return {
+    snapshotId: snapshot.snapshotId,
+    createdAt: snapshot.createdAt,
+    trigger: snapshot.trigger,
+    profile: snapshot.profile,
+    dshVersion: snapshot.dshVersion,
+    ...(snapshot.targetDshVersion !== undefined
+      ? { targetDshVersion: snapshot.targetDshVersion }
+      : {}),
+    distribution: snapshot.distribution,
+    nodeVersion: snapshot.nodeVersion,
+    pluginCount: snapshot.pluginCount,
+    enabledPlugins: snapshot.enabledPlugins,
+    files: snapshot.files.map((file) => ({
+      relativePath: file.relativePath,
+      sha256: file.sha256,
+      sizeBytes: file.sizeBytes,
+    })),
+    totalSizeBytes: snapshot.totalSizeBytes,
+    ...(snapshot.note !== undefined ? { note: snapshot.note } : {}),
+  };
 }
 
 function buildPreflightToolPayload(report: PreflightReport): PreflightToolCardPayload {
@@ -357,101 +462,104 @@ export function createModelTools(deps: ModelToolsDependencies): readonly DshMode
       },
       additionalProperties: false,
     },
-    execute: async (rawInput) => {
-      const input = asRecord(rawInput);
-      const profile = parseOptionalProfile(input.profile);
+    execute: wrapToolExecute(
+      { isWriteTool: false, toolName: MODEL_TOOL_NAMES.STATUS, logger: deps.logger },
+      async (rawInput) => {
+        const input = asRecord(rawInput);
+        const profile = parseOptionalProfile(input.profile);
 
-      if (!deps.preflight || !deps.tx) {
+        if (!deps.preflight || !deps.tx) {
+          return {
+            degraded: true,
+            readOnly: true,
+            code: 'SERVICE_UNAVAILABLE',
+            message:
+              'dsh-update-helper is running in read-only degraded mode because PreflightService or TransactionService is not injected.',
+          };
+        }
+
+        const [env, preferences, quarantined, snapshots, executionState, pendingDesktopPlan] =
+          await Promise.all([
+            deps.preflight.detectEnvironment(profile ? { profile } : undefined),
+            deps.tx.getPreferences(),
+            deps.tx.listQuarantined(profile ? { profile } : undefined),
+            deps.tx.listSnapshots(profile ? { profile } : undefined),
+            deps.tx.getExecutionState(),
+            deps.tx.checkPendingDesktopPlan(),
+          ]);
+
+        const releaseInfo = await deps.preflight.getLatestReleaseInfo({
+          channel: preferences.preferredChannel ?? env.dshChannel,
+        });
+
+        const latestReport = state.getLatestReport(env.activeProfile);
+        const latestSnapshot = snapshots[0] ?? null;
+
         return {
-          degraded: true,
-          readOnly: true,
-          code: 'SERVICE_UNAVAILABLE',
-          message:
-            'dsh-update-helper is running in read-only degraded mode because PreflightService or TransactionService is not injected.',
-        };
-      }
-
-      const [env, preferences, quarantined, snapshots, executionState, pendingDesktopPlan] =
-        await Promise.all([
-          deps.preflight.detectEnvironment(profile ? { profile } : undefined),
-          deps.tx.getPreferences(),
-          deps.tx.listQuarantined(profile ? { profile } : undefined),
-          deps.tx.listSnapshots(profile ? { profile } : undefined),
-          deps.tx.getExecutionState(),
-          deps.tx.checkPendingDesktopPlan(),
-        ]);
-
-      const releaseInfo = await deps.preflight.getLatestReleaseInfo({
-        channel: preferences.preferredChannel ?? env.dshChannel,
-      });
-
-      const latestReport = state.getLatestReport(env.activeProfile);
-      const latestSnapshot = snapshots[0] ?? null;
-
-      return {
-        degraded: false,
-        env: {
-          platform: env.platform,
-          arch: env.arch,
-          distribution: env.distribution,
-          dshVersion: env.dshVersion,
-          dshChannel: env.dshChannel,
-          activeProfile: env.activeProfile,
-          availableProfiles: env.availableProfiles,
-          nodeVersion: env.nodeRuntime.version,
-          canSelfUpgradeHostBinary: env.canSelfUpgradeHostBinary,
-        },
-        target: buildUpgradeTargetInfo(env.dshVersion, releaseInfo),
-        pluginSummary: latestReport
-          ? {
-              ...latestReport.counts,
-              pinned: preferences.pinnedPlugins.length,
-              reportId: latestReport.reportId,
-              checkedAt: latestReport.generatedAt,
-            }
-          : {
-              total: null,
-              blocking: null,
-              coUpgradeAvailable: null,
-              unknown: null,
-              compatible: null,
-              quarantined: quarantined.length,
-              pinned: preferences.pinnedPlugins.length,
-              reportId: null,
-              checkedAt: null,
-            },
-        quarantined: quarantined.map((item) => ({
-          packageName: item.packageName,
-          displayName: item.displayName,
-          previousVersion: item.previousVersion,
-          reason: item.reason,
-          targetDshVersion: item.targetDshVersion,
-          quarantinedAt: item.quarantinedAt,
-        })),
-        snapshots: {
-          count: snapshots.length,
-          latest: latestSnapshot
+          degraded: false,
+          env: {
+            platform: env.platform,
+            arch: env.arch,
+            distribution: env.distribution,
+            dshVersion: env.dshVersion,
+            dshChannel: env.dshChannel,
+            activeProfile: env.activeProfile,
+            availableProfiles: env.availableProfiles,
+            nodeVersion: env.nodeRuntime.version,
+            canSelfUpgradeHostBinary: env.canSelfUpgradeHostBinary,
+          },
+          target: buildUpgradeTargetInfo(env.dshVersion, releaseInfo),
+          pluginSummary: latestReport
             ? {
-                snapshotId: latestSnapshot.snapshotId,
-                createdAt: latestSnapshot.createdAt,
-                trigger: latestSnapshot.trigger,
-                dshVersion: latestSnapshot.dshVersion,
-                pluginCount: latestSnapshot.pluginCount,
-                note: latestSnapshot.note,
+                ...latestReport.counts,
+                pinned: preferences.pinnedPlugins.length,
+                reportId: latestReport.reportId,
+                checkedAt: latestReport.generatedAt,
+              }
+            : {
+                total: null,
+                blocking: null,
+                coUpgradeAvailable: null,
+                unknown: null,
+                compatible: null,
+                quarantined: quarantined.length,
+                pinned: preferences.pinnedPlugins.length,
+                reportId: null,
+                checkedAt: null,
+              },
+          quarantined: quarantined.map((item) => ({
+            packageName: item.packageName,
+            displayName: item.displayName,
+            previousVersion: item.previousVersion,
+            reason: item.reason,
+            targetDshVersion: item.targetDshVersion,
+            quarantinedAt: item.quarantinedAt,
+          })),
+          snapshots: {
+            count: snapshots.length,
+            latest: latestSnapshot
+              ? {
+                  snapshotId: latestSnapshot.snapshotId,
+                  createdAt: latestSnapshot.createdAt,
+                  trigger: latestSnapshot.trigger,
+                  dshVersion: latestSnapshot.dshVersion,
+                  pluginCount: latestSnapshot.pluginCount,
+                  note: latestSnapshot.note,
+                }
+              : null,
+          },
+          pendingDesktopPlan: pendingDesktopPlan
+            ? {
+                planId: pendingDesktopPlan.planId,
+                fromDshVersion: pendingDesktopPlan.fromDshVersion,
+                targetDshVersion: pendingDesktopPlan.targetDshVersion,
+                status: pendingDesktopPlan.status,
               }
             : null,
-        },
-        pendingDesktopPlan: pendingDesktopPlan
-          ? {
-              planId: pendingDesktopPlan.planId,
-              fromDshVersion: pendingDesktopPlan.fromDshVersion,
-              targetDshVersion: pendingDesktopPlan.targetDshVersion,
-              status: pendingDesktopPlan.status,
-            }
-          : null,
-        executionPhase: executionState?.phase ?? 'idle',
-      };
-    },
+          executionPhase: executionState?.phase ?? 'idle',
+        };
+      },
+    ),
   };
 
   const preflightTool: DshModelToolDefinition = {
@@ -483,31 +591,34 @@ export function createModelTools(deps: ModelToolsDependencies): readonly DshMode
       },
       additionalProperties: false,
     },
-    execute: async (rawInput) => {
-      const input = asRecord(rawInput);
-      const targetDshVersion = parseOptionalSemver(input.targetDshVersion, 'targetDshVersion');
-      const channel = parseOptionalChannel(input.channel);
-      const profile = parseOptionalProfile(input.profile);
-      const forceRefresh = parseOptionalBoolean(input.forceRefresh, 'forceRefresh');
+    execute: wrapToolExecute(
+      { isWriteTool: false, toolName: MODEL_TOOL_NAMES.PREFLIGHT, logger: deps.logger },
+      async (rawInput) => {
+        const input = asRecord(rawInput);
+        const targetDshVersion = parseOptionalSemver(input.targetDshVersion, 'targetDshVersion');
+        const channel = parseOptionalChannel(input.channel);
+        const profile = parseOptionalProfile(input.profile);
+        const forceRefresh = parseOptionalBoolean(input.forceRefresh, 'forceRefresh');
 
-      if (!deps.preflight) {
-        return {
-          degraded: true,
-          code: 'SERVICE_UNAVAILABLE',
-          message:
-            'PreflightService is not available; plugin is running in read-only degraded mode.',
-        };
-      }
+        if (!deps.preflight) {
+          return {
+            degraded: true,
+            code: 'SERVICE_UNAVAILABLE',
+            message:
+              'PreflightService is not available; plugin is running in read-only degraded mode.',
+          };
+        }
 
-      const report = await deps.preflight.runPreflight({
-        ...(targetDshVersion !== undefined ? { targetDshVersion } : {}),
-        ...(channel !== undefined ? { channel } : {}),
-        ...(profile !== undefined ? { profile } : {}),
-        ...(forceRefresh !== undefined ? { forceRefresh } : {}),
-      });
-      state.recordReport(report);
-      return buildPreflightToolPayload(report);
-    },
+        const report = await deps.preflight.runPreflight({
+          ...(targetDshVersion !== undefined ? { targetDshVersion } : {}),
+          ...(channel !== undefined ? { channel } : {}),
+          ...(profile !== undefined ? { profile } : {}),
+          ...(forceRefresh !== undefined ? { forceRefresh } : {}),
+        });
+        state.recordReport(report);
+        return buildPreflightToolPayload(report);
+      },
+    ),
   };
 
   const explainIssueTool: DshModelToolDefinition = {
@@ -538,97 +649,100 @@ export function createModelTools(deps: ModelToolsDependencies): readonly DshMode
       },
       additionalProperties: false,
     },
-    execute: async (rawInput) => {
-      const input = asRecord(rawInput);
-      let packageName: string | undefined;
-      if (input.packageName !== undefined) {
-        if (typeof input.packageName !== 'string') {
-          throw new SecurityValidationError(
-            'INVALID_NPM_PACKAGE_NAME',
-            'packageName must be a string.',
-          );
+    execute: wrapToolExecute(
+      { isWriteTool: false, toolName: MODEL_TOOL_NAMES.EXPLAIN_ISSUE, logger: deps.logger },
+      async (rawInput) => {
+        const input = asRecord(rawInput);
+        let packageName: string | undefined;
+        if (input.packageName !== undefined) {
+          if (typeof input.packageName !== 'string') {
+            throw new SecurityValidationError(
+              'INVALID_NPM_PACKAGE_NAME',
+              'packageName must be a string.',
+            );
+          }
+          packageName = validateNpmPackageName(input.packageName);
         }
-        packageName = validateNpmPackageName(input.packageName);
-      }
 
-      let ruleId: string | undefined;
-      if (input.ruleId !== undefined) {
-        if (typeof input.ruleId !== 'string') {
-          throw new SecurityValidationError('INVALID_IDENTIFIER', 'ruleId must be a string.');
+        let ruleId: string | undefined;
+        if (input.ruleId !== undefined) {
+          if (typeof input.ruleId !== 'string') {
+            throw new SecurityValidationError('INVALID_IDENTIFIER', 'ruleId must be a string.');
+          }
+          ruleId = validateSafeIdentifier(input.ruleId, 'ruleId');
         }
-        ruleId = validateSafeIdentifier(input.ruleId, 'ruleId');
-      }
 
-      if (!packageName && !ruleId) {
+        if (!packageName && !ruleId) {
+          return {
+            found: false,
+            code: 'INVALID_REQUEST',
+            message: 'Provide at least one of packageName or ruleId to explain an issue.',
+          };
+        }
+
+        const targetDshVersion = parseOptionalSemver(input.targetDshVersion, 'targetDshVersion');
+        let reportId: string | undefined;
+        if (input.reportId !== undefined) {
+          if (typeof input.reportId !== 'string') {
+            throw new SecurityValidationError('INVALID_IDENTIFIER', 'reportId must be a string.');
+          }
+          reportId = validateSafeIdentifier(input.reportId, 'reportId');
+        }
+
+        if (!deps.preflight) {
+          return {
+            found: false,
+            degraded: true,
+            code: 'SERVICE_UNAVAILABLE',
+            message:
+              'PreflightService is not available; plugin is running in read-only degraded mode.',
+          };
+        }
+
+        const explanation = await deps.preflight.explainIssue({
+          ...(ruleId !== undefined ? { ruleId } : {}),
+          ...(packageName !== undefined ? { packageName } : {}),
+          ...(targetDshVersion !== undefined ? { targetDshVersion } : {}),
+        });
+
+        const report = reportId ? state.getReportById(reportId) : state.getLatestReport();
+        const matchedPlugin = packageName
+          ? report?.plugins.find((plugin) => plugin.packageName === packageName)
+          : undefined;
+
+        const staticHits = matchedPlugin
+          ? sanitizeStaticHits(
+              ruleId
+                ? matchedPlugin.staticHits.filter((hit) => hit.ruleId === ruleId)
+                : matchedPlugin.staticHits,
+            )
+          : [];
+        const safeGuideUrl = safeOptionalHttpsUrl(explanation.upgradeGuideUrl);
+
         return {
-          found: false,
-          code: 'INVALID_REQUEST',
-          message: 'Provide at least one of packageName or ruleId to explain an issue.',
+          found: explanation.found || matchedPlugin !== undefined,
+          ...(packageName !== undefined ? { packageName } : {}),
+          ...((explanation.ruleId ?? ruleId) ? { ruleId: explanation.ruleId ?? ruleId } : {}),
+          title: explanation.title,
+          summary: explanation.summary,
+          remediation: explanation.remediation,
+          ...(explanation.introducedInDsh !== undefined
+            ? { introducedInDsh: explanation.introducedInDsh }
+            : {}),
+          ...(safeGuideUrl !== undefined ? { upgradeGuideUrl: safeGuideUrl } : {}),
+          ...(matchedPlugin
+            ? {
+                risk: matchedPlugin.risk,
+                recommendedAction: matchedPlugin.recommendedAction,
+                declaredDshRange: matchedPlugin.declaredDshRange,
+                reasons: matchedPlugin.reasons,
+                coUpgradeCandidate: matchedPlugin.coUpgradeCandidate ?? null,
+              }
+            : {}),
+          staticHits,
         };
-      }
-
-      const targetDshVersion = parseOptionalSemver(input.targetDshVersion, 'targetDshVersion');
-      let reportId: string | undefined;
-      if (input.reportId !== undefined) {
-        if (typeof input.reportId !== 'string') {
-          throw new SecurityValidationError('INVALID_IDENTIFIER', 'reportId must be a string.');
-        }
-        reportId = validateSafeIdentifier(input.reportId, 'reportId');
-      }
-
-      if (!deps.preflight) {
-        return {
-          found: false,
-          degraded: true,
-          code: 'SERVICE_UNAVAILABLE',
-          message:
-            'PreflightService is not available; plugin is running in read-only degraded mode.',
-        };
-      }
-
-      const explanation = await deps.preflight.explainIssue({
-        ...(ruleId !== undefined ? { ruleId } : {}),
-        ...(packageName !== undefined ? { packageName } : {}),
-        ...(targetDshVersion !== undefined ? { targetDshVersion } : {}),
-      });
-
-      const report = reportId ? state.getReportById(reportId) : state.getLatestReport();
-      const matchedPlugin = packageName
-        ? report?.plugins.find((plugin) => plugin.packageName === packageName)
-        : undefined;
-
-      const staticHits = matchedPlugin
-        ? sanitizeStaticHits(
-            ruleId
-              ? matchedPlugin.staticHits.filter((hit) => hit.ruleId === ruleId)
-              : matchedPlugin.staticHits,
-          )
-        : [];
-      const safeGuideUrl = safeOptionalHttpsUrl(explanation.upgradeGuideUrl);
-
-      return {
-        found: explanation.found || matchedPlugin !== undefined,
-        ...(packageName !== undefined ? { packageName } : {}),
-        ...((explanation.ruleId ?? ruleId) ? { ruleId: explanation.ruleId ?? ruleId } : {}),
-        title: explanation.title,
-        summary: explanation.summary,
-        remediation: explanation.remediation,
-        ...(explanation.introducedInDsh !== undefined
-          ? { introducedInDsh: explanation.introducedInDsh }
-          : {}),
-        ...(safeGuideUrl !== undefined ? { upgradeGuideUrl: safeGuideUrl } : {}),
-        ...(matchedPlugin
-          ? {
-              risk: matchedPlugin.risk,
-              recommendedAction: matchedPlugin.recommendedAction,
-              declaredDshRange: matchedPlugin.declaredDshRange,
-              reasons: matchedPlugin.reasons,
-              coUpgradeCandidate: matchedPlugin.coUpgradeCandidate ?? null,
-            }
-          : {}),
-        staticHits,
-      };
-    },
+      },
+    ),
   };
 
   const snapshotTool: DshModelToolDefinition = {
@@ -651,51 +765,60 @@ export function createModelTools(deps: ModelToolsDependencies): readonly DshMode
       },
       additionalProperties: false,
     },
-    execute: async (rawInput, context) => {
-      const input = asRecord(rawInput);
-      const profile = parseOptionalProfile(input.profile);
-      const note = parseOptionalNote(input.note);
+    execute: wrapToolExecute(
+      { isWriteTool: true, toolName: MODEL_TOOL_NAMES.SNAPSHOT, logger: deps.logger },
+      async (rawInput, context) => {
+        const input = asRecord(rawInput);
+        const profile = parseOptionalProfile(input.profile);
+        const note = parseOptionalNote(input.note);
 
-      const approved = await checkExplicitApproval(context, deps.approvalHook, {
-        toolName: MODEL_TOOL_NAMES.SNAPSHOT,
-        summary: `Create manual snapshot${profile ? ` for profile ${profile}` : ''}`,
-        details: { profile: profile ?? 'active', note: note ?? '' },
-      });
+        if (!deps.tx) {
+          return {
+            executed: false,
+            degraded: true,
+            code: 'SERVICE_UNAVAILABLE',
+            message:
+              'TransactionService is not available; cannot create snapshot in degraded mode.',
+          };
+        }
 
-      if (!approved) {
-        return {
-          executed: false,
-          requiresApproval: true,
-          code: 'APPROVAL_REQUIRED',
-          message:
-            'Explicit user approval is required before creating a manual snapshot. Ask the user to approve this action.',
-          preview: {
-            action: 'create-snapshot',
-            profile: profile ?? 'active',
-            ...(note !== undefined ? { note } : {}),
+        const approved = await checkExplicitApproval(
+          context,
+          deps.approvalHook,
+          {
+            toolName: MODEL_TOOL_NAMES.SNAPSHOT,
+            summary: `Create manual snapshot${profile ? ` for profile ${profile}` : ''}`,
+            details: { profile: profile ?? 'active', note: note ?? '' },
           },
-        };
-      }
+          deps.logger,
+        );
 
-      if (!deps.tx) {
+        if (!approved) {
+          return {
+            executed: false,
+            requiresApproval: true,
+            code: 'APPROVAL_REQUIRED',
+            message:
+              'Explicit user approval is required before creating a manual snapshot. Ask the user to approve this action.',
+            preview: {
+              action: 'create-snapshot',
+              profile: profile ?? 'active',
+              ...(note !== undefined ? { note } : {}),
+            },
+          };
+        }
+
+        const snapshot = await deps.tx.createSnapshot({
+          trigger: 'manual',
+          ...(profile !== undefined ? { profile } : {}),
+          ...(note !== undefined ? { note } : {}),
+        });
         return {
-          executed: false,
-          degraded: true,
-          code: 'SERVICE_UNAVAILABLE',
-          message: 'TransactionService is not available; cannot create snapshot in degraded mode.',
+          executed: true,
+          snapshot: sanitizeSnapshotForToolOutput(snapshot),
         };
-      }
-
-      const snapshot = await deps.tx.createSnapshot({
-        trigger: 'manual',
-        ...(profile !== undefined ? { profile } : {}),
-        ...(note !== undefined ? { note } : {}),
-      });
-      return {
-        executed: true,
-        snapshot,
-      };
-    },
+      },
+    ),
   };
 
   const applyPlanTool: DshModelToolDefinition = {
@@ -719,103 +842,99 @@ export function createModelTools(deps: ModelToolsDependencies): readonly DshMode
       },
       additionalProperties: false,
     },
-    execute: async (rawInput, context) => {
-      const input = asRecord(rawInput);
-      const rawPlanId = input.planId;
-      if (typeof rawPlanId !== 'string' || rawPlanId.trim().length === 0) {
-        return {
-          executed: false,
-          code: 'PLAN_ID_REQUIRED',
-          message:
-            'Refused to modify host without a valid planId. Run update_helper_preflight first, create a dry-run UpgradePlan, and obtain explicit user approval.',
+    execute: wrapToolExecute(
+      { isWriteTool: true, toolName: MODEL_TOOL_NAMES.APPLY_PLAN, logger: deps.logger },
+      async (rawInput, context) => {
+        const input = asRecord(rawInput);
+        const rawPlanId = input.planId;
+        if (typeof rawPlanId !== 'string' || rawPlanId.trim().length === 0) {
+          return {
+            executed: false,
+            code: 'PLAN_ID_REQUIRED',
+            message:
+              'Refused to modify host without a valid planId. Run update_helper_preflight first, create a dry-run UpgradePlan, and obtain explicit user approval.',
+          };
+        }
+
+        const planId = validateSafeIdentifier(rawPlanId, 'planId');
+        const autoRollback = parseOptionalBoolean(input.autoRollback, 'autoRollback');
+
+        if (!deps.tx) {
+          return {
+            executed: false,
+            degraded: true,
+            code: 'SERVICE_UNAVAILABLE',
+            planId,
+            message:
+              'TransactionService is not available; cannot apply upgrade plan in degraded mode.',
+          };
+        }
+
+        const plan = await deps.tx.loadPlan(planId);
+        if (!plan) {
+          return {
+            executed: false,
+            code: 'PLAN_NOT_FOUND',
+            planId,
+            message: `UpgradePlan '${planId}' was not found. Run update_helper_preflight and generate a fresh dry-run plan first.`,
+          };
+        }
+
+        const planSummary = {
+          planId: plan.planId,
+          reportId: plan.reportId,
+          profile: plan.profile,
+          track: plan.track,
+          fromDshVersion: plan.fromDshVersion,
+          targetDshVersion: plan.targetDshVersion,
+          isDowngrade: plan.isDowngrade,
+          createSnapshot: plan.createSnapshot,
+          autoRollback: autoRollback ?? plan.autoRollback,
+          actionsCount: plan.actions.length,
+          actions: plan.actions.map((action) => ({
+            packageName: action.packageName,
+            action: action.action,
+            currentVersion: action.currentVersion,
+            ...(action.targetVersion !== undefined ? { targetVersion: action.targetVersion } : {}),
+          })),
         };
-      }
 
-      let planId: string;
-      try {
-        planId = validateSafeIdentifier(rawPlanId, 'planId');
-      } catch (error) {
-        return {
-          executed: false,
-          code: 'INVALID_IDENTIFIER',
-          message: sanitizeErrorMessage(
-            error instanceof Error ? error.message : 'Invalid planId format.',
-          ),
-        };
-      }
+        const approved = await checkExplicitApproval(
+          context,
+          deps.approvalHook,
+          {
+            toolName: MODEL_TOOL_NAMES.APPLY_PLAN,
+            summary: `Apply upgrade plan ${plan.planId} (${plan.fromDshVersion} -> ${plan.targetDshVersion})`,
+            details: planSummary,
+          },
+          deps.logger,
+        );
 
-      const autoRollback = parseOptionalBoolean(input.autoRollback, 'autoRollback');
+        if (!approved) {
+          return {
+            executed: false,
+            requiresApproval: true,
+            code: 'APPROVAL_REQUIRED',
+            planId,
+            planSummary,
+            message:
+              'Explicit user approval is required before executing this UpgradePlan. Review the plan summary with the user and confirm first.',
+          };
+        }
 
-      if (!deps.tx) {
-        return {
-          executed: false,
-          degraded: true,
-          code: 'SERVICE_UNAVAILABLE',
+        const executionState = await deps.tx.applyPlan({
           planId,
-          message:
-            'TransactionService is not available; cannot apply upgrade plan in degraded mode.',
-        };
-      }
-
-      const plan = await deps.tx.loadPlan(planId);
-      if (!plan) {
+          ...(autoRollback !== undefined ? { autoRollback } : {}),
+          approvedByUser: true,
+        });
+        state.invalidateReports(plan.profile);
         return {
-          executed: false,
-          code: 'PLAN_NOT_FOUND',
+          executed: true,
           planId,
-          message: `UpgradePlan '${planId}' was not found. Run update_helper_preflight and generate a fresh dry-run plan first.`,
+          executionState,
         };
-      }
-
-      const planSummary = {
-        planId: plan.planId,
-        reportId: plan.reportId,
-        profile: plan.profile,
-        track: plan.track,
-        fromDshVersion: plan.fromDshVersion,
-        targetDshVersion: plan.targetDshVersion,
-        isDowngrade: plan.isDowngrade,
-        createSnapshot: plan.createSnapshot,
-        autoRollback: autoRollback ?? plan.autoRollback,
-        actionsCount: plan.actions.length,
-        actions: plan.actions.map((action) => ({
-          packageName: action.packageName,
-          action: action.action,
-          currentVersion: action.currentVersion,
-          ...(action.targetVersion !== undefined ? { targetVersion: action.targetVersion } : {}),
-        })),
-      };
-
-      const approved = await checkExplicitApproval(context, deps.approvalHook, {
-        toolName: MODEL_TOOL_NAMES.APPLY_PLAN,
-        summary: `Apply upgrade plan ${plan.planId} (${plan.fromDshVersion} -> ${plan.targetDshVersion})`,
-        details: planSummary,
-      });
-
-      if (!approved) {
-        return {
-          executed: false,
-          requiresApproval: true,
-          code: 'APPROVAL_REQUIRED',
-          planId,
-          planSummary,
-          message:
-            'Explicit user approval is required before executing this UpgradePlan. Review the plan summary with the user and confirm first.',
-        };
-      }
-
-      const executionState = await deps.tx.applyPlan({
-        planId,
-        ...(autoRollback !== undefined ? { autoRollback } : {}),
-        approvedByUser: true,
-      });
-      state.invalidateReports(plan.profile);
-      return {
-        executed: true,
-        planId,
-        executionState,
-      };
-    },
+      },
+    ),
   };
 
   const rollbackTool: DshModelToolDefinition = {
@@ -842,87 +961,121 @@ export function createModelTools(deps: ModelToolsDependencies): readonly DshMode
       },
       additionalProperties: false,
     },
-    execute: async (rawInput, context) => {
-      const input = asRecord(rawInput);
-      const profile = parseOptionalProfile(input.profile);
-      const restoreHostBinary = parseOptionalBoolean(input.restoreHostBinary, 'restoreHostBinary');
+    execute: wrapToolExecute(
+      { isWriteTool: true, toolName: MODEL_TOOL_NAMES.ROLLBACK, logger: deps.logger },
+      async (rawInput, context) => {
+        const input = asRecord(rawInput);
+        const profile = parseOptionalProfile(input.profile);
+        const restoreHostBinary = parseOptionalBoolean(
+          input.restoreHostBinary,
+          'restoreHostBinary',
+        );
 
-      let snapshotId: string | undefined;
-      if (input.snapshotId !== undefined) {
-        if (typeof input.snapshotId !== 'string') {
-          throw new SecurityValidationError('INVALID_IDENTIFIER', 'snapshotId must be a string.');
+        let snapshotId: string | undefined;
+        if (input.snapshotId !== undefined) {
+          if (typeof input.snapshotId !== 'string') {
+            throw new SecurityValidationError('INVALID_IDENTIFIER', 'snapshotId must be a string.');
+          }
+          snapshotId = validateSafeIdentifier(input.snapshotId, 'snapshotId');
         }
-        snapshotId = validateSafeIdentifier(input.snapshotId, 'snapshotId');
-      }
 
-      if (!deps.tx || !deps.preflight) {
+        if (!deps.tx || !deps.preflight) {
+          return {
+            executed: false,
+            degraded: true,
+            code: 'SERVICE_UNAVAILABLE',
+            message:
+              'PreflightService or TransactionService is not available; cannot perform rollback in degraded mode.',
+          };
+        }
+
+        const targetSnapshot = snapshotId
+          ? await deps.tx.getSnapshot(snapshotId)
+          : ((await deps.tx.listSnapshots(profile ? { profile } : undefined))[0] ?? null);
+
+        if (!targetSnapshot) {
+          return {
+            executed: false,
+            code: 'SNAPSHOT_NOT_FOUND',
+            ...(snapshotId !== undefined ? { snapshotId } : {}),
+            message: snapshotId
+              ? `Snapshot '${snapshotId}' was not found.`
+              : 'No snapshots are available for rollback.',
+          };
+        }
+
+        if (profile !== undefined && profile !== targetSnapshot.profile) {
+          return {
+            executed: false,
+            code: 'PROFILE_MISMATCH',
+            snapshotId: targetSnapshot.snapshotId,
+            message: `Snapshot '${targetSnapshot.snapshotId}' belongs to profile '${targetSnapshot.profile}', not '${profile}'.`,
+          };
+        }
+
+        const env = await deps.preflight.detectEnvironment({
+          profile: targetSnapshot.profile,
+        });
+
+        if (
+          restoreHostBinary === true &&
+          (env.distribution === 'electron-desktop' || !env.canSelfUpgradeHostBinary)
+        ) {
+          return {
+            executed: false,
+            code: 'DESKTOP_HOST_BINARY_PROTECTED',
+            snapshotId: targetSnapshot.snapshotId,
+            message:
+              'Refused restoreHostBinary: true on Desktop/non-self-upgradable distribution. Restore control-plane files with restoreHostBinary: false and use the official Desktop installer/updater for the app binary.',
+          };
+        }
+
+        const resolvedRestoreHostBinary = restoreHostBinary ?? env.canSelfUpgradeHostBinary;
+        const latestReport = state.getLatestReport(env.activeProfile);
+        const diff = buildRollbackDiff(
+          targetSnapshot,
+          env.dshVersion,
+          env.distribution,
+          resolvedRestoreHostBinary,
+          latestReport,
+        );
+
+        const approved = await checkExplicitApproval(
+          context,
+          deps.approvalHook,
+          {
+            toolName: MODEL_TOOL_NAMES.ROLLBACK,
+            summary: `Roll back DSH ${diff.currentDshVersion} -> ${diff.targetDshVersion} using snapshot ${diff.snapshotId}`,
+            details: diff as unknown as Record<string, unknown>,
+          },
+          deps.logger,
+        );
+
+        if (!approved) {
+          return {
+            executed: false,
+            requiresApproval: true,
+            code: 'APPROVAL_REQUIRED',
+            diff,
+            message:
+              'Explicit user approval is required before executing rollback. Review the version and plugin diff with the user and confirm first.',
+          };
+        }
+
+        const result = await deps.tx.rollback({
+          snapshotId: targetSnapshot.snapshotId,
+          profile: targetSnapshot.profile,
+          restoreHostBinary: resolvedRestoreHostBinary,
+          approvedByUser: true,
+        });
+        state.invalidateReports(targetSnapshot.profile);
         return {
-          executed: false,
-          degraded: true,
-          code: 'SERVICE_UNAVAILABLE',
-          message:
-            'PreflightService or TransactionService is not available; cannot perform rollback in degraded mode.',
-        };
-      }
-
-      const targetSnapshot = snapshotId
-        ? await deps.tx.getSnapshot(snapshotId)
-        : ((await deps.tx.listSnapshots(profile ? { profile } : undefined))[0] ?? null);
-
-      if (!targetSnapshot) {
-        return {
-          executed: false,
-          code: 'SNAPSHOT_NOT_FOUND',
-          ...(snapshotId !== undefined ? { snapshotId } : {}),
-          message: snapshotId
-            ? `Snapshot '${snapshotId}' was not found.`
-            : 'No snapshots are available for rollback.',
-        };
-      }
-
-      const env = await deps.preflight.detectEnvironment({
-        profile: profile ?? targetSnapshot.profile,
-      });
-      const resolvedRestoreHostBinary = restoreHostBinary ?? env.canSelfUpgradeHostBinary;
-      const latestReport = state.getLatestReport(env.activeProfile);
-      const diff = buildRollbackDiff(
-        targetSnapshot,
-        env.dshVersion,
-        env.distribution,
-        resolvedRestoreHostBinary,
-        latestReport,
-      );
-
-      const approved = await checkExplicitApproval(context, deps.approvalHook, {
-        toolName: MODEL_TOOL_NAMES.ROLLBACK,
-        summary: `Roll back DSH ${diff.currentDshVersion} -> ${diff.targetDshVersion} using snapshot ${diff.snapshotId}`,
-        details: diff as unknown as Record<string, unknown>,
-      });
-
-      if (!approved) {
-        return {
-          executed: false,
-          requiresApproval: true,
-          code: 'APPROVAL_REQUIRED',
+          executed: true,
           diff,
-          message:
-            'Explicit user approval is required before executing rollback. Review the version and plugin diff with the user and confirm first.',
+          result,
         };
-      }
-
-      const result = await deps.tx.rollback({
-        snapshotId: targetSnapshot.snapshotId,
-        profile: profile ?? targetSnapshot.profile,
-        restoreHostBinary: resolvedRestoreHostBinary,
-        approvedByUser: true,
-      });
-      state.invalidateReports(profile ?? targetSnapshot.profile);
-      return {
-        executed: true,
-        diff,
-        result,
-      };
-    },
+      },
+    ),
   };
 
   return [statusTool, preflightTool, explainIssueTool, snapshotTool, applyPlanTool, rollbackTool];
@@ -941,8 +1094,20 @@ function invokeDisposable(disposable: unknown): void {
   }
 }
 
+function disposeAll(disposables: unknown[]): void {
+  while (disposables.length > 0) {
+    const handle = disposables.pop();
+    try {
+      invokeDisposable(handle);
+    } catch {
+      // Ignore teardown errors during unload.
+    }
+  }
+}
+
 /**
  * Registers all 6 `update_helper_*` Model Tools on a DSH tools service and returns a teardown handle.
+ * Rolls back already-registered tools if any tool registration throws.
  */
 export function registerModelTools(
   toolsService: DshToolsServiceLike,
@@ -965,11 +1130,16 @@ export function registerModelTools(
   const tools = createModelTools(deps);
   const disposables: unknown[] = [];
 
-  for (const tool of tools) {
-    const handle: unknown = registerFn(tool);
-    if (handle !== undefined && handle !== null) {
-      disposables.push(handle as DshDisposable);
+  try {
+    for (const tool of tools) {
+      const handle: unknown = registerFn(tool);
+      if (handle !== undefined && handle !== null) {
+        disposables.push(handle as DshDisposable);
+      }
     }
+  } catch (error) {
+    disposeAll(disposables);
+    throw error;
   }
 
   let disposed = false;
@@ -978,13 +1148,6 @@ export function registerModelTools(
       return;
     }
     disposed = true;
-    while (disposables.length > 0) {
-      const handle = disposables.pop();
-      try {
-        invokeDisposable(handle);
-      } catch {
-        // Ignore teardown errors during unload.
-      }
-    }
+    disposeAll(disposables);
   };
 }

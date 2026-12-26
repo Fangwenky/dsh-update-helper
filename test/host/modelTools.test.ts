@@ -508,4 +508,136 @@ describe('Model Tools (6 update_helper_* tools & write approval gates)', () => {
     dispose();
     expect(disposed).toHaveLength(6);
   });
+
+  it('enforces P1-7 explicit context.approved === false precedence and fail-closed approvalHook', async () => {
+    const { preflight, tx } = createFixture();
+    const approvingHook = vi.fn(async () => true);
+    const tools = createModelTools({ preflight, tx, approvalHook: approvingHook });
+
+    // Explicit context.approved === false MUST override an approving hook!
+    const denied = (await getTool(tools, MODEL_TOOL_NAMES.SNAPSHOT).execute(
+      { note: 'explicit-deny' },
+      { approved: false },
+    )) as { executed: boolean; code: string };
+    expect(denied.executed).toBe(false);
+    expect(denied.code).toBe('APPROVAL_REQUIRED');
+    expect(approvingHook).not.toHaveBeenCalled();
+    expect(tx.createSnapshot).not.toHaveBeenCalled();
+
+    // Throwing approvalHook must fail closed instead of crashing or executing
+    const throwingHook = vi.fn(async () => {
+      throw new Error('Approval UI crashed at /Users/secret/ui.ts');
+    });
+    const toolsWithBadHook = createModelTools({ preflight, tx, approvalHook: throwingHook });
+    const failedClosed = (await getTool(toolsWithBadHook, MODEL_TOOL_NAMES.APPLY_PLAN).execute({
+      planId: 'plan-desktop-01',
+    })) as { executed: boolean; code: string };
+    expect(failedClosed.executed).toBe(false);
+    expect(failedClosed.code).toBe('APPROVAL_REQUIRED');
+    expect(tx.applyPlan).not.toHaveBeenCalled();
+  });
+
+  it('catches and sanitizes all exceptions across read and write tools without leaking stacks or paths (P1-8)', async () => {
+    const { preflight, tx } = createFixture();
+    const tools = createModelTools({ preflight, tx });
+
+    // Invalid input throws SecurityValidationError -> caught and returned as structured error
+    const badStatus = (await getTool(tools, MODEL_TOOL_NAMES.STATUS).execute({
+      profile: '../escape',
+    })) as { ok: boolean; code: string };
+    expect(badStatus.ok).toBe(false);
+    expect(badStatus.code).toBe('INVALID_IDENTIFIER');
+
+    // Internal crash with secret path -> caught and sanitized
+    vi.mocked(preflight.runPreflight).mockRejectedValueOnce(
+      new Error('Crash reading /Users/alice/secret/key.pem\n    at internalFn (secret.ts:1:1)'),
+    );
+    const crashedPreflight = (await getTool(tools, MODEL_TOOL_NAMES.PREFLIGHT).execute({})) as {
+      ok: boolean;
+      code: string;
+      message: string;
+    };
+    expect(crashedPreflight.ok).toBe(false);
+    expect(crashedPreflight.code).toBe('INTERNAL_ERROR');
+    expect(JSON.stringify(crashedPreflight)).not.toContain('alice');
+    expect(JSON.stringify(crashedPreflight)).not.toContain('internalFn');
+
+    // Write tool internal crash -> executed: false, zero path leak
+    vi.mocked(tx.createSnapshot).mockRejectedValueOnce(
+      new Error('Disk error at C:\\Users\\secret\\snapshot.tmp'),
+    );
+    const crashedSnap = (await getTool(tools, MODEL_TOOL_NAMES.SNAPSHOT).execute(
+      {},
+      { approved: true },
+    )) as { executed: boolean; ok: boolean; code: string };
+    expect(crashedSnap.executed).toBe(false);
+    expect(crashedSnap.ok).toBe(false);
+    expect(crashedSnap.code).toBe('INTERNAL_ERROR');
+    expect(JSON.stringify(crashedSnap)).not.toContain('secret');
+  });
+
+  it('enforces P2-3 & P2-4 hardening: snapshot checks tx before approval and strips originalPath; rollback blocks profile mismatch and Desktop restoreHostBinary; registerModelTools rolls back partial registration', async () => {
+    const { preflight, tx } = createFixture();
+
+    // 1. Snapshot checks !deps.tx BEFORE calling approvalHook
+    const hook = vi.fn(async () => true);
+    const degradedTools = createModelTools({ approvalHook: hook });
+    const degradedSnap = (await getTool(degradedTools, MODEL_TOOL_NAMES.SNAPSHOT).execute({})) as {
+      executed: boolean;
+      code: string;
+    };
+    expect(degradedSnap.executed).toBe(false);
+    expect(degradedSnap.code).toBe('SERVICE_UNAVAILABLE');
+    expect(hook).not.toHaveBeenCalled();
+
+    // 2. Snapshot tool output omits files[].originalPath
+    const tools = createModelTools({ preflight, tx });
+    const createdSnap = (await getTool(tools, MODEL_TOOL_NAMES.SNAPSHOT).execute(
+      {},
+      { approved: true },
+    )) as {
+      executed: boolean;
+      snapshot: { files: Array<Record<string, unknown>> };
+    };
+    expect(createdSnap.executed).toBe(true);
+    expect(createdSnap.snapshot.files[0]?.originalPath).toBeUndefined();
+    expect(JSON.stringify(createdSnap)).not.toContain('/Users/dev');
+
+    // 3. Rollback blocks profile mismatch
+    const mismatch = (await getTool(tools, MODEL_TOOL_NAMES.ROLLBACK).execute(
+      { snapshotId: 'snap-20261226-01', profile: 'web' },
+      { approved: true },
+    )) as { executed: boolean; code: string };
+    expect(mismatch.executed).toBe(false);
+    expect(mismatch.code).toBe('PROFILE_MISMATCH');
+    expect(tx.rollback).not.toHaveBeenCalled();
+
+    // 4. Rollback blocks restoreHostBinary: true on Desktop distribution
+    const desktopBinaryBlocked = (await getTool(tools, MODEL_TOOL_NAMES.ROLLBACK).execute(
+      { snapshotId: 'snap-20261226-01', restoreHostBinary: true },
+      { approved: true },
+    )) as { executed: boolean; code: string };
+    expect(desktopBinaryBlocked.executed).toBe(false);
+    expect(desktopBinaryBlocked.code).toBe('DESKTOP_HOST_BINARY_PROTECTED');
+    expect(tx.rollback).not.toHaveBeenCalled();
+
+    // 5. Partial tool registration rolls back already-registered tools
+    const rolledBack: string[] = [];
+    let count = 0;
+    expect(() =>
+      registerModelTools(
+        {
+          registerTool(tool) {
+            count += 1;
+            if (count === 3) {
+              throw new Error('Tool registration failure');
+            }
+            return () => rolledBack.push(tool.name);
+          },
+        },
+        { preflight, tx },
+      ),
+    ).toThrow('Tool registration failure');
+    expect(rolledBack).toHaveLength(2);
+  });
 });

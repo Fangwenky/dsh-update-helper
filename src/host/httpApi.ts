@@ -28,6 +28,7 @@ import type {
 import {
   CONTROL_CHARS_RE,
   SecurityValidationError,
+  sanitizeHttpsUrl,
   validateNpmPackageName,
   validateSafeIdentifier,
   validateSemverVersion,
@@ -54,14 +55,21 @@ const NOT_FOUND_ERROR_CODES = new Set([
   'SNAPSHOT_NOT_FOUND',
   'REPORT_NOT_FOUND',
   'PLUGIN_NOT_FOUND',
-  'ENOENT',
 ]);
+const FORBIDDEN_ORIGIN_PROTOCOLS = new Set(['file:', 'javascript:', 'data:', 'blob:', 'about:']);
+const CUSTOM_ORIGIN_PROTOCOL_RE = /^[a-z][a-z0-9+.-]*:$/;
+
+export const MAX_BODY_BYTES = 256 * 1024;
+export const MAX_JSON_DEPTH = 16;
+export const MAX_JSON_NODES = 2_000;
 
 const MAX_NOTE_LENGTH = 500;
 const MAX_REASON_LENGTH = 500;
 const MAX_BATCH_ITEMS = 200;
 const MAX_PLAN_ACTIONS = 500;
-const MAX_PID = 4_194_304;
+const MAX_ROUTE_DISPLAY_LENGTH = 120;
+
+const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
 
 const JSON_SECURITY_HEADERS: Readonly<Record<string, string>> = {
   'content-type': 'application/json; charset=utf-8',
@@ -107,11 +115,17 @@ export function createHostRuntimeState(): HostRuntimeState {
     invalidateReports(profile?: string): void {
       if (profile) {
         latestByProfile.delete(profile);
+        for (const [id, report] of reportsById.entries()) {
+          if (report.env.activeProfile === profile) {
+            reportsById.delete(id);
+          }
+        }
         if (latestOverall?.env.activeProfile === profile) {
           latestOverall = null;
         }
         return;
       }
+      reportsById.clear();
       latestByProfile.clear();
       latestOverall = null;
     },
@@ -146,18 +160,45 @@ export interface HostHttpApiDependencies {
 }
 
 /**
- * Strips absolute POSIX/Windows filesystem paths and stack-like lines from error messages
- * so host internals are never leaked to HTTP callers.
+ * Validates an optional external URL, keeping only safe `https://` links without credentials.
+ */
+export function safeOptionalHttpsUrl(rawUrl: string | undefined): string | undefined {
+  if (!rawUrl) {
+    return undefined;
+  }
+  try {
+    return sanitizeHttpsUrl(rawUrl);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Strips absolute POSIX/Windows/UNC/home filesystem paths (including spaces and `@scope` segments)
+ * and stack-like lines from error messages so host internals are never leaked.
  */
 export function sanitizeErrorMessage(message: string): string {
   const firstLine = message.split(/\r?\n/, 1)[0] ?? '';
-  return firstLine
-    .replace(/[A-Za-z]:\\(?:[^\s'",;)}\]]+)/g, '<path>')
-    .replace(/(?:^|[\s(:['"])\/(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]*/g, (match) => {
-      const prefix = match.startsWith('/') ? '' : match.slice(0, 1);
-      return `${prefix}<path>`;
-    })
-    .trim();
+  return (
+    firstLine
+      // UNC paths: \\server\share\... (including spaces inside quoted/unquoted segments)
+      .replace(/\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9.$_-]+(?:\\[^'",;)}\]\r\n]+)*/g, '<path>')
+      // Windows drive paths with backslashes or forward slashes (including spaces and @scope)
+      .replace(/[A-Za-z]:[\\/](?:[^'",;)}\]\r\n]+)/g, '<path>')
+      // Home-relative paths: ~/... or ~\...
+      .replace(/(?:^|[\s(:['"])~[\\/](?:[^\s'",;)}\]]+)/g, (match) => {
+        const prefix = match.startsWith('~') ? '' : match.slice(0, 1);
+        return `${prefix}<path>`;
+      })
+      // Quoted POSIX absolute paths (may contain spaces and @scope)
+      .replace(/(['"])\/(?:[^'"\r\n]+)\1/g, '$1<path>$1')
+      // Unquoted POSIX absolute paths with >= 2 segments (supports @scope)
+      .replace(/(?:^|[\s(:['"])\/(?:[@A-Za-z0-9._-]+\/)+[@A-Za-z0-9._-]*/g, (match) => {
+        const prefix = match.startsWith('/') ? '' : match.slice(0, 1);
+        return `${prefix}<path>`;
+      })
+      .trim()
+  );
 }
 
 /**
@@ -174,6 +215,7 @@ export function buildUpgradeTargetInfo(
       ? semver.eq(currentValid, targetValid)
       : currentVersion === release.version;
   const isDowngrade = currentValid && targetValid ? semver.gt(currentValid, targetValid) : false;
+  const safeReleaseNotesUrl = safeOptionalHttpsUrl(release.releaseNotesUrl);
 
   return {
     currentVersion,
@@ -182,34 +224,67 @@ export function buildUpgradeTargetInfo(
     isUpToDate,
     isDowngrade,
     publishedAt: release.publishedAt,
-    releaseNotesUrl: release.releaseNotesUrl,
+    ...(safeReleaseNotesUrl !== undefined ? { releaseNotesUrl: safeReleaseNotesUrl } : {}),
     breakingChangesCount: release.breakingChangesCount ?? release.breakingHighlights?.length ?? 0,
     offlineDegraded: release.offlineDegraded,
     lastCheckedAt: release.checkedAt,
   };
 }
 
-function getHeader(
-  headers: Readonly<Record<string, string | string[] | undefined>> | undefined,
-  name: string,
-): string | undefined {
-  if (!headers) {
-    return undefined;
-  }
-  const target = name.toLowerCase();
-  for (const [key, value] of Object.entries(headers)) {
-    if (key.toLowerCase() !== target) {
-      continue;
-    }
-    if (Array.isArray(value)) {
-      return value[0];
-    }
-    return value;
-  }
-  return undefined;
+interface ParsedOrigin {
+  readonly origin: string;
+  readonly protocol: string;
+  readonly host: string;
+  readonly isHttp: boolean;
 }
 
-function normalizeHostForProtocol(rawHost: string, protocol: 'http:' | 'https:'): string | null {
+function getHeaderValues(
+  headers: Readonly<Record<string, string | string[] | undefined>> | undefined,
+  name: string,
+): { readonly present: boolean; readonly values: readonly string[] } {
+  if (!headers) {
+    return { present: false, values: [] };
+  }
+  const target = name.toLowerCase();
+  let present = false;
+  const values: string[] = [];
+
+  for (const [key, rawValue] of Object.entries(headers)) {
+    if (key.toLowerCase() !== target || rawValue === undefined) {
+      continue;
+    }
+    present = true;
+    if (Array.isArray(rawValue)) {
+      for (const entry of rawValue) {
+        values.push(entry);
+      }
+    } else {
+      values.push(rawValue);
+    }
+  }
+  return { present, values };
+}
+
+function getSingleSecurityHeader(
+  headers: Readonly<Record<string, string | string[] | undefined>> | undefined,
+  name: string,
+  errorStatus: 400 | 403 = 403,
+): string | undefined {
+  const { present, values } = getHeaderValues(headers, name);
+  if (!present) {
+    return undefined;
+  }
+  if (values.length !== 1) {
+    throw new HttpApiError(
+      errorStatus,
+      errorStatus === 403 ? 'CROSS_ORIGIN_FORBIDDEN' : 'INVALID_REQUEST',
+      `Header '${name}' must have a single value.`,
+    );
+  }
+  return values[0];
+}
+
+function normalizeHostForProtocol(rawHost: string, protocol: string): string | null {
   const trimmed = rawHost.trim();
   if (trimmed.length === 0 || CONTROL_CHARS_RE.test(trimmed) || /[\s/@?#\\]/.test(trimmed)) {
     return null;
@@ -221,11 +296,89 @@ function normalizeHostForProtocol(rawHost: string, protocol: 'http:' | 'https:')
   }
 }
 
-function parseHttpOrigin(
+/**
+ * Strictly parses an Origin header value (or configured allowedOrigin entry).
+ * Rejects `Origin: null`, `file://` and dangerous schemes, paths, trailing slashes,
+ * query strings, fragments, and embedded credentials.
+ */
+function parseOriginHeader(
   rawUrl: string,
-): { origin: string; protocol: 'http:' | 'https:'; host: string } | null {
+  options: { readonly allowCustomProtocol: boolean },
+): ParsedOrigin | null {
   const trimmed = rawUrl.trim();
   if (trimmed.length === 0 || trimmed.toLowerCase() === 'null' || CONTROL_CHARS_RE.test(trimmed)) {
+    return null;
+  }
+  // Reject trailing slash, path segments, query, or hash in Origin values.
+  if (trimmed.endsWith('/') || trimmed.includes('?') || trimmed.includes('#')) {
+    return null;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+
+  const protocol = parsed.protocol.toLowerCase();
+  if (FORBIDDEN_ORIGIN_PROTOCOLS.has(protocol)) {
+    return null;
+  }
+  if (parsed.username !== '' || parsed.password !== '') {
+    return null;
+  }
+  if (parsed.search !== '' || parsed.hash !== '') {
+    return null;
+  }
+  if (parsed.pathname !== '' && parsed.pathname !== '/') {
+    return null;
+  }
+
+  const isHttp = protocol === 'http:' || protocol === 'https:';
+  if (!isHttp) {
+    if (!options.allowCustomProtocol || !CUSTOM_ORIGIN_PROTOCOL_RE.test(protocol)) {
+      return null;
+    }
+    if (!parsed.host || !trimmed.toLowerCase().startsWith(`${protocol}//`)) {
+      return null;
+    }
+    const normalizedCustom = `${protocol}//${parsed.host.toLowerCase()}`;
+    if (trimmed.toLowerCase() !== normalizedCustom) {
+      return null;
+    }
+    return {
+      origin: normalizedCustom,
+      protocol,
+      host: parsed.host.toLowerCase(),
+      isHttp: false,
+    };
+  }
+
+  // For http/https, verify there are no extra segments/trailing slashes after authority.
+  const schemeEnd = trimmed.indexOf('://');
+  if (schemeEnd === -1) {
+    return null;
+  }
+  const authorityPart = trimmed.slice(schemeEnd + 3);
+  if (authorityPart.includes('/') || authorityPart.includes('\\')) {
+    return null;
+  }
+
+  return {
+    origin: parsed.origin.toLowerCase(),
+    protocol,
+    host: parsed.host.toLowerCase(),
+    isHttp: true,
+  };
+}
+
+function parseRefererOrigin(
+  rawUrl: string,
+  options: { readonly allowCustomProtocol: boolean },
+): ParsedOrigin | null {
+  const trimmed = rawUrl.trim();
+  if (trimmed.length === 0 || CONTROL_CHARS_RE.test(trimmed)) {
     return null;
   }
   let parsed: URL;
@@ -234,28 +387,35 @@ function parseHttpOrigin(
   } catch {
     return null;
   }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+  const protocol = parsed.protocol.toLowerCase();
+  if (FORBIDDEN_ORIGIN_PROTOCOLS.has(protocol)) {
     return null;
   }
   if (parsed.username !== '' || parsed.password !== '') {
     return null;
   }
+  const isHttp = protocol === 'http:' || protocol === 'https:';
+  if (!isHttp) {
+    if (!options.allowCustomProtocol || !CUSTOM_ORIGIN_PROTOCOL_RE.test(protocol) || !parsed.host) {
+      return null;
+    }
+    return {
+      origin: `${protocol}//${parsed.host.toLowerCase()}`,
+      protocol,
+      host: parsed.host.toLowerCase(),
+      isHttp: false,
+    };
+  }
   return {
     origin: parsed.origin.toLowerCase(),
-    protocol: parsed.protocol,
+    protocol,
     host: parsed.host.toLowerCase(),
+    isHttp: true,
   };
 }
 
-function isOriginAllowed(
-  parsed: { origin: string; protocol: 'http:' | 'https:'; host: string },
-  hostHeader: string | undefined,
-  allowedOrigins: ReadonlySet<string>,
-): boolean {
-  if (allowedOrigins.size > 0 && allowedOrigins.has(parsed.origin)) {
-    return true;
-  }
-  if (!hostHeader) {
+function matchesHostHeader(parsed: ParsedOrigin, hostHeader: string | undefined): boolean {
+  if (!parsed.isHttp || !hostHeader) {
     return false;
   }
   const expectedHost = normalizeHostForProtocol(hostHeader, parsed.protocol);
@@ -264,6 +424,8 @@ function isOriginAllowed(
 
 /**
  * Enforces strict same-origin & anti-CSRF checks on every Host HTTP API request.
+ * Evaluates explicit `allowedOrigins` (including Electron custom protocols) before falling back
+ * to strict `Sec-Fetch-Site` + `Host` same-origin matching.
  */
 export function assertSameOriginRequest(
   req: DshHttpRequestLike,
@@ -272,32 +434,28 @@ export function assertSameOriginRequest(
   const normalizedAllowed = new Set<string>();
   if (allowedOrigins) {
     for (const candidate of allowedOrigins) {
-      const parsed = parseHttpOrigin(candidate);
+      const parsed = parseOriginHeader(candidate, { allowCustomProtocol: true });
       if (parsed) {
         normalizedAllowed.add(parsed.origin);
       }
     }
   }
+  const hasAllowedOrigins = normalizedAllowed.size > 0;
 
   const method = (req.method || 'GET').toUpperCase();
   const isStateChanging = method !== 'GET' && method !== 'HEAD';
-  const hostHeader = getHeader(req.headers, 'host');
-  const originHeader = getHeader(req.headers, 'origin');
-  const refererHeader = getHeader(req.headers, 'referer');
-  const secFetchSite = getHeader(req.headers, 'sec-fetch-site')?.trim().toLowerCase();
-  const secFetchMode = getHeader(req.headers, 'sec-fetch-mode')?.trim().toLowerCase();
-  const rawContentType = getHeader(req.headers, 'content-type')
-    ?.split(';', 1)[0]
+
+  const hostHeader = getSingleSecurityHeader(req.headers, 'host', 400);
+  const originHeader = getSingleSecurityHeader(req.headers, 'origin', 403);
+  const refererHeader = getSingleSecurityHeader(req.headers, 'referer', 403);
+  const secFetchSite = getSingleSecurityHeader(req.headers, 'sec-fetch-site', 403)
     ?.trim()
     .toLowerCase();
-
-  if (secFetchSite !== undefined && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
-    throw new HttpApiError(
-      403,
-      'CROSS_ORIGIN_FORBIDDEN',
-      'Cross-site requests are forbidden on this endpoint.',
-    );
-  }
+  const secFetchMode = getSingleSecurityHeader(req.headers, 'sec-fetch-mode', 403)
+    ?.trim()
+    .toLowerCase();
+  const rawContentTypeHeader = getSingleSecurityHeader(req.headers, 'content-type', 400);
+  const rawContentType = rawContentTypeHeader?.split(';', 1)[0]?.trim().toLowerCase();
 
   if (isStateChanging && secFetchMode === 'no-cors') {
     throw new HttpApiError(
@@ -307,29 +465,69 @@ export function assertSameOriginRequest(
     );
   }
 
-  let verifiedSameOrigin = secFetchSite === 'same-origin';
+  let matchedExplicitAllowedOrigin = false;
+  let verifiedOriginOrReferer = false;
 
   if (originHeader !== undefined) {
-    const parsedOrigin = parseHttpOrigin(originHeader);
-    if (!parsedOrigin || !isOriginAllowed(parsedOrigin, hostHeader, normalizedAllowed)) {
+    const parsedOrigin = parseOriginHeader(originHeader, {
+      allowCustomProtocol: hasAllowedOrigins,
+    });
+    if (!parsedOrigin) {
+      throw new HttpApiError(
+        403,
+        'CROSS_ORIGIN_FORBIDDEN',
+        'Request Origin header is invalid or forbidden.',
+      );
+    }
+    if (normalizedAllowed.has(parsedOrigin.origin)) {
+      matchedExplicitAllowedOrigin = true;
+      verifiedOriginOrReferer = true;
+    } else if (matchesHostHeader(parsedOrigin, hostHeader)) {
+      verifiedOriginOrReferer = true;
+    } else {
       throw new HttpApiError(
         403,
         'CROSS_ORIGIN_FORBIDDEN',
         'Request Origin header does not match the host origin.',
       );
     }
-    verifiedSameOrigin = true;
   } else if (refererHeader !== undefined) {
-    const parsedReferer = parseHttpOrigin(refererHeader);
-    if (!parsedReferer || !isOriginAllowed(parsedReferer, hostHeader, normalizedAllowed)) {
+    const parsedReferer = parseRefererOrigin(refererHeader, {
+      allowCustomProtocol: hasAllowedOrigins,
+    });
+    if (!parsedReferer) {
+      throw new HttpApiError(
+        403,
+        'CROSS_ORIGIN_FORBIDDEN',
+        'Request Referer header is invalid or forbidden.',
+      );
+    }
+    if (normalizedAllowed.has(parsedReferer.origin)) {
+      matchedExplicitAllowedOrigin = true;
+      verifiedOriginOrReferer = true;
+    } else if (matchesHostHeader(parsedReferer, hostHeader)) {
+      verifiedOriginOrReferer = true;
+    } else {
       throw new HttpApiError(
         403,
         'CROSS_ORIGIN_FORBIDDEN',
         'Request Referer header does not match the host origin.',
       );
     }
-    verifiedSameOrigin = true;
   }
+
+  // Only bypass strict Sec-Fetch-Site when Origin/Referer explicitly matched `allowedOrigins`.
+  if (!matchedExplicitAllowedOrigin) {
+    if (secFetchSite !== undefined && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+      throw new HttpApiError(
+        403,
+        'CROSS_ORIGIN_FORBIDDEN',
+        'Cross-site requests are forbidden on this endpoint.',
+      );
+    }
+  }
+
+  const verifiedSameOrigin = verifiedOriginOrReferer || secFetchSite === 'same-origin';
 
   if (isStateChanging) {
     if (!verifiedSameOrigin) {
@@ -339,11 +537,13 @@ export function assertSameOriginRequest(
         'State-changing requests must include a same-origin Origin, Referer, or Sec-Fetch-Site header.',
       );
     }
+    const { values: xrwValues } = getHeaderValues(req.headers, 'x-requested-with');
     if (
       rawContentType !== undefined &&
       SIMPLE_CSRF_CONTENT_TYPES.has(rawContentType) &&
       secFetchSite !== 'same-origin' &&
-      !getHeader(req.headers, 'x-requested-with')
+      !matchedExplicitAllowedOrigin &&
+      xrwValues.length === 0
     ) {
       throw new HttpApiError(
         403,
@@ -354,18 +554,75 @@ export function assertSameOriginRequest(
   }
 }
 
-function assertNoPrototypePollution(value: unknown, depth = 0): void {
-  if (depth > 16 || value === null || typeof value !== 'object') {
-    return;
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
   }
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      assertNoPrototypePollution(item, depth + 1);
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function validateJsonStructure(
+  value: unknown,
+  depth: number,
+  budget: { nodes: number; approxBytes: number },
+): void {
+  if (depth > MAX_JSON_DEPTH) {
+    throw new HttpApiError(
+      400,
+      'INVALID_REQUEST',
+      `Request payload exceeds maximum nesting depth of ${MAX_JSON_DEPTH}.`,
+    );
+  }
+  budget.nodes += 1;
+  if (budget.nodes > MAX_JSON_NODES) {
+    throw new HttpApiError(
+      413,
+      'PAYLOAD_TOO_LARGE',
+      `Request payload exceeds maximum JSON node limit of ${MAX_JSON_NODES}.`,
+    );
+  }
+
+  if (typeof value === 'string') {
+    budget.approxBytes += Buffer.byteLength(value, 'utf8');
+    if (budget.approxBytes > MAX_BODY_BYTES) {
+      throw new HttpApiError(
+        413,
+        'PAYLOAD_TOO_LARGE',
+        `Request payload exceeds maximum size of ${MAX_BODY_BYTES} bytes.`,
+      );
     }
     return;
   }
-  const record = value as Record<string, unknown>;
-  for (const key of Object.keys(record)) {
+
+  if (value === null || typeof value !== 'object') {
+    budget.approxBytes += 8;
+    if (budget.approxBytes > MAX_BODY_BYTES) {
+      throw new HttpApiError(
+        413,
+        'PAYLOAD_TOO_LARGE',
+        `Request payload exceeds maximum size of ${MAX_BODY_BYTES} bytes.`,
+      );
+    }
+    return;
+  }
+
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      validateJsonStructure(item, depth + 1, budget);
+    }
+    return;
+  }
+
+  if (!isPlainObject(value)) {
+    throw new HttpApiError(
+      400,
+      'INVALID_REQUEST',
+      'Request payload must contain plain JSON values.',
+    );
+  }
+
+  for (const key of Object.keys(value)) {
     if (PROTOTYPE_POLLUTION_KEYS.has(key.toLowerCase())) {
       throw new HttpApiError(
         400,
@@ -373,7 +630,15 @@ function assertNoPrototypePollution(value: unknown, depth = 0): void {
         `Request payload contains forbidden key: ${JSON.stringify(key)}`,
       );
     }
-    assertNoPrototypePollution(record[key], depth + 1);
+    budget.approxBytes += Buffer.byteLength(key, 'utf8') + 4;
+    if (budget.approxBytes > MAX_BODY_BYTES) {
+      throw new HttpApiError(
+        413,
+        'PAYLOAD_TOO_LARGE',
+        `Request payload exceeds maximum size of ${MAX_BODY_BYTES} bytes.`,
+      );
+    }
+    validateJsonStructure(value[key], depth + 1, budget);
   }
 }
 
@@ -386,7 +651,46 @@ function parseBodyObject(body: unknown, allowEmpty = false): Record<string, unkn
   }
 
   let parsed: unknown = body;
-  if (typeof parsed === 'string') {
+
+  if (Buffer.isBuffer(parsed) || parsed instanceof Uint8Array) {
+    if (parsed.byteLength === 0) {
+      if (allowEmpty) {
+        return {};
+      }
+      throw new HttpApiError(400, 'INVALID_REQUEST', 'Request body must be a JSON object.');
+    }
+    if (parsed.byteLength > MAX_BODY_BYTES) {
+      throw new HttpApiError(
+        413,
+        'PAYLOAD_TOO_LARGE',
+        `Request body exceeds maximum size of ${MAX_BODY_BYTES} bytes.`,
+      );
+    }
+    let decoded: string;
+    try {
+      decoded = UTF8_FATAL_DECODER.decode(parsed);
+    } catch {
+      throw new HttpApiError(400, 'INVALID_REQUEST', 'Request body is not valid UTF-8.');
+    }
+    if (decoded.trim().length === 0) {
+      if (allowEmpty) {
+        return {};
+      }
+      throw new HttpApiError(400, 'INVALID_REQUEST', 'Request body must be a JSON object.');
+    }
+    try {
+      parsed = JSON.parse(decoded) as unknown;
+    } catch {
+      throw new HttpApiError(400, 'INVALID_REQUEST', 'Request body is not valid JSON.');
+    }
+  } else if (typeof parsed === 'string') {
+    if (Buffer.byteLength(parsed, 'utf8') > MAX_BODY_BYTES) {
+      throw new HttpApiError(
+        413,
+        'PAYLOAD_TOO_LARGE',
+        `Request body exceeds maximum size of ${MAX_BODY_BYTES} bytes.`,
+      );
+    }
     try {
       parsed = JSON.parse(parsed) as unknown;
     } catch {
@@ -394,12 +698,12 @@ function parseBodyObject(body: unknown, allowEmpty = false): Record<string, unkn
     }
   }
 
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+  if (!isPlainObject(parsed)) {
     throw new HttpApiError(400, 'INVALID_REQUEST', 'Request body must be a JSON object.');
   }
 
-  assertNoPrototypePollution(parsed);
-  return parsed as Record<string, unknown>;
+  validateJsonStructure(parsed, 0, { nodes: 0, approxBytes: 0 });
+  return parsed;
 }
 
 function parseOptionalProfile(value: unknown): string | undefined {
@@ -467,20 +771,6 @@ function parseOptionalBoundedText(
   return value;
 }
 
-function parseOptionalPid(value: unknown): number | undefined {
-  if (value === undefined) {
-    return undefined;
-  }
-  if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0 || value > MAX_PID) {
-    throw new HttpApiError(
-      400,
-      'INVALID_REQUEST',
-      `waitPid must be a positive integer <= ${MAX_PID}.`,
-    );
-  }
-  return value;
-}
-
 function parsePluginEntryId(value: unknown): string {
   if (typeof value !== 'string' || value.length === 0) {
     throw new HttpApiError(400, 'INVALID_IDENTIFIER', 'action.id must be a non-empty string.');
@@ -505,22 +795,21 @@ function parsePlanActions(value: unknown): readonly UpgradePlanPluginAction[] {
   }
 
   return value.map((entry, idx) => {
-    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+    if (!isPlainObject(entry)) {
       throw new HttpApiError(400, 'INVALID_REQUEST', `actions[${idx}] must be an object.`);
     }
-    const item = entry as Record<string, unknown>;
-    const id = parsePluginEntryId(item.id);
-    if (typeof item.packageName !== 'string') {
+    const id = parsePluginEntryId(entry.id);
+    if (typeof entry.packageName !== 'string') {
       throw new HttpApiError(
         400,
         'INVALID_NPM_PACKAGE_NAME',
         `actions[${idx}].packageName must be a string.`,
       );
     }
-    const packageName = validateNpmPackageName(item.packageName);
+    const packageName = validateNpmPackageName(entry.packageName);
     if (
-      typeof item.action !== 'string' ||
-      !VALID_PLUGIN_DECISIONS.has(item.action as UpgradePluginDecision)
+      typeof entry.action !== 'string' ||
+      !VALID_PLUGIN_DECISIONS.has(entry.action as UpgradePluginDecision)
     ) {
       throw new HttpApiError(
         400,
@@ -528,30 +817,30 @@ function parsePlanActions(value: unknown): readonly UpgradePlanPluginAction[] {
         `actions[${idx}].action must be one of: keep, co-upgrade, quarantine, skip-pinned.`,
       );
     }
-    if (typeof item.currentVersion !== 'string') {
+    if (typeof entry.currentVersion !== 'string') {
       throw new HttpApiError(
         400,
         'INVALID_SEMVER_VERSION',
         `actions[${idx}].currentVersion must be a SemVer string.`,
       );
     }
-    const currentVersion = validateSemverVersion(item.currentVersion);
+    const currentVersion = validateSemverVersion(entry.currentVersion);
     let targetVersion: string | undefined;
-    if (item.targetVersion !== undefined) {
-      if (typeof item.targetVersion !== 'string') {
+    if (entry.targetVersion !== undefined) {
+      if (typeof entry.targetVersion !== 'string') {
         throw new HttpApiError(
           400,
           'INVALID_SEMVER_VERSION',
           `actions[${idx}].targetVersion must be a SemVer string.`,
         );
       }
-      targetVersion = validateSemverVersion(item.targetVersion);
+      targetVersion = validateSemverVersion(entry.targetVersion);
     }
     let source: 'npm' | 'github' | undefined;
-    if (item.source !== undefined) {
+    if (entry.source !== undefined) {
       if (
-        typeof item.source !== 'string' ||
-        !VALID_CO_UPGRADE_SOURCES.has(item.source as 'npm' | 'github')
+        typeof entry.source !== 'string' ||
+        !VALID_CO_UPGRADE_SOURCES.has(entry.source as 'npm' | 'github')
       ) {
         throw new HttpApiError(
           400,
@@ -559,10 +848,10 @@ function parsePlanActions(value: unknown): readonly UpgradePlanPluginAction[] {
           `actions[${idx}].source must be 'npm' or 'github'.`,
         );
       }
-      source = item.source as 'npm' | 'github';
+      source = entry.source as 'npm' | 'github';
     }
     const reason = parseOptionalBoundedText(
-      item.reason,
+      entry.reason,
       `actions[${idx}].reason`,
       MAX_REASON_LENGTH,
     );
@@ -570,7 +859,7 @@ function parsePlanActions(value: unknown): readonly UpgradePlanPluginAction[] {
     return {
       id,
       packageName,
-      action: item.action as UpgradePluginDecision,
+      action: entry.action as UpgradePluginDecision,
       currentVersion,
       ...(targetVersion !== undefined ? { targetVersion } : {}),
       ...(source !== undefined ? { source } : {}),
@@ -629,6 +918,10 @@ function jsonError(
   };
 }
 
+/**
+ * Strictly maps errors using structured error types and explicit domain error codes.
+ * Downstream error messages are logged server-side only; clients receive static safe messages.
+ */
 function mapErrorToResponse(error: unknown, logger?: DshLoggerLike): DshHttpResponseLike {
   if (error instanceof HttpApiError) {
     return jsonError(error.status, error.code, sanitizeErrorMessage(error.message), error.details);
@@ -646,49 +939,49 @@ function mapErrorToResponse(error: unknown, logger?: DshLoggerLike): DshHttpResp
 
   const rawCode = typeof errObj?.code === 'string' ? errObj.code.toUpperCase() : '';
   const rawMessage = typeof errObj?.message === 'string' ? errObj.message : '';
+  const numericStatus =
+    typeof errObj?.status === 'number'
+      ? errObj.status
+      : typeof errObj?.statusCode === 'number'
+        ? errObj.statusCode
+        : undefined;
 
-  if (
-    LOCK_ERROR_CODES.has(rawCode) ||
-    errObj?.status === 409 ||
-    errObj?.statusCode === 409 ||
-    /\block(?:ed|file| conflict)?\b/i.test(rawMessage)
-  ) {
+  if (rawCode === 'PAYLOAD_TOO_LARGE' || numericStatus === 413) {
+    logger?.warn('[dsh-update-helper/httpApi] Payload too large:', rawMessage);
+    return jsonError(413, 'PAYLOAD_TOO_LARGE', 'Request payload exceeds the allowed size limit.');
+  }
+
+  if (LOCK_ERROR_CODES.has(rawCode) || numericStatus === 409) {
+    logger?.warn('[dsh-update-helper/httpApi] Lock conflict:', rawCode || '409', rawMessage);
     return jsonError(
       409,
       'LOCK_CONFLICT',
-      sanitizeErrorMessage(
-        rawMessage || 'Another update-helper operation is currently in progress.',
-      ),
+      'Another update-helper operation is currently in progress.',
     );
   }
 
-  if (NOT_FOUND_ERROR_CODES.has(rawCode) || errObj?.status === 404 || errObj?.statusCode === 404) {
+  if (NOT_FOUND_ERROR_CODES.has(rawCode) || numericStatus === 404) {
     const code =
       rawCode === 'PLAN_NOT_FOUND' || rawCode === 'SNAPSHOT_NOT_FOUND' ? rawCode : 'NOT_FOUND';
-    return jsonError(
-      404,
-      code,
-      sanitizeErrorMessage(rawMessage || 'The requested resource was not found.'),
-    );
+    logger?.warn('[dsh-update-helper/httpApi] Resource not found:', code, rawMessage);
+    return jsonError(404, code, 'The requested resource was not found.');
   }
 
-  if (errObj?.status === 403 || errObj?.statusCode === 403) {
-    return jsonError(
-      403,
-      'FORBIDDEN',
-      sanitizeErrorMessage(rawMessage || 'Access to this operation is forbidden.'),
-    );
+  if (numericStatus === 403) {
+    logger?.warn('[dsh-update-helper/httpApi] Forbidden:', rawMessage);
+    return jsonError(403, 'FORBIDDEN', 'Access to this operation is forbidden.');
   }
 
-  if (errObj?.status === 400 || errObj?.statusCode === 400) {
-    return jsonError(
-      400,
-      'INVALID_REQUEST',
-      sanitizeErrorMessage(rawMessage || 'Invalid request parameters.'),
-    );
+  if (numericStatus === 400) {
+    logger?.warn('[dsh-update-helper/httpApi] Bad request:', rawMessage);
+    return jsonError(400, 'INVALID_REQUEST', 'Invalid request parameters.');
   }
 
-  logger?.error('[dsh-update-helper/httpApi] Unhandled route error:', rawCode || 'INTERNAL_ERROR');
+  logger?.error(
+    '[dsh-update-helper/httpApi] Unhandled route error:',
+    rawCode || 'INTERNAL_ERROR',
+    rawMessage,
+  );
   return jsonError(500, 'INTERNAL_ERROR', 'An unexpected internal error occurred.');
 }
 
@@ -934,7 +1227,16 @@ export function createHostHttpRoutes(
           }
         }
 
-        if (!all && collectedNames.length === 0) {
+        const uniqueNames = collectedNames.length > 0 ? [...new Set(collectedNames)] : undefined;
+        if (uniqueNames && uniqueNames.length > MAX_BATCH_ITEMS) {
+          throw new HttpApiError(
+            400,
+            'INVALID_REQUEST',
+            `Combined package list exceeds maximum batch size of ${MAX_BATCH_ITEMS}.`,
+          );
+        }
+
+        if (!all && (!uniqueNames || uniqueNames.length === 0)) {
           throw new HttpApiError(
             400,
             'INVALID_REQUEST',
@@ -942,7 +1244,6 @@ export function createHostHttpRoutes(
           );
         }
 
-        const uniqueNames = collectedNames.length > 0 ? [...new Set(collectedNames)] : undefined;
         const resolvedUpgrade = upgradeBeforeRestore ?? upgradeFirst;
 
         const input: RestoreQuarantinedInput = {
@@ -1112,7 +1413,6 @@ export function createHostHttpRoutes(
         }
         const planId = validateSafeIdentifier(body.planId, 'planId');
         const autoRollback = parseOptionalBoolean(body.autoRollback, 'autoRollback');
-        const waitPid = parseOptionalPid(body.waitPid);
 
         const plan = await tx.loadPlan(planId);
         if (!plan) {
@@ -1122,7 +1422,6 @@ export function createHostHttpRoutes(
         const input: ApplyPlanInput = {
           planId,
           ...(autoRollback !== undefined ? { autoRollback } : {}),
-          ...(waitPid !== undefined ? { waitPid } : {}),
           approvedByUser: true,
         };
 
@@ -1159,8 +1458,20 @@ function invokeDisposable(disposable: unknown): void {
   }
 }
 
+function disposeAll(disposables: unknown[]): void {
+  while (disposables.length > 0) {
+    const handle = disposables.pop();
+    try {
+      invokeDisposable(handle);
+    } catch {
+      // Ignore teardown errors during unload.
+    }
+  }
+}
+
 /**
  * Registers all 11 Host HTTP API routes on a DSH webserver service and returns a teardown handle.
+ * Rolls back all already-registered routes if any route registration throws.
  */
 export function registerHostHttpApi(
   webserver: DshWebServerLike,
@@ -1183,11 +1494,16 @@ export function registerHostHttpApi(
   const routes = createHostHttpRoutes(deps);
   const disposables: unknown[] = [];
 
-  for (const route of routes) {
-    const handle: unknown = registerFn(route);
-    if (handle !== undefined && handle !== null) {
-      disposables.push(handle as DshDisposable);
+  try {
+    for (const route of routes) {
+      const handle: unknown = registerFn(route);
+      if (handle !== undefined && handle !== null) {
+        disposables.push(handle as DshDisposable);
+      }
     }
+  } catch (error) {
+    disposeAll(disposables);
+    throw error;
   }
 
   let disposed = false;
@@ -1196,15 +1512,16 @@ export function registerHostHttpApi(
       return;
     }
     disposed = true;
-    while (disposables.length > 0) {
-      const handle = disposables.pop();
-      try {
-        invokeDisposable(handle);
-      } catch {
-        // Ignore teardown errors during unload.
-      }
-    }
+    disposeAll(disposables);
   };
+}
+
+function sanitizeRouteDisplay(rawPath: string): string {
+  const cleaned = rawPath
+    .split(/\r?\n/, 1)[0]
+    ?.replace(new RegExp(CONTROL_CHARS_RE.source, 'g'), '')
+    .slice(0, MAX_ROUTE_DISPLAY_LENGTH);
+  return cleaned || '/';
 }
 
 /**
@@ -1235,6 +1552,6 @@ export async function dispatchHostHttpRequest(
   return jsonError(
     404,
     'ROUTE_NOT_FOUND',
-    `Unknown endpoint: ${normalizedMethod} ${sanitizeErrorMessage(rawPath)}`,
+    `Unknown endpoint: ${normalizedMethod} ${sanitizeRouteDisplay(rawPath)}`,
   );
 }

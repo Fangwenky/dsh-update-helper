@@ -77,7 +77,11 @@ describe('cross-platform out-of-band rescue scripts (rescue.{sh,command,bat})', 
     expect(content.startsWith('@echo off\r\n')).toBe(true);
     // Every newline must be CRLF
     expect(content.replace(/\r\n/g, '')).not.toContain('\n');
-    expect(content).toContain('where node');
+    expect(content).toContain('where node.exe 2^>nul');
+    expect(content).not.toContain('enabledelayedexpansion');
+    expect(content).toContain('set "RESCUE_CMD="');
+    expect(content).toContain(':check_node');
+    expect(content).toContain('if exist "%~1\\*" goto :eof');
     expect(content).toContain(
       '%LOCALAPPDATA%\\Programs\\DeepSeek Harness\\resources\\node\\node.exe',
     );
@@ -85,11 +89,43 @@ describe('cross-platform out-of-band rescue scripts (rescue.{sh,command,bat})', 
     expect(content).toContain('rollback');
     expect(content).toContain('safe-mode');
     expect(content).toContain('doctor');
+    expect(content).toContain('pause');
 
-    const systemIdx = content.indexOf('where node');
+    const systemIdx = content.indexOf('where node.exe');
     const bundledIdx = content.indexOf('%LOCALAPPDATA%\\Programs\\DeepSeek Harness\\resources');
     expect(systemIdx).toBeGreaterThan(-1);
     expect(bundledIdx).toBeGreaterThan(systemIdx);
+  });
+
+  it('hardens rescue scripts against batch injection, unescaped %, invalid defaultProfile, directories, and double-click exit (P0-1, P1-14, P2-7)', () => {
+    // Rejects invalid defaultProfile via validateSafeIdentifier
+    expect(() => buildWindowsRescueScript({ defaultProfile: 'web & calc.exe' })).toThrow();
+    expect(() => buildLinuxRescueScript({ defaultProfile: '../evil' })).toThrow();
+    expect(() => buildMacOsRescueScript({ defaultProfile: 'CON' })).toThrow();
+
+    // Rejects double quotes in cliBinPath (never silently strips)
+    expect(() => buildWindowsRescueScript({ cliBinPath: 'C:\\evil"&calc.exe\\bin.js' })).toThrow();
+    expect(() => buildLinuxRescueScript({ cliBinPath: '/tmp/"evil"/bin.js' })).toThrow();
+
+    // Escapes literal `%` -> `%%` in Windows .bat and preserves valid `!` without delayed expansion
+    const bat = buildWindowsRescueScript({
+      cliBinPath: 'C:\\Users\\alice!100%\\dsh\\bin.js',
+      dshHomeDir: 'C:\\Custom%Home!\\.dsh',
+      defaultProfile: 'desktop',
+    });
+    expect(bat).toContain('set "EMBEDDED_CLI_BIN=C:\\Users\\alice!100%%\\dsh\\bin.js"');
+    expect(bat).toContain('set "EMBEDDED_DSH_HOME=C:\\Custom%%Home!\\.dsh"');
+    expect(bat).not.toContain('enabledelayedexpansion');
+
+    // Linux & macOS check `[ -f "$bin" ] && [ -x "$bin" ]` and macOS uses `${PATH:-}` + interactive pause
+    const linux = buildLinuxRescueScript({ dshHomeDir: '/opt/custom-dsh' });
+    expect(linux).toContain('[ -f "$bin" ] && [ -x "$bin" ]');
+    expect(linux).toContain("EMBEDDED_DSH_HOME='/opt/custom-dsh'");
+
+    const macos = buildMacOsRescueScript({ dshHomeDir: '/opt/custom-dsh' });
+    expect(macos).toContain('[ -f "$bin" ] && [ -x "$bin" ]');
+    expect(macos).toContain('${PATH:-}');
+    expect(macos).toContain('Press Enter to close...');
   });
 
   it('atomically generates rescue.sh, rescue.command, and rescue.bat under <dshHomeDir>/update-helper/', async () => {

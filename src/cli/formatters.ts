@@ -10,6 +10,28 @@ import type {
 
 export const CLI_VERSION = '0.1.0' as const;
 
+const ESC = '\u001b';
+const BEL = '\u0007';
+const CSI_C1 = '\u009b';
+const ANSI_ESCAPE_RE = new RegExp(
+  `(?:${ESC}\\][^${BEL}${ESC}]*(?:${BEL}|${ESC}\\\\)|${ESC}\\[[0-?]*[ -/]*[@-~]|${ESC}[@-_]|${CSI_C1}[0-?]*[ -/]*[@-~])`,
+  'g',
+);
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentional stripping of ASCII control chars (except \t) in single-line terminal values
+const TERMINAL_CONTROL_RE = /[\u0000-\u0008\u000a-\u001f\u007f-\u009f]/g;
+
+/**
+ * Strips ANSI escape sequences (CSI/OSC/C1) and ASCII control characters from dynamic text
+ * before printing to a terminal, preventing log/terminal spoofing.
+ */
+export function stripTerminalControlChars(value: string): string {
+  return value.replace(ANSI_ESCAPE_RE, '').replace(TERMINAL_CONTROL_RE, ' ');
+}
+
+function clean(value: string): string {
+  return stripTerminalControlChars(value);
+}
+
 export function formatJson(value: unknown): string {
   return `${JSON.stringify(value, null, 2)}\n`;
 }
@@ -55,11 +77,11 @@ export function formatHelpText(): string {
 
 export function formatPreflightReport(report: PreflightReport): string {
   const lines: string[] = [
-    `Preflight Report (${report.reportId})`,
-    `  Distribution : ${report.env.distribution} (${report.env.platform}/${report.env.arch})`,
-    `  Profile      : ${report.env.activeProfile}`,
-    `  DSH Version  : ${report.env.dshVersion} -> ${report.targetDshVersion}${report.isDowngrade ? ' (DOWNGRADE)' : ''}`,
-    `  Node Runtime : ${report.env.nodeRuntime.version} (${report.env.nodeRuntime.source})`,
+    `Preflight Report (${clean(report.reportId)})`,
+    `  Distribution : ${clean(report.env.distribution)} (${clean(report.env.platform)}/${clean(report.env.arch)})`,
+    `  Profile      : ${clean(report.env.activeProfile)}`,
+    `  DSH Version  : ${clean(report.env.dshVersion)} -> ${clean(report.targetDshVersion)}${report.isDowngrade ? ' (DOWNGRADE)' : ''}`,
+    `  Node Runtime : ${clean(report.env.nodeRuntime.version)} (${clean(report.env.nodeRuntime.source)})`,
     `  Summary      : total=${report.counts.total}, blocking=${report.counts.blocking}, co-upgrade=${report.counts.coUpgradeAvailable}, unknown=${report.counts.unknown}, compatible=${report.counts.compatible}, quarantined=${report.counts.quarantined}`,
   ];
 
@@ -73,9 +95,11 @@ export function formatPreflightReport(report: PreflightReport): string {
     lines.push('');
     lines.push('Host Safety Gates:');
     for (const gate of report.hostGates) {
-      lines.push(`  [${gate.severity.toUpperCase()}] ${gate.code}: ${gate.title}`);
-      lines.push(`    Detail     : ${gate.detail}`);
-      lines.push(`    Remediation: ${gate.remediation}`);
+      lines.push(
+        `  [${clean(gate.severity).toUpperCase()}] ${clean(gate.code)}: ${clean(gate.title)}`,
+      );
+      lines.push(`    Detail     : ${clean(gate.detail)}`);
+      lines.push(`    Remediation: ${clean(gate.remediation)}`);
     }
   }
 
@@ -83,7 +107,7 @@ export function formatPreflightReport(report: PreflightReport): string {
     lines.push('');
     lines.push('Breaking Changes:');
     for (const item of report.breakingChangesSummary) {
-      lines.push(`  - ${item}`);
+      lines.push(`  - ${clean(item)}`);
     }
   }
 
@@ -93,13 +117,13 @@ export function formatPreflightReport(report: PreflightReport): string {
     lines.push('Plugins Requiring Attention:');
     for (const plugin of noteworthy) {
       const targetSuffix = plugin.coUpgradeCandidate
-        ? ` -> ${plugin.coUpgradeCandidate.version} (${plugin.coUpgradeCandidate.source})`
+        ? ` -> ${clean(plugin.coUpgradeCandidate.version)} (${clean(plugin.coUpgradeCandidate.source)})`
         : '';
       lines.push(
-        `  [${plugin.risk}] ${plugin.packageName}@${plugin.currentVersion}${targetSuffix} -> action: ${plugin.recommendedAction}`,
+        `  [${clean(plugin.risk)}] ${clean(plugin.packageName)}@${clean(plugin.currentVersion)}${targetSuffix} -> action: ${clean(plugin.recommendedAction)}`,
       );
       for (const reason of plugin.reasons) {
-        lines.push(`    - ${reason}`);
+        lines.push(`    - ${clean(reason)}`);
       }
     }
   }
@@ -111,7 +135,7 @@ export function formatPreflightReport(report: PreflightReport): string {
     );
   } else if (report.counts.blocking > 0) {
     lines.push(
-      `Result: BLOCKED by ${report.counts.blocking} incompatible plugin(s). Generate a plan with: dsh-update-helper plan --target ${report.targetDshVersion}`,
+      `Result: BLOCKED by ${report.counts.blocking} incompatible plugin(s). Generate a plan with: dsh-update-helper plan --target ${clean(report.targetDshVersion)}`,
     );
   } else {
     lines.push('Result: READY. No blocking host gates or incompatible plugins detected.');
@@ -135,11 +159,11 @@ export function formatUpgradePlan(plan: UpgradePlan, outPath?: string): string {
   }
 
   const lines: string[] = [
-    `Upgrade Plan (${plan.planId})`,
-    `  Report ID      : ${plan.reportId}`,
-    `  Profile        : ${plan.profile}`,
-    `  Track          : ${plan.track}`,
-    `  Target         : ${plan.fromDshVersion} -> ${plan.targetDshVersion}${plan.isDowngrade ? ' (DOWNGRADE)' : ''}`,
+    `Upgrade Plan (${clean(plan.planId)})`,
+    `  Report ID      : ${clean(plan.reportId)}`,
+    `  Profile        : ${clean(plan.profile)}`,
+    `  Track          : ${clean(plan.track)}`,
+    `  Target         : ${clean(plan.fromDshVersion)} -> ${clean(plan.targetDshVersion)}${plan.isDowngrade ? ' (DOWNGRADE)' : ''}`,
     `  Snapshot       : ${plan.createSnapshot ? 'enabled' : 'disabled'}`,
     `  Auto-Rollback  : ${plan.autoRollback ? 'enabled' : 'disabled'}`,
     `  Plugin Actions : co-upgrade=${counts.coUpgrade}, quarantine=${counts.quarantine}, keep=${counts.keep}, skip-pinned=${counts.skipPinned}`,
@@ -150,19 +174,19 @@ export function formatUpgradePlan(plan: UpgradePlan, outPath?: string): string {
     lines.push('Planned Actions:');
     for (const action of plan.actions) {
       const ver = action.targetVersion
-        ? `${action.currentVersion} -> ${action.targetVersion}`
-        : action.currentVersion;
-      lines.push(`  - [${action.action}] ${action.packageName} (${ver})`);
+        ? `${clean(action.currentVersion)} -> ${clean(action.targetVersion)}`
+        : clean(action.currentVersion);
+      lines.push(`  - [${clean(action.action)}] ${clean(action.packageName)} (${ver})`);
     }
   }
 
   if (outPath) {
     lines.push('');
-    lines.push(`Saved plan to: ${outPath}`);
-    lines.push(`Apply with   : dsh-update-helper apply --plan "${outPath}"`);
+    lines.push(`Saved plan to: ${clean(outPath)}`);
+    lines.push(`Apply with   : dsh-update-helper apply --plan "${clean(outPath)}"`);
   } else {
     lines.push('');
-    lines.push(`Apply with   : dsh-update-helper apply --plan ${plan.planId}`);
+    lines.push(`Apply with   : dsh-update-helper apply --plan ${clean(plan.planId)}`);
   }
 
   return `${lines.join('\n')}\n`;
@@ -170,31 +194,31 @@ export function formatUpgradePlan(plan: UpgradePlan, outPath?: string): string {
 
 export function formatExecutionState(state: UpgradeExecutionState): string {
   const lines: string[] = [
-    `Upgrade Execution (${state.executionId})`,
-    `  Plan ID     : ${state.planId}`,
-    `  Track       : ${state.track}`,
-    `  Profile     : ${state.profile}`,
-    `  Target      : ${state.fromDshVersion} -> ${state.targetDshVersion}`,
-    `  Phase       : ${state.phase} (${state.progressPercent}%)`,
+    `Upgrade Execution (${clean(state.executionId)})`,
+    `  Plan ID     : ${clean(state.planId)}`,
+    `  Track       : ${clean(state.track)}`,
+    `  Profile     : ${clean(state.profile)}`,
+    `  Target      : ${clean(state.fromDshVersion)} -> ${clean(state.targetDshVersion)}`,
+    `  Phase       : ${clean(state.phase)} (${state.progressPercent}%)`,
   ];
 
   if (state.snapshotId) {
-    lines.push(`  Snapshot ID : ${state.snapshotId}`);
+    lines.push(`  Snapshot ID : ${clean(state.snapshotId)}`);
   }
   if (state.steps.length > 0) {
     lines.push('');
     lines.push('Steps:');
     for (const step of state.steps) {
-      const summary = step.summary ? ` - ${step.summary}` : '';
-      const err = step.error ? ` [error: ${step.error}]` : '';
-      lines.push(`  [${step.status}] ${step.title}${summary}${err}`);
+      const summary = step.summary ? ` - ${clean(step.summary)}` : '';
+      const err = step.error ? ` [error: ${clean(step.error)}]` : '';
+      lines.push(`  [${clean(step.status)}] ${clean(step.title)}${summary}${err}`);
     }
   }
   if (state.failedPlugins && state.failedPlugins.length > 0) {
-    lines.push(`  Failed Plugins: ${state.failedPlugins.join(', ')}`);
+    lines.push(`  Failed Plugins: ${state.failedPlugins.map(clean).join(', ')}`);
   }
   if (state.error) {
-    lines.push(`  Error       : ${state.error}`);
+    lines.push(`  Error       : ${clean(state.error)}`);
   }
 
   return `${lines.join('\n')}\n`;
@@ -203,9 +227,9 @@ export function formatExecutionState(state: UpgradeExecutionState): string {
 export function formatRollbackResult(result: RollbackResult): string {
   const lines: string[] = [
     `Rollback ${result.success ? 'SUCCEEDED' : 'FAILED'}`,
-    `  Snapshot ID      : ${result.snapshotId}`,
-    `  Profile          : ${result.profile}`,
-    `  Restored DSH     : ${result.restoredDshVersion}`,
+    `  Snapshot ID      : ${clean(result.snapshotId)}`,
+    `  Profile          : ${clean(result.profile)}`,
+    `  Restored DSH     : ${clean(result.restoredDshVersion)}`,
     `  Host Downgraded  : ${result.hostDowngraded ? 'yes' : 'no'}`,
     `  Restored Files   : ${result.restoredFiles.length}`,
     `  Restored Plugins : ${result.restoredPlugins.length}`,
@@ -215,11 +239,11 @@ export function formatRollbackResult(result: RollbackResult): string {
     lines.push('');
     lines.push('Warnings:');
     for (const warning of result.warnings) {
-      lines.push(`  - ${warning}`);
+      lines.push(`  - ${clean(warning)}`);
     }
   }
   if (result.error) {
-    lines.push(`  Error            : ${result.error}`);
+    lines.push(`  Error            : ${clean(result.error)}`);
   }
 
   return `${lines.join('\n')}\n`;
@@ -231,18 +255,18 @@ export function formatSafeModeResult(result: {
 }): string {
   const lines: string[] = [
     'Safe Mode Enabled',
-    `  Snapshot ID      : ${result.snapshot.snapshotId}`,
-    `  Profile          : ${result.snapshot.profile}`,
+    `  Snapshot ID      : ${clean(result.snapshot.snapshotId)}`,
+    `  Profile          : ${clean(result.snapshot.profile)}`,
     `  Disabled Plugins : ${result.disabledPlugins.length}`,
   ];
 
   for (const pkg of result.disabledPlugins) {
-    lines.push(`    - ${pkg}`);
+    lines.push(`    - ${clean(pkg)}`);
   }
 
   lines.push('');
   lines.push(
-    `Restore previous state with: dsh-update-helper rollback ${result.snapshot.snapshotId} --profile ${result.snapshot.profile}`,
+    `Restore previous state with: dsh-update-helper rollback ${clean(result.snapshot.snapshotId)} --profile ${clean(result.snapshot.profile)}`,
   );
   return `${lines.join('\n')}\n`;
 }
@@ -255,10 +279,10 @@ export function formatRestoreQuarantinedResult(result: RestoreQuarantinedResult)
   ];
 
   for (const pkg of result.restored) {
-    lines.push(`  [OK] ${pkg}`);
+    lines.push(`  [OK] ${clean(pkg)}`);
   }
   for (const item of result.failed) {
-    lines.push(`  [FAILED] ${item.packageName}: ${item.error}`);
+    lines.push(`  [FAILED] ${clean(item.packageName)}: ${clean(item.error)}`);
   }
 
   return `${lines.join('\n')}\n`;
@@ -266,8 +290,8 @@ export function formatRestoreQuarantinedResult(result: RestoreQuarantinedResult)
 
 export function formatDoctorReport(report: DoctorReport): string {
   const lines: string[] = [
-    `Doctor Report (${report.profile}) - ${report.healthy ? 'HEALTHY' : 'ISSUES DETECTED'}`,
-    `  Checked At      : ${report.checkedAt}`,
+    `Doctor Report (${clean(report.profile)}) - ${report.healthy ? 'HEALTHY' : 'ISSUES DETECTED'}`,
+    `  Checked At      : ${clean(report.checkedAt)}`,
     `  Pending Plan    : ${report.pendingPlanPresent ? 'present' : 'none'}`,
     `  Stale Lock      : ${report.staleLockDetected ? 'detected' : 'none'}`,
     `  .bak-* Files    : ${report.detectedBakFiles.length}`,
@@ -275,7 +299,7 @@ export function formatDoctorReport(report: DoctorReport): string {
 
   if (report.detectedBakFiles.length > 0) {
     for (const file of report.detectedBakFiles) {
-      lines.push(`    - ${file}`);
+      lines.push(`    - ${clean(file)}`);
     }
   }
 
@@ -285,9 +309,9 @@ export function formatDoctorReport(report: DoctorReport): string {
     for (const issue of report.issues) {
       const fixedLabel = issue.fixed ? ' [FIXED]' : issue.fixable ? ' [fixable]' : '';
       lines.push(
-        `  [${issue.severity.toUpperCase()}] ${issue.code}${fixedLabel}: ${issue.message}`,
+        `  [${clean(issue.severity).toUpperCase()}] ${clean(issue.code)}${fixedLabel}: ${clean(issue.message)}`,
       );
-      lines.push(`    Remediation: ${issue.remediation}`);
+      lines.push(`    Remediation: ${clean(issue.remediation)}`);
     }
   }
 
@@ -299,15 +323,17 @@ export function formatManualRecoveryGuidance(options: {
   readonly profile?: string;
   readonly snapshotId?: string;
   readonly error?: string;
+  readonly exitCode?: number;
 }): string {
-  const home = options.dshHomeDir ?? '~/.dsh';
-  const profileFlag = options.profile ? ` --profile ${options.profile}` : '';
-  const snapshotArg = options.snapshotId ? ` ${options.snapshotId}` : '';
+  const home = clean(options.dshHomeDir ?? '~/.dsh');
+  const profileFlag = options.profile ? ` --profile ${clean(options.profile)}` : '';
+  const snapshotArg = options.snapshotId ? ` ${clean(options.snapshotId)}` : '';
+  const codeSuffix = options.exitCode !== undefined ? ` (Exit Code ${options.exitCode})` : '';
 
   const lines: string[] = [
-    '!!! MANUAL RECOVERY REQUIRED (Exit Code 5) !!!',
+    `!!! MANUAL RECOVERY REQUIRED${codeSuffix} !!!`,
     options.error
-      ? `Cause: ${options.error}`
+      ? `Cause: ${clean(options.error)}`
       : 'Cause: Upgrade failed and automatic rollback did not succeed.',
     '',
     'Follow these recovery steps:',

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import type { CliExitCode } from '../core/types.js';
+import { CLI_EXIT_CODES, type CliExitCode } from '../core/types.js';
 import { type CliDependencies, runCli } from './commands.js';
 
 export { type CliDependencies, type CliOutputStream, type CliStreams, runCli } from './commands.js';
@@ -51,7 +51,13 @@ export function isDirectCliExecution(
 }
 
 if (isDirectCliExecution()) {
-  void main().then((exitCode) => {
-    process.exitCode = exitCode;
-  });
+  void main()
+    .then((exitCode) => {
+      process.exitCode = exitCode;
+    })
+    .catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`Fatal CLI error: ${message}\n`);
+      process.exitCode = CLI_EXIT_CODES.RUNTIME_ERROR;
+    });
 }

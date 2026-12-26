@@ -9,7 +9,11 @@ export {
   type HostHttpApiDependencies,
   type HostRuntimeState,
   HttpApiError,
+  MAX_BODY_BYTES,
+  MAX_JSON_DEPTH,
+  MAX_JSON_NODES,
   registerHostHttpApi,
+  safeOptionalHttpsUrl,
   sanitizeErrorMessage,
 } from './httpApi.js';
 export {

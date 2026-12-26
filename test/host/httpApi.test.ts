@@ -16,10 +16,15 @@ import type {
   UpgradePlan,
 } from '../../src/core/types.js';
 import {
+  MAX_BODY_BYTES,
+  MAX_JSON_DEPTH,
+  MAX_JSON_NODES,
+  buildUpgradeTargetInfo,
   createHostHttpRoutes,
   createHostRuntimeState,
   dispatchHostHttpRequest,
   registerHostHttpApi,
+  sanitizeErrorMessage,
 } from '../../src/host/httpApi.js';
 
 function createMockEnv(profile = 'web'): HostEnvironmentInfo {
@@ -642,5 +647,275 @@ describe('Host HTTP API routes & auth contract', () => {
     teardown();
     teardown(); // idempotent
     expect(disposeCalls).toHaveLength(11);
+  });
+
+  it('supports explicit allowedOrigins (including Electron custom protocols) over Sec-Fetch-Site while rejecting file://, trailing slashes, and no-cors (P1-1, P2-2)', async () => {
+    const { preflight, tx } = createMockServices();
+    const routes = createHostHttpRoutes({
+      preflight,
+      tx,
+      allowedOrigins: ['app://dsh-desktop', 'https://panel.local:8443'],
+    });
+
+    // Electron custom protocol Origin in allowedOrigins succeeds even with Sec-Fetch-Site: cross-site
+    const customProtoRes = await dispatchHostHttpRequest(routes, {
+      method: 'POST',
+      path: API_ROUTES.PREFLIGHT,
+      headers: {
+        host: '127.0.0.1:3000',
+        origin: 'app://dsh-desktop',
+        'sec-fetch-site': 'cross-site',
+        'content-type': 'application/json',
+      },
+      body: {},
+    });
+    expect(customProtoRes.status).toBe(200);
+
+    // Still blocks Sec-Fetch-Mode: no-cors on write requests even for allowedOrigins
+    const noCorsRes = await dispatchHostHttpRequest(routes, {
+      method: 'POST',
+      path: API_ROUTES.PREFLIGHT,
+      headers: {
+        host: '127.0.0.1:3000',
+        origin: 'app://dsh-desktop',
+        'sec-fetch-mode': 'no-cors',
+        'content-type': 'application/json',
+      },
+      body: {},
+    });
+    expect(noCorsRes.status).toBe(403);
+
+    // Rejects file:// even if passed in allowedOrigins
+    const fileRoutes = createHostHttpRoutes({
+      preflight,
+      tx,
+      allowedOrigins: ['file://localhost'],
+    });
+    const fileOriginRes = await dispatchHostHttpRequest(fileRoutes, {
+      method: 'POST',
+      path: API_ROUTES.PREFLIGHT,
+      headers: {
+        host: '127.0.0.1:3000',
+        origin: 'file://localhost',
+      },
+      body: {},
+    });
+    expect(fileOriginRes.status).toBe(403);
+
+    // Rejects Origin with trailing slash or path
+    for (const badOrigin of ['http://127.0.0.1:3000/', 'http://127.0.0.1:3000/app']) {
+      const res = await dispatchHostHttpRequest(routes, {
+        method: 'POST',
+        path: API_ROUTES.PREFLIGHT,
+        headers: {
+          host: '127.0.0.1:3000',
+          origin: badOrigin,
+          'sec-fetch-site': 'same-origin',
+        },
+        body: {},
+      });
+      expect(res.status).toBe(403);
+    }
+  });
+
+  it('rejects duplicate case-variant or empty-array security headers (P1-2)', async () => {
+    const { preflight, tx } = createMockServices();
+    const routes = createHostHttpRoutes({ preflight, tx });
+
+    const duplicateOrigin = await dispatchHostHttpRequest(routes, {
+      method: 'POST',
+      path: API_ROUTES.PREFLIGHT,
+      headers: {
+        host: '127.0.0.1:3000',
+        Origin: 'http://127.0.0.1:3000',
+        origin: 'https://evil.example',
+      },
+      body: {},
+    });
+    expect(duplicateOrigin.status).toBe(403);
+
+    const emptyArraySecFetch = await dispatchHostHttpRequest(routes, {
+      method: 'GET',
+      path: API_ROUTES.STATUS,
+      headers: {
+        host: '127.0.0.1:3000',
+        'sec-fetch-site': [],
+      },
+    });
+    expect(emptyArraySecFetch.status).toBe(403);
+
+    const multiHost = await dispatchHostHttpRequest(routes, {
+      method: 'GET',
+      path: API_ROUTES.STATUS,
+      headers: {
+        host: ['127.0.0.1:3000', 'evil.example'],
+      },
+    });
+    expect(multiHost.status).toBe(400);
+  });
+
+  it('parses Buffer/Uint8Array JSON bodies, rejects invalid UTF-8, oversized payloads (413), deep nesting, and excessive nodes (P1-3, P1-4, P1-5)', async () => {
+    const { preflight, tx } = createMockServices();
+    const routes = createHostHttpRoutes({ preflight, tx });
+
+    // Valid Buffer JSON body
+    const bufRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq(
+        'POST',
+        API_ROUTES.PLUGIN_PIN,
+        Buffer.from(JSON.stringify({ packageName: 'sample-plugin', pinned: true }), 'utf8'),
+      ),
+    );
+    expect(bufRes.status).toBe(200);
+
+    // Invalid UTF-8 bytes in Uint8Array -> 400
+    const badUtf8Res = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.PLUGIN_PIN, new Uint8Array([0xff, 0xfe, 0xfd])),
+    );
+    expect(badUtf8Res.status).toBe(400);
+
+    // Oversized Buffer -> 413 PAYLOAD_TOO_LARGE
+    const hugeBuf = Buffer.alloc(MAX_BODY_BYTES + 16, 0x20);
+    const tooLargeRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.PREFLIGHT, hugeBuf),
+    );
+    expect(tooLargeRes.status).toBe(413);
+    expect((tooLargeRes.body as { error: { code: string } }).error.code).toBe('PAYLOAD_TOO_LARGE');
+
+    // Deeply nested object beyond MAX_JSON_DEPTH -> 400 (never silently skipped!)
+    let deep: Record<string, unknown> = { leaf: true };
+    for (let i = 0; i <= MAX_JSON_DEPTH + 2; i += 1) {
+      deep = { nested: deep };
+    }
+    const deepRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.PREFLIGHT, deep),
+    );
+    expect(deepRes.status).toBe(400);
+
+    // Excessive JSON nodes beyond MAX_JSON_NODES -> 413
+    const manyNodes = { items: Array.from({ length: MAX_JSON_NODES + 5 }, (_, idx) => idx) };
+    const nodesRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.PREFLIGHT, manyNodes),
+    );
+    expect(nodesRes.status).toBe(413);
+  });
+
+  it('does not misclassify pnpm-lock.yaml or ENOENT as 409/404 and returns static safe messages (P1-6)', async () => {
+    const { preflight, tx } = createMockServices();
+    const routes = createHostHttpRoutes({ preflight, tx });
+
+    // Error mentioning pnpm-lock.yaml must NOT be misclassified as 409 LOCK_CONFLICT
+    vi.mocked(tx.createSnapshot).mockRejectedValueOnce(
+      new Error('Failed to read /Users/alice/My Docs/pnpm-lock.yaml'),
+    );
+    const pnpmRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.SNAPSHOTS, {}),
+    );
+    expect(pnpmRes.status).toBe(500);
+    expect((pnpmRes.body as { error: { code: string } }).error.code).toBe('INTERNAL_ERROR');
+
+    // Raw ENOENT must NOT be misclassified as 404
+    vi.mocked(tx.createSnapshot).mockRejectedValueOnce(
+      Object.assign(new Error('ENOENT: no such file /secret/internal.bin'), { code: 'ENOENT' }),
+    );
+    const enoentRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.SNAPSHOTS, {}),
+    );
+    expect(enoentRes.status).toBe(500);
+    expect(JSON.stringify(enoentRes.body)).not.toContain('/secret');
+  });
+
+  it('enforces P2 HTTP hardening: ignores waitPid on /apply, redacts complex paths, preserves 404 route path, caps merged quarantine batch, invalidates reportsById, sanitizes releaseNotesUrl, and rolls back partial registration', async () => {
+    const { preflight, tx } = createMockServices();
+    const state = createHostRuntimeState();
+    const routes = createHostHttpRoutes({ preflight, tx, state });
+
+    // POST /apply ignores waitPid (CLI-only field)
+    await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.APPLY, {
+        planId: 'plan-001',
+        waitPid: 9999,
+      }),
+    );
+    expect(tx.applyPlan).toHaveBeenCalledWith({
+      planId: 'plan-001',
+      approvedByUser: true,
+    });
+
+    // 404 ROUTE_NOT_FOUND preserves route path instead of turning it into <path>
+    const notFoundRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('GET', '/dsh-update-helper/api/unknown-route'),
+    );
+    expect(notFoundRes.status).toBe(404);
+    expect((notFoundRes.body as { error: { message: string } }).error.message).toContain(
+      '/dsh-update-helper/api/unknown-route',
+    );
+
+    // sanitizeErrorMessage redacts spaces, @scope, ~/, UNC, and Windows forward-slash paths
+    expect(sanitizeErrorMessage('Failed reading "/Users/alice/My Docs/secret.json"')).not.toContain(
+      'alice',
+    );
+    expect(
+      sanitizeErrorMessage('Missing /opt/dsh/node_modules/@deepseek-ai/dsh/index.js'),
+    ).not.toContain('@deepseek-ai');
+    expect(sanitizeErrorMessage('Bad file ~/.dsh/profiles/web/package.json')).not.toContain('.dsh');
+    expect(sanitizeErrorMessage('UNC \\\\fileserver\\share\\secret\\file.txt')).not.toContain(
+      'fileserver',
+    );
+    expect(sanitizeErrorMessage('Win C:/Users/alice/AppData/secret.json')).not.toContain('alice');
+
+    // quarantine-restore merged batch > 200 -> 400
+    const batch200 = Array.from({ length: 200 }, (_, i) => `pkg-${i}`);
+    const overBatchRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.QUARANTINE_RESTORE, {
+        packageName: 'extra-pkg-201',
+        packageNames: batch200,
+      }),
+    );
+    expect(overBatchRes.status).toBe(400);
+
+    // invalidateReports clears reportsById too
+    const report = createMockReport('web');
+    state.recordReport(report);
+    expect(state.getReportById(report.reportId)).not.toBeNull();
+    state.invalidateReports('web');
+    expect(state.getReportById(report.reportId)).toBeNull();
+
+    // buildUpgradeTargetInfo strips unsafe releaseNotesUrl
+    const safeTarget = buildUpgradeTargetInfo('0.3.2', {
+      ...createMockRelease(),
+      releaseNotesUrl: 'javascript:alert(1)',
+    });
+    expect(safeTarget.releaseNotesUrl).toBeUndefined();
+
+    // registerHostHttpApi rolls back already-registered routes if a later registration throws
+    const rolledBack: number[] = [];
+    let count = 0;
+    expect(() =>
+      registerHostHttpApi(
+        {
+          registerRoute() {
+            count += 1;
+            if (count === 4) {
+              throw new Error('Route registration boom');
+            }
+            const id = count;
+            return () => rolledBack.push(id);
+          },
+        },
+        { preflight, tx },
+      ),
+    ).toThrow('Route registration boom');
+    expect(rolledBack).toEqual([3, 2, 1]);
   });
 });
