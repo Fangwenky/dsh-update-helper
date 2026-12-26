@@ -1,0 +1,8 @@
+node_modules/
+lib/
+dist/
+coverage/
+*.tgz
+.DS_Store
+.env
+.env.*
