@@ -1,0 +1,391 @@
+import type {
+  BreakingRuleset,
+  DoctorReport,
+  DshReleaseChannel,
+  HostEnvironmentInfo,
+  PendingDesktopPlan,
+  PluginCompatibilityAssessment,
+  PluginFiberState,
+  PreflightReport,
+  QuarantineRecord,
+  ReleaseInfo,
+  RollbackResult,
+  SnapshotManifest,
+  SnapshotTrigger,
+  UpgradeExecutionState,
+  UpgradePlan,
+  UpgradePlanPluginAction,
+  UpgradeTargetInfo,
+  UserPreferences,
+} from './types.js';
+
+// ---------------------------------------------------------------------------
+// 1. Canonical Route, Tool, and Slot Identifiers (Shared across Lanes C & D)
+// ---------------------------------------------------------------------------
+
+export const API_BASE_PATH = '/dsh-update-helper/api' as const;
+
+export const API_ROUTES = {
+  STATUS: `${API_BASE_PATH}/status`,
+  PREFLIGHT: `${API_BASE_PATH}/preflight`,
+  PLUGIN_TOGGLE: `${API_BASE_PATH}/plugins/toggle`,
+  PLUGIN_PIN: `${API_BASE_PATH}/plugins/pin`,
+  QUARANTINE_RESTORE: `${API_BASE_PATH}/plugins/quarantine-restore`,
+  SNAPSHOTS: `${API_BASE_PATH}/snapshots`,
+  ROLLBACK: `${API_BASE_PATH}/rollback`,
+  PLAN: `${API_BASE_PATH}/plan`,
+  APPLY: `${API_BASE_PATH}/apply`,
+  EXECUTION_STATE: `${API_BASE_PATH}/execution-state`,
+} as const;
+
+export const MODEL_TOOL_NAMES = {
+  STATUS: 'update_helper_status',
+  PREFLIGHT: 'update_helper_preflight',
+  EXPLAIN_ISSUE: 'update_helper_explain_issue',
+  SNAPSHOT: 'update_helper_snapshot',
+  APPLY_PLAN: 'update_helper_apply_plan',
+  ROLLBACK: 'update_helper_rollback',
+} as const;
+
+export const DSH_SLOT_IDS = {
+  SETTINGS_SECTION_ID: 'dsh-update-helper',
+  SETTINGS_SECTION_GROUP: 'plugins',
+  SETTINGS_SECTION_ORDER: 18,
+  REGISTRANT: 'dsh-update-helper',
+  TOOLVIEW_KEY: MODEL_TOOL_NAMES.PREFLIGHT,
+} as const;
+
+// ---------------------------------------------------------------------------
+// 2. Service Layer Contracts (Implemented by Lanes A & B, Consumed by Lane C)
+// ---------------------------------------------------------------------------
+
+export interface PreflightOptions {
+  readonly targetDshVersion?: string;
+  readonly channel?: DshReleaseChannel;
+  readonly profile?: string;
+  readonly forceRefresh?: boolean;
+  readonly offline?: boolean;
+}
+
+export interface IssueExplanation {
+  readonly found: boolean;
+  readonly title: string;
+  readonly summary: string;
+  readonly remediation: string;
+  readonly ruleId?: string;
+  readonly introducedInDsh?: string;
+  readonly upgradeGuideUrl?: string;
+}
+
+export interface PreflightService {
+  detectEnvironment(options?: { readonly profile?: string }): Promise<HostEnvironmentInfo>;
+  getLatestReleaseInfo(options?: {
+    readonly channel?: DshReleaseChannel;
+    readonly forceRefresh?: boolean;
+  }): Promise<ReleaseInfo>;
+  runPreflight(options?: PreflightOptions): Promise<PreflightReport>;
+  explainIssue(input: {
+    readonly ruleId?: string;
+    readonly packageName?: string;
+    readonly targetDshVersion?: string;
+  }): Promise<IssueExplanation>;
+  loadBreakingRules(): Promise<BreakingRuleset>;
+}
+
+export interface CreateSnapshotOptions {
+  readonly profile?: string;
+  readonly trigger?: SnapshotTrigger;
+  readonly targetDshVersion?: string;
+  readonly note?: string;
+}
+
+export interface CreatePlanInput {
+  readonly reportId: string;
+  readonly profile?: string;
+  readonly targetDshVersion: string;
+  readonly createSnapshot?: boolean;
+  readonly autoRollback?: boolean;
+  readonly actions: readonly UpgradePlanPluginAction[];
+  readonly hostBlockersAcknowledged?: boolean;
+}
+
+export interface ApplyPlanInput {
+  readonly planId: string;
+  readonly waitPid?: number;
+  readonly autoRollback?: boolean;
+  readonly approvedByUser?: boolean;
+}
+
+export interface RollbackInput {
+  readonly snapshotId?: string;
+  readonly profile?: string;
+  readonly restoreHostBinary?: boolean;
+  readonly approvedByUser?: boolean;
+}
+
+export interface RestoreQuarantinedInput {
+  readonly profile?: string;
+  readonly packageNames?: readonly string[];
+  readonly all?: boolean;
+  readonly upgradeBeforeRestore?: boolean;
+}
+
+export interface RestoreQuarantinedResult {
+  readonly restored: readonly string[];
+  readonly failed: readonly {
+    readonly packageName: string;
+    readonly error: string;
+  }[];
+}
+
+export interface TogglePluginInput {
+  readonly profile?: string;
+  readonly packageName: string;
+  readonly enabled: boolean;
+  readonly forceEnableQuarantined?: boolean;
+}
+
+export interface SetPluginPinnedInput {
+  readonly packageName: string;
+  readonly pinned: boolean;
+}
+
+export interface TransactionService {
+  createSnapshot(options?: CreateSnapshotOptions): Promise<SnapshotManifest>;
+  listSnapshots(options?: { readonly profile?: string }): Promise<readonly SnapshotManifest[]>;
+  getSnapshot(snapshotId: string): Promise<SnapshotManifest | null>;
+  createPlan(input: CreatePlanInput): Promise<UpgradePlan>;
+  loadPlan(planId: string): Promise<UpgradePlan | null>;
+  applyPlan(input: ApplyPlanInput): Promise<UpgradeExecutionState>;
+  getExecutionState(): Promise<UpgradeExecutionState | null>;
+  rollback(input: RollbackInput): Promise<RollbackResult>;
+  listQuarantined(options?: { readonly profile?: string }): Promise<readonly QuarantineRecord[]>;
+  restoreQuarantined(input: RestoreQuarantinedInput): Promise<RestoreQuarantinedResult>;
+  togglePlugin(input: TogglePluginInput): Promise<{
+    readonly packageName: string;
+    readonly enabled: boolean;
+  }>;
+  setPluginPinned(input: SetPluginPinnedInput): Promise<{
+    readonly packageName: string;
+    readonly pinned: boolean;
+  }>;
+  getPreferences(): Promise<UserPreferences>;
+  enterSafeMode(options?: { readonly profile?: string }): Promise<{
+    readonly snapshot: SnapshotManifest;
+    readonly disabledPlugins: readonly string[];
+  }>;
+  runDoctor(options?: { readonly profile?: string; readonly fix?: boolean }): Promise<DoctorReport>;
+  checkPendingDesktopPlan(): Promise<PendingDesktopPlan | null>;
+  resumePendingDesktopPlan(): Promise<UpgradeExecutionState | null>;
+}
+
+// ---------------------------------------------------------------------------
+// 3. HTTP / RPC DTO Contracts (Shared between Host API & Client UI)
+// ---------------------------------------------------------------------------
+
+export interface ApiErrorResponse {
+  readonly ok: false;
+  readonly error: {
+    readonly code: string;
+    readonly message: string;
+    readonly details?: unknown;
+  };
+}
+
+export interface StatusResponseDto {
+  readonly env: HostEnvironmentInfo;
+  readonly target: UpgradeTargetInfo;
+  readonly plugins: readonly PluginCompatibilityAssessment[];
+  readonly quarantined: readonly QuarantineRecord[];
+  readonly snapshots: readonly SnapshotManifest[];
+  readonly preferences: UserPreferences;
+  readonly executionState: UpgradeExecutionState | null;
+  readonly pendingDesktopPlan: PendingDesktopPlan | null;
+}
+
+export interface PreflightRequestDto {
+  readonly targetDshVersion?: string;
+  readonly channel?: DshReleaseChannel;
+  readonly profile?: string;
+  readonly forceRefresh?: boolean;
+}
+
+export interface PluginToggleRequestDto {
+  readonly profile?: string;
+  readonly packageName: string;
+  readonly enabled: boolean;
+  readonly forceEnableQuarantined?: boolean;
+}
+
+export interface PluginPinRequestDto {
+  readonly packageName: string;
+  readonly pinned: boolean;
+}
+
+export interface QuarantineRestoreRequestDto {
+  readonly profile?: string;
+  readonly packageNames?: readonly string[];
+  readonly all?: boolean;
+  readonly upgradeBeforeRestore?: boolean;
+}
+
+export interface CreateSnapshotRequestDto {
+  readonly profile?: string;
+  readonly note?: string;
+}
+
+export interface RollbackRequestDto {
+  readonly snapshotId?: string;
+  readonly profile?: string;
+  readonly restoreHostBinary?: boolean;
+}
+
+export interface CreatePlanRequestDto {
+  readonly reportId: string;
+  readonly profile?: string;
+  readonly targetDshVersion: string;
+  readonly createSnapshot?: boolean;
+  readonly autoRollback?: boolean;
+  readonly actions: readonly UpgradePlanPluginAction[];
+  readonly hostBlockersAcknowledged?: boolean;
+}
+
+export interface ApplyPlanRequestDto {
+  readonly planId: string;
+  readonly autoRollback?: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// 4. Soft-Dependency Structural Host Types (Zero hard imports on DSH packages)
+// ---------------------------------------------------------------------------
+
+export type DshDisposable = (() => void) | { readonly dispose: () => void };
+
+export interface DshEventOptions {
+  readonly prepend?: boolean;
+}
+
+export interface DshLoggerLike {
+  info(...args: unknown[]): void;
+  warn(...args: unknown[]): void;
+  error(...args: unknown[]): void;
+  debug?(...args: unknown[]): void;
+}
+
+export interface DshLoaderEntryLike {
+  readonly options: {
+    readonly id?: string;
+    readonly name?: string;
+    readonly [key: string]: unknown;
+  };
+  readonly disabled?: boolean;
+}
+
+export interface DshLoaderLike {
+  entries(): Iterable<DshLoaderEntryLike>;
+}
+
+export interface DshBundleInfoLike {
+  readonly name: string;
+  readonly version?: string;
+  readonly update?: 'registry' | 'git';
+  readonly updatable?: boolean;
+  readonly enabled?: boolean;
+}
+
+export interface DshPluginManagerLike {
+  listBundles?(): Promise<readonly DshBundleInfoLike[]>;
+  listVersions?(packageName: string): Promise<readonly string[]>;
+  installBundle?(spec: string): Promise<unknown>;
+  updateBundle?(packageName: string, options?: Record<string, unknown>): Promise<unknown>;
+  writePluginEnabled?(pluginId: string, enabled: boolean): Promise<void>;
+}
+
+export interface DshPluginInventoryEntryLike {
+  readonly id: string;
+  readonly name?: string;
+  readonly packageName?: string;
+  readonly state: PluginFiberState;
+  readonly diagnostic?: string;
+}
+
+export interface DshPluginInventoryLike {
+  listPlugins?():
+    | Promise<readonly DshPluginInventoryEntryLike[]>
+    | readonly DshPluginInventoryEntryLike[];
+  entries?(): Iterable<DshPluginInventoryEntryLike>;
+}
+
+export interface DshHttpRequestLike {
+  readonly method: string;
+  readonly path: string;
+  readonly url?: string;
+  readonly headers: Readonly<Record<string, string | string[] | undefined>>;
+  readonly query?: Readonly<Record<string, string | string[] | undefined>>;
+  readonly body?: unknown;
+}
+
+export interface DshHttpResponseLike {
+  readonly status?: number;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly body?: unknown;
+}
+
+export interface DshWebRouteDefinition {
+  readonly method: 'GET' | 'POST' | 'PUT' | 'DELETE';
+  readonly path: string;
+  readonly auth: 'required' | 'optional' | 'none';
+  readonly handler: (req: DshHttpRequestLike) => Promise<DshHttpResponseLike> | DshHttpResponseLike;
+}
+
+export interface DshWebServerLike {
+  /** Returns an optional `DshDisposable` teardown handle. */
+  registerRoute?(route: DshWebRouteDefinition): unknown;
+  /** Returns an optional `DshDisposable` teardown handle. */
+  addRoute?(route: DshWebRouteDefinition): unknown;
+}
+
+export interface DshModelToolDefinition {
+  readonly name: string;
+  readonly description: string;
+  readonly inputSchema: Readonly<Record<string, unknown>>;
+  readonly readOnly?: boolean;
+  readonly requiresApproval?: boolean;
+  readonly execute: (
+    input: Record<string, unknown>,
+    context?: { readonly approved?: boolean; readonly [key: string]: unknown },
+  ) => Promise<unknown>;
+}
+
+export interface DshToolsServiceLike {
+  /** Returns an optional `DshDisposable` teardown handle. */
+  registerTool?(tool: DshModelToolDefinition): unknown;
+  /** Returns an optional `DshDisposable` teardown handle. */
+  register?(tool: DshModelToolDefinition): unknown;
+}
+
+export interface DshSlotsLike {
+  /** Returns an optional `DshDisposable` teardown handle. */
+  inject(slotName: string, entry: Readonly<Record<string, unknown>>): unknown;
+}
+
+export interface DshHostContextLike {
+  /** Soft-dependency injection; callback and return may provide an optional `DshDisposable`. */
+  inject(deps: readonly string[], callback: (ctx: DshHostContextLike) => unknown): unknown;
+  /** Event subscription using v0.2/v0.3/v0.4-safe `DshEventOptions` object form. */
+  on?(event: string, listener: (...args: unknown[]) => unknown, options?: DshEventOptions): unknown;
+  /** One-shot event subscription using v0.2/v0.3/v0.4-safe `DshEventOptions` object form. */
+  once?(
+    event: string,
+    listener: (...args: unknown[]) => unknown,
+    options?: DshEventOptions,
+  ): unknown;
+  logger?(name: string): DshLoggerLike;
+  readonly loader?: DshLoaderLike;
+  readonly pluginManager?: DshPluginManagerLike;
+  readonly pluginInventory?: DshPluginInventoryLike;
+  readonly webserver?: DshWebServerLike;
+  readonly tools?: DshToolsServiceLike;
+  readonly slots?: DshSlotsLike;
+  readonly [key: string]: unknown;
+}

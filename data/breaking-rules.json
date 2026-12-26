@@ -1,0 +1,261 @@
+{
+  "schemaVersion": 1,
+  "version": "0.1.0",
+  "generatedAt": "2026-12-26T00:00:00.000Z",
+  "sourceRepo": "https://github.com/deepseek-ai/deepseek-harness",
+  "minDshVersion": "0.2.1-rc.2",
+  "maxDshVersion": "0.4.0-alpha.1",
+  "rules": [
+    {
+      "id": "cordis-ctx-on-boolean-third-arg",
+      "title": "ctx.on / ctx.once third boolean argument removed",
+      "category": "cordis-api",
+      "severity": "high",
+      "introducedInDsh": "0.4.0-alpha.1",
+      "affectedRange": ">=0.4.0-alpha.1",
+      "crossVersion": false,
+      "targetKind": "source-code",
+      "fileGlobs": ["**/*.js", "**/*.mjs", "**/*.cjs", "**/*.ts", "**/*.tsx"],
+      "patterns": [
+        {
+          "regex": "\\bctx\\.(?:on|once)\\s*\\([^;\\n]+,\\s*(?:true|false)\\s*\\)",
+          "flags": "g",
+          "symbolOrPattern": "ctx.on(event, fn, true)"
+        }
+      ],
+      "description": "DSH v0.4.0-alpha.1 removed the boolean third argument shorthand for ctx.on() and ctx.once(). Listener options must now be passed as an EventOptions object such as { prepend: true }.",
+      "remediation": "Replace ctx.on(event, listener, true) with ctx.on(event, listener, { prepend: true }) and ctx.on(event, listener, false) with ctx.on(event, listener).",
+      "upgradeGuideUrl": "https://github.com/deepseek-ai/deepseek-harness/tree/master/docs/upgrade-guide/v0.4.0-alpha.1"
+    },
+    {
+      "id": "dsh-agent-carrier-removed",
+      "title": "agentCarrier export removed from @deepseek-ai/dsh-agent",
+      "category": "removed-export",
+      "severity": "high",
+      "introducedInDsh": "0.4.0-alpha.1",
+      "affectedRange": ">=0.4.0-alpha.1",
+      "crossVersion": false,
+      "targetKind": "source-code",
+      "fileGlobs": ["**/*.js", "**/*.mjs", "**/*.cjs", "**/*.ts", "**/*.tsx"],
+      "patterns": [
+        {
+          "regex": "\\bagentCarrier\\b",
+          "flags": "g",
+          "symbolOrPattern": "agentCarrier"
+        },
+        {
+          "regex": "\\bparentAgentOptionsForDelegation\\b",
+          "flags": "g",
+          "symbolOrPattern": "parentAgentOptionsForDelegation"
+        }
+      ],
+      "description": "DSH v0.4.0-alpha.1 removed agentCarrier and parentAgentOptionsForDelegation from @deepseek-ai/dsh-agent and migrated agent bootstrapping to AgentFactory.start.",
+      "remediation": "Migrate agent creation and delegation flows from agentCarrier to AgentFactory.start.",
+      "upgradeGuideUrl": "https://github.com/deepseek-ai/deepseek-harness/tree/master/docs/upgrade-guide/v0.4.0-alpha.1"
+    },
+    {
+      "id": "dsh-client-ui-rewind-removed",
+      "title": "@deepseek-ai/dsh-client-ui-rewind package and ctx.rewind removed",
+      "category": "removed-package",
+      "severity": "high",
+      "introducedInDsh": "0.3.0-alpha.1",
+      "affectedRange": ">=0.3.0-alpha.1",
+      "crossVersion": false,
+      "targetKind": "source-code",
+      "fileGlobs": ["package.json", "**/*.js", "**/*.mjs", "**/*.cjs", "**/*.ts", "**/*.tsx"],
+      "patterns": [
+        {
+          "regex": "@deepseek-ai/dsh-client-ui-rewind",
+          "flags": "g",
+          "symbolOrPattern": "@deepseek-ai/dsh-client-ui-rewind"
+        },
+        {
+          "regex": "\\bctx\\.rewind\\b",
+          "flags": "g",
+          "symbolOrPattern": "ctx.rewind"
+        }
+      ],
+      "description": "DSH v0.3.0-alpha.1 removed the @deepseek-ai/dsh-client-ui-rewind package along with the ctx.rewind service binding, causing module resolution errors or startup failures.",
+      "remediation": "Remove dependencies and imports referencing @deepseek-ai/dsh-client-ui-rewind and migrate away from ctx.rewind.",
+      "upgradeGuideUrl": "https://github.com/deepseek-ai/deepseek-harness/tree/master/docs/upgrade-guide/v0.3.0-alpha.1"
+    },
+    {
+      "id": "agent-request-error-event-renamed",
+      "title": "agent/request-error event replaced by agent/request-finish",
+      "category": "event-or-service",
+      "severity": "high",
+      "introducedInDsh": "0.4.0-alpha.1",
+      "affectedRange": ">=0.4.0-alpha.1",
+      "crossVersion": false,
+      "targetKind": "source-code",
+      "fileGlobs": ["**/*.js", "**/*.mjs", "**/*.cjs", "**/*.ts", "**/*.tsx"],
+      "patterns": [
+        {
+          "regex": "['\"`]agent/request-error['\"`]",
+          "flags": "g",
+          "symbolOrPattern": "agent/request-error"
+        }
+      ],
+      "description": "DSH v0.4.0-alpha.1 replaced the agent/request-error runtime event with agent/request-finish, causing listeners subscribed to agent/request-error to silently stop firing.",
+      "remediation": "Subscribe to 'agent/request-finish' and inspect the payload error/status field instead of listening to 'agent/request-error'.",
+      "upgradeGuideUrl": "https://github.com/deepseek-ai/deepseek-harness/tree/master/docs/upgrade-guide/v0.4.0-alpha.1"
+    },
+    {
+      "id": "bundle-info-updatable-changed",
+      "title": "BundleInfo.updatable boolean replaced by BundleInfo.update",
+      "category": "event-or-service",
+      "severity": "medium",
+      "introducedInDsh": "0.2.2-rc.1",
+      "affectedRange": ">=0.2.2-rc.1",
+      "crossVersion": false,
+      "targetKind": "source-code",
+      "fileGlobs": ["**/*.js", "**/*.mjs", "**/*.cjs", "**/*.ts", "**/*.tsx"],
+      "patterns": [
+        {
+          "regex": "\\b(?:bundle|bundleInfo|item|entry)\\.updatable\\b",
+          "flags": "g",
+          "symbolOrPattern": "BundleInfo.updatable"
+        }
+      ],
+      "description": "DSH v0.2.2-rc.1 replaced BundleInfo.updatable (boolean) with BundleInfo.update ('registry' | 'git' | undefined).",
+      "remediation": "Check bundle.update ('registry' or 'git') instead of reading bundle.updatable.",
+      "upgradeGuideUrl": "https://github.com/deepseek-ai/deepseek-harness/tree/master/docs/upgrade-guide/v0.2.2-rc.1"
+    },
+    {
+      "id": "associated-service-dot-to-colon-separator",
+      "title": "Cordis associated service key separator changed from '.' to ':'",
+      "category": "cordis-api",
+      "severity": "high",
+      "introducedInDsh": "0.4.0-alpha.1",
+      "affectedRange": ">=0.4.0-alpha.1",
+      "crossVersion": false,
+      "targetKind": "source-code",
+      "fileGlobs": ["**/*.js", "**/*.mjs", "**/*.cjs", "**/*.ts", "**/*.tsx"],
+      "patterns": [
+        {
+          "regex": "['\"`]remote\\.[a-zA-Z0-9_-]+['\"`]",
+          "flags": "g",
+          "symbolOrPattern": "remote.<service> ('.' -> ':')"
+        },
+        {
+          "regex": "ctx\\.inject\\s*\\(\\s*\\[[^\\]]*['\"`][a-zA-Z0-9_-]+\\.[a-zA-Z0-9_-]+['\"`]",
+          "flags": "g",
+          "symbolOrPattern": "ctx.inject(['parent.child'])"
+        }
+      ],
+      "description": "DSH v0.4.0-alpha.1 updated Cordis associated service key naming from dot-separated ('remote.foo') to colon-separated ('remote:foo'), breaking service injection and lookups that hardcode '.'.",
+      "remediation": "Migrate associated service keys from '.' to ':' (or probe both 'remote:foo' and 'remote.foo' when supporting 0.2/0.3/0.4 simultaneously).",
+      "upgradeGuideUrl": "https://github.com/deepseek-ai/deepseek-harness/tree/master/docs/upgrade-guide/v0.4.0-alpha.1"
+    },
+    {
+      "id": "core-package-shadowing-risk",
+      "title": "Plugin bundles or shadows core @deepseek-ai/dsh-* packages",
+      "category": "packaging-risk",
+      "severity": "high",
+      "introducedInDsh": "0.2.1-rc.2",
+      "affectedRange": ">=0.2.1-rc.2",
+      "crossVersion": true,
+      "targetKind": "package-manifest",
+      "fileGlobs": ["package.json"],
+      "patterns": [
+        {
+          "regex": "\"@deepseek-ai/(?:dsh|dsh-storage-domain|dsh-agent|dsh-core|cordis|dsh-host-[^\"]+|dsh-client-[^\"]+)\"\\s*:",
+          "flags": "g",
+          "symbolOrPattern": "dependencies.@deepseek-ai/dsh-*"
+        }
+      ],
+      "description": "Declaring core @deepseek-ai/dsh-* packages (especially @deepseek-ai/dsh-storage-domain or @deepseek-ai/cordis) in direct dependencies instead of optional peerDependencies causes duplicate module instances and host corruption (#13385).",
+      "remediation": "Move @deepseek-ai/dsh-* and @deepseek-ai/cordis packages to optional peerDependencies so the host runtime provides a single shared instance.",
+      "upgradeGuideUrl": "https://github.com/deepseek-ai/deepseek-harness/issues/13385"
+    },
+    {
+      "id": "native-node-addon-detected",
+      "title": "Native .node binary addon detected in plugin package",
+      "category": "native-addon",
+      "severity": "medium",
+      "introducedInDsh": "0.2.1-rc.2",
+      "affectedRange": ">=0.2.1-rc.2",
+      "crossVersion": true,
+      "targetKind": "file-tree",
+      "fileGlobs": ["**/*.node", "**/binding.gyp", "package.json"],
+      "patterns": [
+        {
+          "regex": "(?:\\.node\\b|binding\\.gyp|node-gyp|prebuild-install|node-pre-gyp)",
+          "flags": "g",
+          "symbolOrPattern": "*.node / binding.gyp"
+        }
+      ],
+      "description": "Plugins containing compiled .node native addons are ABI-coupled to the host Node.js version, hold file locks on Windows during upgrades, and require a full cold restart or rebuild after Node/DSH updates.",
+      "remediation": "Ensure the host fully exits before upgrading on Windows, verify ABI compatibility with the target Node.js runtime, or switch to a pure-JS alternative.",
+      "upgradeGuideUrl": "https://github.com/deepseek-ai/deepseek-harness/tree/master/docs/upgrade-guide/v0.2.3-alpha.1"
+    },
+    {
+      "id": "removed-profile-config-keys",
+      "title": "Deprecated or removed profile config keys (agents, workflow, Ralph)",
+      "category": "config-key",
+      "severity": "high",
+      "introducedInDsh": "0.3.0-rc.2",
+      "affectedRange": ">=0.3.0-rc.2",
+      "crossVersion": false,
+      "targetKind": "cordis-patch",
+      "fileGlobs": ["cordis.patch.yml", "**/*.yml", "**/*.yaml"],
+      "patterns": [
+        {
+          "regex": "^\\s*(?:agents|workflow|ralph|Ralph)\\s*:",
+          "flags": "gm",
+          "symbolOrPattern": "config keys: agents / workflow / Ralph"
+        },
+        {
+          "regex": "name\\s*:\\s*['\"]?(?:@deepseek-ai/dsh-tool-workflow|workflow|ralph|Ralph)['\"]?",
+          "flags": "gm",
+          "symbolOrPattern": "workflow / Ralph plugin config"
+        }
+      ],
+      "description": "DSH v0.3.0-rc.2 deprecated legacy 'agents' profile config entries and v0.4.0-alpha.1 removed 'workflow' and 'Ralph' tools, causing startup failures when stale keys remain in cordis.patch.yml.",
+      "remediation": "Remove obsolete agents, workflow, and Ralph configuration entries from profile cordis.patch.yml after creating a backup snapshot.",
+      "upgradeGuideUrl": "https://github.com/deepseek-ai/deepseek-harness/tree/master/docs/upgrade-guide/v0.4.0-alpha.1"
+    },
+    {
+      "id": "client-theme-inject-style-removed",
+      "title": "ctx.theme.injectStyle API changed or removed",
+      "category": "client-ui",
+      "severity": "high",
+      "introducedInDsh": "0.4.0-alpha.1",
+      "affectedRange": ">=0.4.0-alpha.1",
+      "crossVersion": false,
+      "targetKind": "source-code",
+      "fileGlobs": ["**/*.js", "**/*.mjs", "**/*.cjs", "**/*.ts", "**/*.tsx"],
+      "patterns": [
+        {
+          "regex": "\\bctx\\.theme\\.injectStyle\\b",
+          "flags": "g",
+          "symbolOrPattern": "ctx.theme.injectStyle"
+        }
+      ],
+      "description": "DSH client UI theming moved to host-managed --dsw-alias-* CSS custom properties and removed legacy ctx.theme.injectStyle calls, causing client panel runtime exceptions.",
+      "remediation": "Remove ctx.theme.injectStyle calls and consume DSH host --dsw-alias-* CSS custom properties inside a scoped style root.",
+      "upgradeGuideUrl": "https://github.com/deepseek-ai/deepseek-harness/tree/master/docs/upgrade-guide/v0.4.0-alpha.1"
+    },
+    {
+      "id": "client-new-file-preview-removed",
+      "title": "Legacy new-file-preview client extension point removed",
+      "category": "client-ui",
+      "severity": "medium",
+      "introducedInDsh": "0.4.0-alpha.1",
+      "affectedRange": ">=0.4.0-alpha.1",
+      "crossVersion": false,
+      "targetKind": "source-code",
+      "fileGlobs": ["**/*.js", "**/*.mjs", "**/*.cjs", "**/*.ts", "**/*.tsx"],
+      "patterns": [
+        {
+          "regex": "['\"`]new-file-preview['\"`]",
+          "flags": "g",
+          "symbolOrPattern": "new-file-preview"
+        }
+      ],
+      "description": "DSH v0.4.0-alpha.1 migrated sidebar file preview to CodeMirror and removed the legacy new-file-preview client hook.",
+      "remediation": "Remove references to new-file-preview and adapt sidebar extensions to the v0.4.0 CodeMirror preview slots.",
+      "upgradeGuideUrl": "https://github.com/deepseek-ai/deepseek-harness/tree/master/docs/upgrade-guide/v0.4.0-alpha.1"
+    }
+  ]
+}
