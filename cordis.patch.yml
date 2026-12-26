@@ -1,0 +1,4 @@
+- insert:
+    - id: dsh-update-helper
+      name: 'dsh-update-helper'
+      disabled: !!js "[...ctx.loader.entries()].some((e) => e.options.id !== 'dsh-update-helper' && (e.options.name === 'dsh-update-helper' || e.options.name === '@fangwenky/dsh-update-helper') && !e.disabled)"
