@@ -1,0 +1,220 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  type HostEnvironmentInfo,
+  resolveProfileControlFiles,
+  resolveProfileDir,
+  resolveUpdateHelperPaths,
+} from '../../src/core/index.js';
+import { createUpgradePlan, readExecutionState } from '../../src/tx/cliSupervisor.js';
+import {
+  checkPendingDesktopPlan,
+  executeDesktopHandoff,
+  hasDesktopVersionProgressed,
+  resumePendingDesktopPlan,
+} from '../../src/tx/desktopHandoff.js';
+import { listQuarantined } from '../../src/tx/quarantineStore.js';
+import type { CommandRunner } from '../../src/tx/rollback.js';
+
+function makeDesktopEnv(dshHomeDir: string, dshVersion = '0.3.2'): HostEnvironmentInfo {
+  return {
+    platform: 'darwin',
+    arch: 'arm64',
+    distribution: 'electron-desktop',
+    dshVersion,
+    dshChannel: 'latest',
+    installDir: '/Applications/DeepSeek Harness.app',
+    dshHomeDir,
+    activeProfile: 'desktop',
+    profileDir: resolveProfileDir(dshHomeDir, 'desktop'),
+    availableProfiles: ['desktop'],
+    nodeRuntime: {
+      executablePath: process.execPath,
+      version: process.versions.node,
+      source: 'desktop-bundled',
+    },
+    canSelfUpgradeHostBinary: false,
+    detectedAt: '2026-04-01T00:00:00.000Z',
+  };
+}
+
+describe('tx/desktopHandoff', () => {
+  let tmpDir: string;
+
+  beforeEach(async () => {
+    tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'dsh-tx-desktop-'));
+    const control = resolveProfileControlFiles(tmpDir, 'desktop');
+    await fs.promises.mkdir(control.profileDir, { recursive: true });
+    await fs.promises.writeFile(
+      control.packageJson,
+      JSON.stringify({
+        name: 'dsh-desktop-profile',
+        dependencies: {
+          'co-upgrade-plugin': '1.0.0',
+          'blocking-plugin': '0.9.0',
+        },
+      }),
+      'utf8',
+    );
+    await fs.promises.writeFile(control.pnpmLock, 'lockfileVersion: 9.0\n', 'utf8');
+    await fs.promises.writeFile(
+      control.cordisPatch,
+      '- insert:\n    - id: blocking-plugin\n      name: blocking-plugin\n      config:\n        keepMe: true\n',
+      'utf8',
+    );
+  });
+
+  afterEach(async () => {
+    await fs.promises.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it('writes snapshot, pre-quarantines blocking plugins, persists pending-plan.json, and resumes cleanly after Desktop updates', async () => {
+    const env = makeDesktopEnv(tmpDir, '0.3.2');
+    const plan = await createUpgradePlan(
+      tmpDir,
+      {
+        reportId: 'rep-desktop-1',
+        profile: 'desktop',
+        targetDshVersion: '0.4.0-alpha.1',
+        actions: [
+          {
+            id: 'blocking-plugin',
+            packageName: 'blocking-plugin',
+            action: 'quarantine',
+            currentVersion: '0.9.0',
+            reason: 'Incompatible with 0.4',
+          },
+          {
+            id: 'co-upgrade-plugin',
+            packageName: 'co-upgrade-plugin',
+            action: 'co-upgrade',
+            currentVersion: '1.0.0',
+            targetVersion: '2.1.0',
+            source: 'npm',
+          },
+        ],
+      },
+      env,
+    );
+    expect(plan.track).toBe('electron-desktop');
+
+    // Handoff stage: MUST NOT modify any Electron app binary.
+    const handoffState = await executeDesktopHandoff({
+      dshHomeDir: tmpDir,
+      plan,
+      env,
+    });
+
+    expect(handoffState.phase).toBe('awaiting-desktop-restart');
+    expect(handoffState.snapshotId).toBeTruthy();
+    expect(handoffState.currentLogLine).toContain('long connections');
+    expect(handoffState.currentLogLine).toContain('official Desktop updater');
+    expect(handoffState.steps.find((s) => s.id === 'host-upgrade')?.status).toBe('waiting-user');
+
+    // Blocking plugin is pre-quarantined and pending-plan.json is written.
+    const quarantined = await listQuarantined(tmpDir, 'desktop');
+    expect(quarantined.map((q) => q.packageName)).toEqual(['blocking-plugin']);
+
+    const pending = await checkPendingDesktopPlan(tmpDir);
+    expect(pending).not.toBeNull();
+    expect(pending?.status).toBe('awaiting-desktop-restart');
+    expect(pending?.coUpgradePlugins).toHaveLength(1);
+    expect(pending?.quarantinedPlugins).toEqual(['blocking-plugin']);
+
+    // If user restarts BEFORE Desktop updated (still 0.3.2), resume returns null & preserves pending-plan.json.
+    const premature = await resumePendingDesktopPlan({
+      dshHomeDir: tmpDir,
+      currentDshVersion: '0.3.2',
+    });
+    expect(premature).toBeNull();
+    expect(await checkPendingDesktopPlan(tmpDir)).not.toBeNull();
+
+    // Now Desktop boots on 0.4.0-alpha.1 -> resume runs co-upgrades + watchdog and deletes pending-plan.json!
+    const runner: CommandRunner = vi.fn(async () => ({
+      stdout: 'installed',
+      stderr: '',
+      exitCode: 0,
+    }));
+    const resumed = await resumePendingDesktopPlan({
+      dshHomeDir: tmpDir,
+      currentDshVersion: '0.4.0-alpha.1',
+      platform: 'darwin',
+      commandRunner: runner,
+      watchdogProbe: {
+        getPluginInventory: async () => [{ id: 'co-upgrade-plugin', state: 'active' }],
+      },
+    });
+
+    expect(resumed).not.toBeNull();
+    expect(resumed?.phase).toBe('committed');
+    expect(resumed?.progressPercent).toBe(100);
+    expect(runner).toHaveBeenCalledTimes(1);
+    const [calledBin, calledArgs] = (runner as ReturnType<typeof vi.fn>).mock.calls[0] as [
+      string,
+      readonly string[],
+    ];
+    expect(calledBin).not.toMatch(/\.(?:cmd|bat)$/i);
+    expect(calledArgs.slice(-2)).toEqual(['add', 'co-upgrade-plugin@2.1.0']);
+    expect(await checkPendingDesktopPlan(tmpDir)).toBeNull();
+    expect(fs.existsSync(resolveUpdateHelperPaths(tmpDir).pendingPlanFile)).toBe(false);
+    expect((await readExecutionState(tmpDir))?.phase).toBe('committed');
+  });
+
+  it('rolls back control-plane (never Desktop binary) when resumed co-upgrade or post-boot watchdog fails', async () => {
+    const env = makeDesktopEnv(tmpDir, '0.3.2');
+    const plan = await createUpgradePlan(
+      tmpDir,
+      {
+        reportId: 'rep-desktop-2',
+        profile: 'desktop',
+        targetDshVersion: '0.4.0-alpha.1',
+        actions: [
+          {
+            id: 'co-upgrade-plugin',
+            packageName: 'co-upgrade-plugin',
+            action: 'co-upgrade',
+            currentVersion: '1.0.0',
+            targetVersion: '2.1.0',
+          },
+        ],
+      },
+      env,
+    );
+
+    await executeDesktopHandoff({ dshHomeDir: tmpDir, plan, env });
+
+    const calls: string[][] = [];
+    const runner: CommandRunner = async (bin, args) => {
+      calls.push([bin, ...args]);
+      return { stdout: 'ok', stderr: '', exitCode: 0 };
+    };
+
+    // Post-boot watchdog detects failed plugin in pluginInventory -> triggers auto-rollback!
+    const resumed = await resumePendingDesktopPlan({
+      dshHomeDir: tmpDir,
+      currentDshVersion: '0.4.0-alpha.1',
+      platform: 'darwin',
+      commandRunner: runner,
+      watchdogProbe: {
+        getPluginInventory: async () => [
+          { id: 'co-upgrade-plugin', packageName: 'co-upgrade-plugin', state: 'failed' },
+        ],
+      },
+    });
+
+    expect(resumed?.phase).toBe('rolled-back');
+    expect(resumed?.failedPlugins).toEqual(['co-upgrade-plugin']);
+    // Must NEVER attempt global `@deepseek-ai/dsh` install/downgrade on Desktop!
+    expect(calls.some((cmd) => cmd.some((arg) => arg.includes('@deepseek-ai/dsh')))).toBe(false);
+    expect(await checkPendingDesktopPlan(tmpDir)).toBeNull();
+  });
+
+  it('hasDesktopVersionProgressed handles exact match, upgrade progression, and downgrade progression', () => {
+    expect(hasDesktopVersionProgressed('0.4.0-alpha.1', '0.3.2', '0.4.0-alpha.1')).toBe(true);
+    expect(hasDesktopVersionProgressed('0.4.0', '0.3.2', '0.4.0-alpha.1')).toBe(true);
+    expect(hasDesktopVersionProgressed('0.3.2', '0.3.2', '0.4.0-alpha.1')).toBe(false);
+    expect(hasDesktopVersionProgressed('0.3.1', '0.4.0', '0.3.2')).toBe(true);
+  });
+});
