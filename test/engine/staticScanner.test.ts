@@ -1,0 +1,245 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  MAX_SCAN_FILE_BYTES,
+  MAX_SNIPPET_LENGTH,
+  loadBreakingRuleset,
+  sanitizeScanSnippet,
+  scanCordisPatchFile,
+  scanPluginDirectory,
+  selectActiveBreakingRules,
+} from '../../src/engine/staticScanner.js';
+
+const tempDirs: string[] = [];
+
+function createTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function writeFixture(rootDir: string, relPath: string, content: string | Uint8Array): string {
+  const full = path.join(rootDir, ...relPath.split('/'));
+  fs.mkdirSync(path.dirname(full), { recursive: true });
+  fs.writeFileSync(full, content);
+  return full;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe('staticScanner', () => {
+  it('activates only rules in (currentDsh, targetDsh] plus crossVersion hazards', () => {
+    const ruleset = loadBreakingRuleset();
+
+    const rules030To040 = selectActiveBreakingRules(ruleset, '0.3.0', '0.4.0-alpha.1');
+    const ids030To040 = new Set(rules030To040.map((r) => r.id));
+
+    // v0.4.0-alpha.1 rules are active
+    expect(ids030To040.has('cordis-ctx-on-boolean-third-arg')).toBe(true);
+    expect(ids030To040.has('dsh-agent-carrier-removed')).toBe(true);
+    expect(ids030To040.has('associated-service-dot-to-colon-separator')).toBe(true);
+    // crossVersion rules are always active
+    expect(ids030To040.has('core-package-shadowing-risk')).toBe(true);
+    expect(ids030To040.has('native-node-addon-detected')).toBe(true);
+    // Earlier rules already passed at 0.3.0 must NOT be active
+    expect(ids030To040.has('dsh-client-ui-rewind-removed')).toBe(false);
+    expect(ids030To040.has('bundle-info-updatable-changed')).toBe(false);
+
+    // Downgrade 0.4.0-alpha.1 -> 0.3.0 activates only crossVersion rules
+    const downgradeRules = selectActiveBreakingRules(ruleset, '0.4.0-alpha.1', '0.3.0');
+    expect(downgradeRules.every((r) => r.crossVersion)).toBe(true);
+    expect(downgradeRules.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('strictly honors rule.manifestSections: #13385 core shadowing flags dependencies/optional/bundled but NEVER peerDependencies', () => {
+    const ruleset = loadBreakingRuleset();
+    const activeRules = selectActiveBreakingRules(ruleset, '0.3.0', '0.4.0-alpha.1');
+
+    // Safe plugin declaring @deepseek-ai/dsh-storage-domain ONLY in peerDependencies
+    const safePluginDir = createTempDir('dsh-scan-safe-peer-');
+    writeFixture(
+      safePluginDir,
+      'package.json',
+      JSON.stringify(
+        {
+          name: 'safe-peer-plugin',
+          version: '1.0.0',
+          peerDependencies: {
+            '@deepseek-ai/dsh-storage-domain': '*',
+            '@deepseek-ai/cordis': '*',
+          },
+          devDependencies: {
+            '@deepseek-ai/dsh-agent': '^0.3.0',
+          },
+        },
+        null,
+        2,
+      ),
+    );
+    const safeResult = scanPluginDirectory(safePluginDir, activeRules);
+    expect(safeResult.hits.filter((h) => h.ruleId === 'core-package-shadowing-risk')).toHaveLength(
+      0,
+    );
+    expect(safeResult.warnings.shadowsCorePackages).toEqual([]);
+
+    // Unsafe plugin declaring core packages in dependencies, optionalDependencies, and bundledDependencies
+    const badPluginDir = createTempDir('dsh-scan-bad-shadow-');
+    writeFixture(
+      badPluginDir,
+      'package.json',
+      JSON.stringify(
+        {
+          name: 'bad-shadow-plugin',
+          version: '1.0.0',
+          dependencies: {
+            '@deepseek-ai/dsh-storage-domain': '^0.3.0',
+          },
+          optionalDependencies: {
+            '@deepseek-ai/cordis': '^0.3.0',
+          },
+          bundledDependencies: ['@deepseek-ai/dsh-agent'],
+          peerDependencies: {
+            '@deepseek-ai/dsh-core': '*',
+          },
+        },
+        null,
+        2,
+      ),
+    );
+    const badResult = scanPluginDirectory(badPluginDir, activeRules);
+    const shadowHits = badResult.hits.filter((h) => h.ruleId === 'core-package-shadowing-risk');
+    expect(shadowHits).toHaveLength(3);
+    expect(badResult.warnings.shadowsCorePackages).toEqual([
+      '@deepseek-ai/cordis',
+      '@deepseek-ai/dsh-agent',
+      '@deepseek-ai/dsh-storage-domain',
+    ]);
+    // peerDependencies.@deepseek-ai/dsh-core must NOT be flagged
+    expect(badResult.warnings.shadowsCorePackages).not.toContain('@deepseek-ai/dsh-core');
+  });
+
+  it('catches peer:"*" bypass patterns (ctx.on boolean, agentCarrier, rewind, native .node, double-mount, Preset/Projection) with exact file/line/snippet', () => {
+    const ruleset = loadBreakingRuleset();
+    const activeRules = selectActiveBreakingRules(ruleset, '0.2.1-rc.2', '0.4.0-alpha.1');
+    const pluginDir = createTempDir('dsh-scan-bypass-');
+
+    writeFixture(
+      pluginDir,
+      'package.json',
+      JSON.stringify({
+        name: 'wildcard-bypass-plugin',
+        version: '1.0.0',
+        peerDependencies: { '@deepseek-ai/dsh': '*' },
+      }),
+    );
+    writeFixture(
+      pluginDir,
+      'lib/index.js',
+      [
+        "import { agentCarrier } from '@deepseek-ai/dsh-agent';",
+        "import '@deepseek-ai/dsh-client-ui-rewind';",
+        'export function apply(ctx) {',
+        "  ctx.on('ready', () => console.log(agentCarrier), true);",
+        "  ctx.preset.override('default', { model: 'x' });",
+        '}',
+      ].join('\n'),
+    );
+    // Fake native addon binary (must NOT be read as UTF-8)
+    writeFixture(pluginDir, 'build/Release/binding.node', new Uint8Array([0x00, 0x01, 0x02, 0xff]));
+    // Unsafe cordis.patch.yml without !!js anti-double-mount guard
+    writeFixture(
+      pluginDir,
+      'cordis.patch.yml',
+      ['- insert:', '    - id: wildcard-bypass-plugin', '      name: wildcard-bypass-plugin'].join(
+        '\n',
+      ),
+    );
+    // Nested node_modules must be skipped completely
+    writeFixture(
+      pluginDir,
+      'node_modules/nested-dep/index.js',
+      "ctx.on('ignored', () => {}, true);\n",
+    );
+
+    const result = scanPluginDirectory(pluginDir, activeRules);
+
+    const ctxOnHit = result.hits.find((h) => h.ruleId === 'cordis-ctx-on-boolean-third-arg');
+    expect(ctxOnHit).toBeDefined();
+    expect(ctxOnHit?.file).toBe('lib/index.js');
+    expect(ctxOnHit?.line).toBe(4);
+    expect(ctxOnHit?.snippet.length).toBeLessThanOrEqual(MAX_SNIPPET_LENGTH);
+
+    const carrierHit = result.hits.find((h) => h.ruleId === 'dsh-agent-carrier-removed');
+    expect(carrierHit).toBeDefined();
+    expect(carrierHit?.file).toBe('lib/index.js');
+    expect(carrierHit?.line).toBe(1);
+
+    const rewindHit = result.hits.find((h) => h.ruleId === 'dsh-client-ui-rewind-removed');
+    expect(rewindHit).toBeDefined();
+    expect(rewindHit?.line).toBe(2);
+
+    const nativeHit = result.hits.find((h) => h.ruleId === 'native-node-addon-detected');
+    expect(nativeHit).toBeDefined();
+    expect(nativeHit?.file).toBe('build/Release/binding.node');
+
+    // Nested node_modules file must never appear in hits
+    expect(result.hits.some((h) => h.file.includes('node_modules'))).toBe(false);
+
+    expect(result.warnings.hasNativeAddon).toBe(true);
+    expect(result.warnings.hasDoubleMount).toBe(true);
+    expect(result.warnings.overridesPresetOrProjection).toBe(true);
+  });
+
+  it('scans profile cordis.patch.yml for removed config keys (agents, workflow, Ralph)', () => {
+    const ruleset = loadBreakingRuleset();
+    const activeRules = selectActiveBreakingRules(ruleset, '0.2.1-rc.2', '0.4.0-alpha.1');
+    const profileDir = createTempDir('dsh-profile-patch-');
+    const patchPath = writeFixture(
+      profileDir,
+      'cordis.patch.yml',
+      ['agents:', '  default: foo', 'workflow:', '  enabled: true'].join('\n'),
+    );
+
+    const hits = scanCordisPatchFile(patchPath, profileDir, activeRules);
+    expect(hits.length).toBeGreaterThanOrEqual(2);
+    expect(hits.every((h) => h.ruleId === 'removed-profile-config-keys')).toBe(true);
+  });
+
+  it('enforces file size cap (512 KiB), symlink root containment, and snippet redaction <= 160 chars', () => {
+    const ruleset = loadBreakingRuleset();
+    const activeRules = selectActiveBreakingRules(ruleset, '0.3.0', '0.4.0-alpha.1');
+    const pluginDir = createTempDir('dsh-scan-limits-');
+
+    // Oversized file (> 512 KiB) must be skipped
+    const hugeContent = `${'a'.repeat(MAX_SCAN_FILE_BYTES + 1024)}\nctx.on('x', fn, true);\n`;
+    writeFixture(pluginDir, 'lib/huge.js', hugeContent);
+
+    // Outside file linked via symlink must be skipped
+    const outsideDir = createTempDir('dsh-scan-outside-');
+    const outsideFile = writeFixture(outsideDir, 'secret.js', "ctx.on('x', fn, true);\n");
+    try {
+      fs.symlinkSync(outsideFile, path.join(pluginDir, 'lib', 'escaped.js'));
+    } catch {
+      // Symlink creation may require elevation on Windows; skip link assertion if EPERM
+    }
+
+    const result = scanPluginDirectory(pluginDir, activeRules);
+    expect(result.hits).toHaveLength(0);
+
+    // Snippet redaction & truncation
+    const longSecretLine = `const apiKey = "sk_live_supersecret1234567890"; ${'x'.repeat(220)}`;
+    const sanitized = sanitizeScanSnippet(longSecretLine);
+    expect(sanitized.length).toBeLessThanOrEqual(MAX_SNIPPET_LENGTH);
+    expect(sanitized).not.toContain('sk_live_supersecret1234567890');
+    expect(sanitized).toContain('[REDACTED]');
+  });
+});
