@@ -10,7 +10,8 @@ export type WatchdogFailureReason =
   | 'http-unhealthy'
   | 'failed-plugins'
   | 'timeout'
-  | 'probe-error';
+  | 'probe-error'
+  | 'aborted';
 
 export interface WatchdogHttpProbeResult {
   readonly ok: boolean;
@@ -21,16 +22,23 @@ export interface WatchdogHttpProbeResult {
 export interface WatchdogProbeOptions {
   /** PID of the newly started host process (checked via `process.kill(pid, 0)`). */
   readonly hostPid?: number;
-  /** Optional local HTTP health endpoint URL (e.g. `http://127.0.0.1:3000/health`). */
+  /** Optional local loopback HTTP/HTTPS health endpoint URL (e.g. `http://127.0.0.1:3000/health`). */
   readonly healthUrl?: string;
   /** Optional custom HTTP health probe (takes precedence over `healthUrl`). */
   readonly httpProbe?: () => Promise<WatchdogHttpProbeResult | boolean>;
-  /** Optional Cordis `pluginInventory` service to verify zero plugins are in `failed` state. */
+  /** Optional Cordis `pluginInventory` service to verify zero non-excluded plugins are `failed`. */
   readonly pluginInventory?: DshPluginInventoryLike;
   /** Optional custom async callback returning plugin inventory entries. */
   readonly getPluginInventory?: () =>
     | Promise<readonly DshPluginInventoryEntryLike[]>
     | readonly DshPluginInventoryEntryLike[];
+  /**
+   * [P1-13]: Plugin IDs/package names to ignore during failure detection (e.g., quarantined,
+   * pre-disabled, or baseline pre-failed plugins before the upgrade began).
+   */
+  readonly ignoredPluginIds?: readonly string[];
+  /** Optional AbortSignal to cancel watchdog probing cleanly. */
+  readonly signal?: AbortSignal;
   /** Total health-check window in milliseconds (default 20_000 ms, within 15–30s). */
   readonly timeoutMs?: number;
   /** Delay between probe attempts in milliseconds (default 1_000 ms). */
@@ -54,21 +62,38 @@ export interface WatchdogResult {
   readonly detail: string;
 }
 
-function defaultSleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
-function isAllowedHealthUrl(rawUrl: string): boolean {
+/**
+ * [P2-7]: Permits ONLY local loopback endpoints (`127.0.0.1`, `localhost`, `::1`, `[::1]`) on
+ * `http:` or `https:` to prevent SSRF via external health URLs.
+ */
+export function isAllowedHealthUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
-    if (parsed.protocol === 'https:') {
-      return true;
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return false;
     }
-    if (parsed.protocol === 'http:') {
-      const host = parsed.hostname.toLowerCase();
-      return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+    if (parsed.username !== '' || parsed.password !== '') {
+      return false;
     }
-    return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
   } catch {
     return false;
   }
@@ -77,24 +102,29 @@ function isAllowedHealthUrl(rawUrl: string): boolean {
 async function defaultHttpProbe(
   healthUrl: string,
   httpTimeoutMs: number,
+  outerSignal?: AbortSignal,
 ): Promise<WatchdogHttpProbeResult> {
-  if (!isAllowedHealthUrl(healthUrl)) {
-    return {
-      ok: false,
-      detail: `Refusing non-local/insecure health endpoint URL: ${healthUrl}`,
-    };
-  }
   const controller = new AbortController();
+  const onOuterAbort = () => controller.abort();
+  if (outerSignal?.aborted) {
+    controller.abort();
+  } else {
+    outerSignal?.addEventListener('abort', onOuterAbort, { once: true });
+  }
+
   const timer = setTimeout(() => controller.abort(), httpTimeoutMs);
+  let response: Response | undefined;
   try {
-    const response = await fetch(healthUrl, {
+    response = await fetch(healthUrl, {
       method: 'GET',
+      redirect: 'manual',
       signal: controller.signal,
     });
+    const ok = response.status >= 200 && response.status < 300;
     return {
-      ok: response.ok,
+      ok,
       status: response.status,
-      detail: response.ok
+      detail: ok
         ? `HTTP ${response.status} OK`
         : `HTTP health endpoint returned status ${response.status}`,
     };
@@ -105,6 +135,9 @@ async function defaultHttpProbe(
     };
   } finally {
     clearTimeout(timer);
+    outerSignal?.removeEventListener('abort', onOuterAbort);
+    // [P2-7]: Cancel body stream to avoid leaking sockets/handles.
+    await response?.body?.cancel().catch(() => undefined);
   }
 }
 
@@ -126,37 +159,98 @@ async function readInventoryEntries(
   return null;
 }
 
+function assertPositiveFinite(value: number, label: string): void {
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new Error(`Watchdog ${label} must be a positive finite number, got: ${String(value)}`);
+  }
+}
+
 /**
  * Post-upgrade health watchdog (`15–30s` configurable window, default 20s).
- * Probes host process liveness, optional HTTP health endpoint, and optional `pluginInventory`
- * (verifying no active plugin has `FiberState === 'failed'`).
+ * Probes host process liveness, optional local loopback HTTP health endpoint, and optional
+ * `pluginInventory` (excluding disabled/quarantined/baseline-failed plugins).
  */
 export async function runWatchdog(options: WatchdogProbeOptions = {}): Promise<WatchdogResult> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_WATCHDOG_TIMEOUT_MS;
   const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_WATCHDOG_POLL_INTERVAL_MS;
   const httpTimeoutMs = options.httpTimeoutMs ?? DEFAULT_WATCHDOG_HTTP_TIMEOUT_MS;
-  const requiredSuccesses = Math.max(1, options.requiredConsecutiveSuccesses ?? 1);
+  const requiredSuccesses = options.requiredConsecutiveSuccesses ?? 1;
   const checkAlive = options.isPidAlive ?? defaultIsPidAlive;
   const now = options.now ?? (() => Date.now());
-  const sleep = options.sleep ?? defaultSleep;
+  const signal = options.signal;
+  const sleep = options.sleep ?? ((ms: number) => sleepWithAbort(ms, signal));
 
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-    throw new Error(`Watchdog timeoutMs must be a positive finite number, got: ${timeoutMs}`);
+  // [P1-13]: Validate all timing & threshold options upfront.
+  assertPositiveFinite(timeoutMs, 'timeoutMs');
+  assertPositiveFinite(pollIntervalMs, 'pollIntervalMs');
+  assertPositiveFinite(httpTimeoutMs, 'httpTimeoutMs');
+  if (!Number.isInteger(requiredSuccesses) || requiredSuccesses < 1) {
+    throw new Error(
+      `Watchdog requiredConsecutiveSuccesses must be a positive integer, got: ${String(requiredSuccesses)}`,
+    );
   }
 
+  // [P2-7]: Fail fast on disallowed/invalid healthUrl instead of polling until timeout.
+  if (
+    !options.httpProbe &&
+    options.healthUrl !== undefined &&
+    !isAllowedHealthUrl(options.healthUrl)
+  ) {
+    const detail = `Refusing non-loopback or invalid health endpoint URL: ${options.healthUrl}`;
+    options.onLog?.(detail);
+    return {
+      healthy: false,
+      elapsedMs: 0,
+      attempts: 0,
+      reason: 'probe-error',
+      failedPlugins: [],
+      detail,
+    };
+  }
+
+  const ignoredSet = new Set<string>(options.ignoredPluginIds ?? []);
   const startedAt = now();
   let attempts = 0;
   let consecutiveSuccesses = 0;
-  let lastReason: WatchdogFailureReason = 'timeout';
   let lastDetail = `Watchdog timed out after ${timeoutMs}ms waiting for host readiness.`;
 
   while (true) {
+    if (signal?.aborted) {
+      const elapsedMs = Math.max(0, now() - startedAt);
+      const detail = `Watchdog aborted after ${elapsedMs}ms.`;
+      options.onLog?.(detail);
+      return {
+        healthy: false,
+        elapsedMs,
+        attempts,
+        reason: 'aborted',
+        failedPlugins: [],
+        detail,
+      };
+    }
+
     attempts += 1;
     const elapsedMs = Math.max(0, now() - startedAt);
 
-    // 1. Check host PID liveness (immediate fail on premature exit/crash).
+    // 1. Check host PID liveness (wrapped in try/catch per [P1-13]).
     if (options.hostPid !== undefined) {
-      if (!checkAlive(options.hostPid)) {
+      let alive: boolean;
+      try {
+        alive = checkAlive(options.hostPid);
+      } catch (aliveErr) {
+        const detail = `Host PID liveness check threw for pid=${options.hostPid}: ${aliveErr instanceof Error ? aliveErr.message : String(aliveErr)}`;
+        options.onLog?.(detail);
+        return {
+          healthy: false,
+          elapsedMs,
+          attempts,
+          reason: 'probe-error',
+          failedPlugins: [],
+          detail,
+        };
+      }
+
+      if (!alive) {
         const detail = `New host process (pid=${options.hostPid}) exited unexpectedly after ${elapsedMs}ms.`;
         options.onLog?.(detail);
         return {
@@ -176,13 +270,12 @@ export async function runWatchdog(options: WatchdogProbeOptions = {}): Promise<W
       try {
         const rawResult = options.httpProbe
           ? await options.httpProbe()
-          : await defaultHttpProbe(options.healthUrl as string, httpTimeoutMs);
+          : await defaultHttpProbe(options.healthUrl as string, httpTimeoutMs, signal);
         const result: WatchdogHttpProbeResult =
           typeof rawResult === 'boolean' ? { ok: rawResult } : rawResult;
         if (!result.ok) {
           httpOk = false;
           consecutiveSuccesses = 0;
-          lastReason = 'http-unhealthy';
           lastDetail =
             result.detail ??
             `HTTP health check failed${result.status !== undefined ? ` (status ${result.status})` : ''}.`;
@@ -191,19 +284,26 @@ export async function runWatchdog(options: WatchdogProbeOptions = {}): Promise<W
       } catch (error) {
         httpOk = false;
         consecutiveSuccesses = 0;
-        lastReason = 'probe-error';
         lastDetail = `HTTP health probe threw: ${error instanceof Error ? error.message : String(error)}`;
         options.onLog?.(`Watchdog attempt #${attempts}: ${lastDetail}`);
       }
     }
 
-    // 3. Check Cordis pluginInventory for any `failed` FiberState.
+    // 3. Check Cordis pluginInventory for any non-excluded `failed` FiberState.
     let inventoryReady = true;
     if (httpOk && (options.getPluginInventory || options.pluginInventory)) {
       try {
         const entries = await readInventoryEntries(options);
         if (entries) {
-          const failedEntries = entries.filter((entry) => entry.state === 'failed');
+          const isIgnored = (entry: DshPluginInventoryEntryLike): boolean =>
+            ignoredSet.has(entry.id) ||
+            (entry.name !== undefined && ignoredSet.has(entry.name)) ||
+            (entry.packageName !== undefined && ignoredSet.has(entry.packageName));
+
+          const activeEntries = entries.filter(
+            (entry) => entry.state !== 'disabled' && !isIgnored(entry),
+          );
+          const failedEntries = activeEntries.filter((entry) => entry.state === 'failed');
           if (failedEntries.length > 0) {
             const failedPlugins = failedEntries.map(
               (entry) => entry.packageName ?? entry.name ?? entry.id,
@@ -220,13 +320,12 @@ export async function runWatchdog(options: WatchdogProbeOptions = {}): Promise<W
             };
           }
 
-          const stillLoading = entries.some(
+          const stillLoading = activeEntries.some(
             (entry) => entry.state === 'loading' || entry.state === 'pending',
           );
           if (stillLoading) {
             inventoryReady = false;
             consecutiveSuccesses = 0;
-            lastReason = 'timeout';
             lastDetail = 'Waiting for plugins to finish loading in pluginInventory.';
             options.onLog?.(`Watchdog attempt #${attempts}: ${lastDetail}`);
           }
@@ -234,7 +333,6 @@ export async function runWatchdog(options: WatchdogProbeOptions = {}): Promise<W
       } catch (error) {
         inventoryReady = false;
         consecutiveSuccesses = 0;
-        lastReason = 'probe-error';
         lastDetail = `Plugin inventory probe failed: ${error instanceof Error ? error.message : String(error)}`;
         options.onLog?.(`Watchdog attempt #${attempts}: ${lastDetail}`);
       }
@@ -258,13 +356,13 @@ export async function runWatchdog(options: WatchdogProbeOptions = {}): Promise<W
 
     const afterAttemptElapsed = Math.max(0, now() - startedAt);
     if (afterAttemptElapsed >= timeoutMs) {
-      const detail = `Watchdog failed after ${afterAttemptElapsed}ms (${attempts} attempts): ${lastDetail}`;
+      const detail = `Watchdog timed out after ${afterAttemptElapsed}ms (${attempts} attempts): ${lastDetail}`;
       options.onLog?.(detail);
       return {
         healthy: false,
         elapsedMs: afterAttemptElapsed,
         attempts,
-        reason: lastReason,
+        reason: 'timeout',
         failedPlugins: [],
         detail,
       };

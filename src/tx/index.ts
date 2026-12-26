@@ -1,10 +1,10 @@
-import fs from 'node:fs';
 import {
   type ApplyPlanInput,
   type CreatePlanInput,
   type CreateSnapshotOptions,
   type DoctorReport,
   type DshPluginInventoryLike,
+  type DshReleaseChannel,
   type HostEnvironmentInfo,
   type PendingDesktopPlan,
   type QuarantineRecord,
@@ -41,16 +41,22 @@ import {
   executeDesktopHandoff,
   resumePendingDesktopPlan,
 } from './desktopHandoff.js';
-import { type LockfileDeps, withLock } from './lockfile.js';
+import { type LockfileDeps, safeReadRegularFileUtf8, withLock } from './lockfile.js';
 import {
   listQuarantined,
   removeQuarantineRecord,
   restoreQuarantinedPlugins,
 } from './quarantineStore.js';
-import { type CommandRunner, enterSafeMode, executeRollback, runDoctor } from './rollback.js';
+import {
+  type CommandRunner,
+  TransactionServiceError,
+  enterSafeMode,
+  executeRollback,
+  runDoctor,
+} from './rollback.js';
 import { createSnapshot, getSnapshot, listSnapshots } from './snapshotStore.js';
 import type { WatchdogProbeOptions } from './watchdog.js';
-import { patchCordisPatchFile } from './yamlPatcher.js';
+import { patchCordisPatchFile, removeQuarantineOverridesFile } from './yamlPatcher.js';
 
 export * from './cliSupervisor.js';
 export * from './desktopHandoff.js';
@@ -78,6 +84,8 @@ export interface TransactionServiceOptions extends LockfileDeps {
   readonly nodeExecPath?: string;
   /** Optional target OS platform override for cross-platform testing. */
   readonly platform?: NodeJS.Platform;
+  /** Optional override for Electron runtime detection in tests. */
+  readonly isElectronRuntime?: boolean;
   /** Optional callback to restart the upgraded CLI/Web host before watchdog probing. */
   readonly restartHost?: (plan: UpgradePlan) => Promise<{ readonly pid?: number } | undefined>;
   /** Optional watchdog probe options (HTTP probe, pluginInventory, timing overrides). */
@@ -89,6 +97,8 @@ export interface TransactionServiceOptions extends LockfileDeps {
   readonly waitPidSettleDelayMs?: number;
 }
 
+const MAX_PREFERENCES_BYTES = 128 * 1024;
+const VALID_CHANNELS = new Set<DshReleaseChannel>(['latest', 'next', 'alpha', 'nightly', 'custom']);
 const DEFAULT_PREFERENCES: UserPreferences = {
   pinnedPlugins: [],
 };
@@ -122,43 +132,64 @@ function buildFallbackEnvironment(
   };
 }
 
+/**
+ * [P2-9]: Bounded regular-file read, validates `preferredChannel` enum, and throws
+ * `TransactionServiceError('PREFERENCES_CORRUPT')` instead of silently clobbering corrupt files.
+ */
 async function readPreferencesFile(dshHomeDir: string): Promise<UserPreferences> {
   const paths = resolveUpdateHelperPaths(dshHomeDir);
   const prefPath = assertPathWithinRoot(paths.rootDir, paths.preferencesFile);
 
-  let raw: string;
-  try {
-    raw = await fs.promises.readFile(prefPath, 'utf8');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
-      return DEFAULT_PREFERENCES;
-    }
-    throw error;
-  }
-
-  try {
-    const parsed = JSON.parse(raw) as Partial<UserPreferences>;
-    const pinnedPlugins = Array.isArray(parsed.pinnedPlugins)
-      ? parsed.pinnedPlugins.filter((item): item is string => typeof item === 'string')
-      : [];
-    return {
-      pinnedPlugins,
-      ...(Array.isArray(parsed.trackedPlugins)
-        ? {
-            trackedPlugins: parsed.trackedPlugins.filter(
-              (item): item is string => typeof item === 'string',
-            ),
-          }
-        : {}),
-      ...(parsed.preferredChannel ? { preferredChannel: parsed.preferredChannel } : {}),
-      ...(typeof parsed.lastCheckedAt === 'string' ? { lastCheckedAt: parsed.lastCheckedAt } : {}),
-      ...(typeof parsed.lastKnownLatestVersion === 'string'
-        ? { lastKnownLatestVersion: parsed.lastKnownLatestVersion }
-        : {}),
-    };
-  } catch {
+  const raw = await safeReadRegularFileUtf8(prefPath, {
+    maxBytes: MAX_PREFERENCES_BYTES,
+    allowMissing: true,
+  });
+  if (raw === null) {
     return DEFAULT_PREFERENCES;
   }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new TransactionServiceError(
+      'PREFERENCES_CORRUPT',
+      `User preferences file "${prefPath}" contains invalid JSON; refusing to overwrite.`,
+    );
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new TransactionServiceError(
+      'PREFERENCES_CORRUPT',
+      `User preferences file "${prefPath}" must be a JSON object.`,
+    );
+  }
+
+  const obj = parsed as Partial<UserPreferences>;
+  const pinnedPlugins = Array.isArray(obj.pinnedPlugins)
+    ? obj.pinnedPlugins.filter((item): item is string => typeof item === 'string')
+    : [];
+  const preferredChannel =
+    typeof obj.preferredChannel === 'string' &&
+    VALID_CHANNELS.has(obj.preferredChannel as DshReleaseChannel)
+      ? (obj.preferredChannel as DshReleaseChannel)
+      : undefined;
+
+  return {
+    pinnedPlugins,
+    ...(Array.isArray(obj.trackedPlugins)
+      ? {
+          trackedPlugins: obj.trackedPlugins.filter(
+            (item): item is string => typeof item === 'string',
+          ),
+        }
+      : {}),
+    ...(preferredChannel !== undefined ? { preferredChannel } : {}),
+    ...(typeof obj.lastCheckedAt === 'string' ? { lastCheckedAt: obj.lastCheckedAt } : {}),
+    ...(typeof obj.lastKnownLatestVersion === 'string'
+      ? { lastKnownLatestVersion: obj.lastKnownLatestVersion }
+      : {}),
+  };
 }
 
 async function writePreferencesFile(dshHomeDir: string, prefs: UserPreferences): Promise<void> {
@@ -182,14 +213,14 @@ export function createTransactionService(
   const now = options.now ?? (() => new Date());
 
   const resolveEnv = async (profile?: string): Promise<HostEnvironmentInfo> => {
-    const targetProfile =
-      profile !== undefined ? validateSafeIdentifier(profile, 'profile') : defaultProfile;
+    const requestedProfile =
+      profile !== undefined ? validateSafeIdentifier(profile, 'profile') : undefined;
     if (options.getEnvironment) {
-      return await options.getEnvironment(targetProfile);
+      return await options.getEnvironment(requestedProfile);
     }
     return buildFallbackEnvironment(
       dshHomeDir,
-      targetProfile,
+      requestedProfile ?? defaultProfile,
       now,
       options.nodeExecPath,
       options.platform,
@@ -255,10 +286,30 @@ export function createTransactionService(
     },
 
     async applyPlan(input: ApplyPlanInput): Promise<UpgradeExecutionState> {
+      // [P0-7]: Enforce explicit user approval gate.
+      if (input.approvedByUser === false) {
+        throw new TransactionServiceError(
+          'USER_APPROVAL_REQUIRED',
+          `Upgrade plan "${input.planId}" cannot be applied without explicit user approval.`,
+        );
+      }
+
       const plan = await loadUpgradePlan(dshHomeDir, input.planId);
       if (!plan) {
-        throw new Error(`Upgrade plan "${input.planId}" not found.`);
+        throw new TransactionServiceError(
+          'PLAN_NOT_FOUND',
+          `Upgrade plan "${input.planId}" not found.`,
+        );
       }
+
+      // [P0-7]: Enforce host blocker acknowledgement gate.
+      if (plan.hostBlockersAcknowledged === false) {
+        throw new TransactionServiceError(
+          'HOST_BLOCKERS_NOT_ACKNOWLEDGED',
+          `Upgrade plan "${plan.planId}" has unacknowledged host safety blockers and cannot be applied.`,
+        );
+      }
+
       const env = await resolveEnv(plan.profile);
 
       if (plan.track === 'electron-desktop' || env.distribution === 'electron-desktop') {
@@ -281,6 +332,7 @@ export function createTransactionService(
         commandRunner: options.commandRunner,
         nodeExecPath: options.nodeExecPath,
         platform: options.platform,
+        isElectronRuntime: options.isElectronRuntime,
         restartHost: options.restartHost,
         watchdogProbe: resolveWatchdogProbe(),
         ...lockDeps,
@@ -292,6 +344,14 @@ export function createTransactionService(
     },
 
     async rollback(input: RollbackInput): Promise<RollbackResult> {
+      // [P0-7]: Enforce explicit user approval gate on rollback.
+      if (input.approvedByUser === false) {
+        throw new TransactionServiceError(
+          'USER_APPROVAL_REQUIRED',
+          'Rollback cannot be executed without explicit user approval.',
+        );
+      }
+
       const env = await resolveEnv(input.profile);
       const profile = validateSafeIdentifier(input.profile ?? env.activeProfile, 'profile');
       return executeRollback({
@@ -299,9 +359,13 @@ export function createTransactionService(
         profile,
         snapshotId: input.snapshotId,
         restoreHostBinary: input.restoreHostBinary,
+        // [P0-5]: Propagate live host distribution & binary capability to enforce Desktop immutability!
+        currentDistribution: env.distribution,
+        canSelfUpgradeHostBinary: env.canSelfUpgradeHostBinary,
         commandRunner: options.commandRunner,
-        nodeExecPath: options.nodeExecPath,
+        nodeExecPath: options.nodeExecPath ?? env.nodeRuntime.executablePath,
         platform: options.platform,
+        isElectronRuntime: options.isElectronRuntime,
         ...lockDeps,
       });
     },
@@ -309,7 +373,9 @@ export function createTransactionService(
     async listQuarantined(listOptions?: {
       readonly profile?: string;
     }): Promise<readonly QuarantineRecord[]> {
-      const profile = validateSafeIdentifier(listOptions?.profile ?? defaultProfile, 'profile');
+      // [P1-15]: Consistently resolve default profile via `resolveEnv().activeProfile`.
+      const env = await resolveEnv(listOptions?.profile);
+      const profile = validateSafeIdentifier(listOptions?.profile ?? env.activeProfile, 'profile');
       return listQuarantined(dshHomeDir, profile);
     },
 
@@ -332,8 +398,9 @@ export function createTransactionService(
                 profile,
                 distribution: env.distribution,
                 commandRunner: options.commandRunner,
-                nodeExecPath: options.nodeExecPath,
+                nodeExecPath: options.nodeExecPath ?? env.nodeRuntime.executablePath,
                 platform: options.platform,
+                isElectronRuntime: options.isElectronRuntime,
                 actions: [
                   {
                     id: record.id,
@@ -360,7 +427,8 @@ export function createTransactionService(
       input: TogglePluginInput,
     ): Promise<{ readonly packageName: string; readonly enabled: boolean }> {
       const safePkg = validateNpmPackageName(input.packageName);
-      const profile = validateSafeIdentifier(input.profile ?? defaultProfile, 'profile');
+      const env = await resolveEnv(input.profile);
+      const profile = validateSafeIdentifier(input.profile ?? env.activeProfile, 'profile');
 
       return withLock(
         {
@@ -371,21 +439,27 @@ export function createTransactionService(
         },
         async () => {
           const quarantined = await listQuarantined(dshHomeDir, profile);
-          const isQuarantined = quarantined.some((rec) => rec.packageName === safePkg);
+          const quarantinedRec = quarantined.find((rec) => rec.packageName === safePkg);
 
-          if (input.enabled && isQuarantined) {
-            if (!input.forceEnableQuarantined) {
-              throw new Error(
-                `Plugin "${safePkg}" is currently quarantined in profile "${profile}". Pass forceEnableQuarantined: true or use restoreQuarantined().`,
-              );
-            }
-            await removeQuarantineRecord(dshHomeDir, profile, safePkg, { now });
+          if (input.enabled && quarantinedRec && !input.forceEnableQuarantined) {
+            throw new TransactionServiceError(
+              'PLUGIN_QUARANTINED',
+              `Plugin "${safePkg}" is currently quarantined in profile "${profile}". Pass forceEnableQuarantined: true or use restoreQuarantined().`,
+            );
           }
 
           const controlFiles = resolveProfileControlFiles(dshHomeDir, profile);
-          await patchCordisPatchFile(dshHomeDir, controlFiles.cordisPatch, [
-            { packageName: safePkg, enabled: input.enabled },
-          ]);
+          // [P1-15]: Mutate cordis.patch.yml FIRST; ONLY delete quarantine record AFTER YAML write succeeds!
+          if (input.enabled && quarantinedRec) {
+            await removeQuarantineOverridesFile(dshHomeDir, controlFiles.cordisPatch, [
+              { packageName: safePkg, id: quarantinedRec.id, previousEnabled: true },
+            ]);
+            await removeQuarantineRecord(dshHomeDir, profile, safePkg, { now });
+          } else {
+            await patchCordisPatchFile(dshHomeDir, controlFiles.cordisPatch, [
+              { packageName: safePkg, enabled: input.enabled },
+            ]);
+          }
           return { packageName: safePkg, enabled: input.enabled };
         },
       );
@@ -395,11 +469,12 @@ export function createTransactionService(
       input: SetPluginPinnedInput,
     ): Promise<{ readonly packageName: string; readonly pinned: boolean }> {
       const safePkg = validateNpmPackageName(input.packageName);
+      const env = await resolveEnv();
       return withLock(
         {
           dshHomeDir,
           operation: 'set-pin',
-          profile: defaultProfile,
+          profile: env.activeProfile,
           ...lockDeps,
         },
         async () => {
@@ -444,7 +519,12 @@ export function createTransactionService(
       readonly profile?: string;
       readonly fix?: boolean;
     }): Promise<DoctorReport> {
-      const profile = validateSafeIdentifier(doctorOptions?.profile ?? defaultProfile, 'profile');
+      // [P1-15]: Consistently resolve default profile via `resolveEnv().activeProfile`.
+      const env = await resolveEnv(doctorOptions?.profile);
+      const profile = validateSafeIdentifier(
+        doctorOptions?.profile ?? env.activeProfile,
+        'profile',
+      );
       return runDoctor({
         dshHomeDir,
         profile,
@@ -459,17 +539,17 @@ export function createTransactionService(
 
     async resumePendingDesktopPlan(): Promise<UpgradeExecutionState | null> {
       const pending = await checkPendingDesktopPlan(dshHomeDir);
-      if (!pending) {
+      if (!pending || pending.status === 'completed' || pending.status === 'failed') {
         return null;
       }
       const env = await resolveEnv(pending.profile);
       return resumePendingDesktopPlan({
         dshHomeDir,
         currentDshVersion: env.dshVersion,
-        autoRollback: true,
         commandRunner: options.commandRunner,
-        nodeExecPath: options.nodeExecPath,
+        nodeExecPath: options.nodeExecPath ?? env.nodeRuntime.executablePath,
         platform: options.platform,
+        isElectronRuntime: options.isElectronRuntime,
         watchdogProbe: resolveWatchdogProbe(),
         ...lockDeps,
       });

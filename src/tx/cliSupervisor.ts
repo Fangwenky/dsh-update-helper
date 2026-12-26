@@ -1,6 +1,7 @@
 import { type ChildProcess, type SpawnOptions, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 import semver from 'semver';
 import {
   CLI_EXIT_CODES,
@@ -8,9 +9,11 @@ import {
   type CreatePlanInput,
   type DshDistributionKind,
   type HostEnvironmentInfo,
+  type UpgradeExecutionPhase,
   type UpgradeExecutionState,
   type UpgradePlan,
   type UpgradePlanPluginAction,
+  type UpgradePluginDecision,
   type UpgradeStepId,
   type UpgradeStepState,
   type UpgradeTrack,
@@ -29,23 +32,44 @@ import {
   type LockfileDeps,
   type PidAliveChecker,
   defaultIsPidAlive,
+  safeReadRegularFile,
+  safeReadRegularFileUtf8,
   withLock,
 } from './lockfile.js';
 import { quarantinePlugins } from './quarantineStore.js';
 import {
   type CommandRunner,
   type PackageManagerKind,
+  TransactionServiceError,
+  buildCommandEnv,
   executeRollback,
   resolvePackageManagerInvocation,
 } from './rollback.js';
-import { createSnapshot } from './snapshotStore.js';
+import { MAX_SNAPSHOT_FILE_BYTES, createSnapshot } from './snapshotStore.js';
 import { type WatchdogProbeOptions, runWatchdog } from './watchdog.js';
 
 export const DEFAULT_WAIT_PID_TIMEOUT_MS = 15_000;
 export const DEFAULT_WAIT_PID_POLL_INTERVAL_MS = 100;
 export const WINDOWS_HANDLE_SETTLE_DELAY_MS = 500;
+export const MAX_PLAN_STATE_FILE_BYTES = 512 * 1024;
 
 const WINDOWS_BATCH_RE = /\.(?:cmd|bat)$/i;
+const VALID_TRACKS = new Set<UpgradeTrack>(['cli-detached', 'electron-desktop']);
+const VALID_DECISIONS = new Set<UpgradePluginDecision>([
+  'keep',
+  'co-upgrade',
+  'quarantine',
+  'skip-pinned',
+]);
+const VALID_PHASES = new Set<UpgradeExecutionPhase>([
+  'idle',
+  'prepared',
+  'running',
+  'awaiting-desktop-restart',
+  'committed',
+  'rolled-back',
+  'failed',
+]);
 
 export class WaitPidTimeoutError extends Error {
   readonly code = 'WAIT_PID_TIMEOUT' as const;
@@ -110,6 +134,7 @@ export interface TransactionalCoUpgradeOptions {
   readonly commandRunner?: CommandRunner;
   readonly nodeExecPath?: string;
   readonly platform?: NodeJS.Platform;
+  readonly isElectronRuntime?: boolean;
   readonly onLog?: (line: string) => void;
 }
 
@@ -119,6 +144,7 @@ export interface HostBinaryUpgradeOptions {
   readonly commandRunner?: CommandRunner;
   readonly nodeExecPath?: string;
   readonly platform?: NodeJS.Platform;
+  readonly isElectronRuntime?: boolean;
   readonly onLog?: (line: string) => void;
 }
 
@@ -133,6 +159,7 @@ export interface ExecuteCliUpgradeOptions extends LockfileDeps {
   readonly commandRunner?: CommandRunner;
   readonly nodeExecPath?: string;
   readonly platform?: NodeJS.Platform;
+  readonly isElectronRuntime?: boolean;
   readonly restartHost?: (plan: UpgradePlan) => Promise<{ readonly pid?: number } | undefined>;
   readonly watchdogProbe?: WatchdogProbeOptions;
 }
@@ -170,6 +197,23 @@ export async function waitForPidExit(
   const now = options.now ?? (() => Date.now());
   const sleep = options.sleep ?? defaultSleep;
 
+  // [P2-5]: Validate numeric timing bounds upfront.
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new Error(
+      `waitForPidExit timeoutMs must be a positive finite number, got: ${String(timeoutMs)}`,
+    );
+  }
+  if (!Number.isFinite(pollIntervalMs) || pollIntervalMs <= 0) {
+    throw new Error(
+      `waitForPidExit pollIntervalMs must be a positive finite number, got: ${String(pollIntervalMs)}`,
+    );
+  }
+  if (!Number.isFinite(settleDelayMs) || settleDelayMs < 0) {
+    throw new Error(
+      `waitForPidExit settleDelayMs must be a non-negative finite number, got: ${String(settleDelayMs)}`,
+    );
+  }
+
   const startedAt = now();
 
   while (checkAlive(pid)) {
@@ -186,6 +230,32 @@ export async function waitForPidExit(
     await sleep(settleDelayMs);
   }
   return { waitedMs, settledMs: settleDelayMs };
+}
+
+function validatePlanAction(action: UpgradePlanPluginAction): UpgradePlanPluginAction {
+  const pkg = validateNpmPackageName(action.packageName);
+  if (!VALID_DECISIONS.has(action.action)) {
+    throw new Error(`Invalid plugin plan action "${String(action.action)}" for ${pkg}.`);
+  }
+  let targetVersion = action.targetVersion;
+  if (action.action === 'co-upgrade') {
+    if (action.source === 'github') {
+      // [P2-5]: Require explicit `github:` prefix for github-sourced co-upgrades to prevent dependency confusion.
+      if (!targetVersion || !targetVersion.startsWith('github:')) {
+        throw new Error(
+          `GitHub co-upgrade for "${pkg}" must specify a validated "github:owner/repo#ref" targetVersion.`,
+        );
+      }
+      targetVersion = validateGitHubPluginSpec(targetVersion);
+    } else if (targetVersion !== undefined) {
+      targetVersion = validateSemverVersion(targetVersion);
+    }
+  }
+  return {
+    ...action,
+    packageName: pkg,
+    ...(targetVersion !== undefined ? { targetVersion } : {}),
+  };
 }
 
 /**
@@ -207,22 +277,7 @@ export async function createUpgradePlan(
     ? validateSemverVersion(env.dshVersion)
     : env.dshVersion;
 
-  const validatedActions: UpgradePlanPluginAction[] = input.actions.map((action) => {
-    const pkg = validateNpmPackageName(action.packageName);
-    let targetVersion = action.targetVersion;
-    if (action.action === 'co-upgrade' && targetVersion !== undefined) {
-      if (action.source === 'github' && targetVersion.startsWith('github:')) {
-        targetVersion = validateGitHubPluginSpec(targetVersion);
-      } else {
-        targetVersion = validateSemverVersion(targetVersion);
-      }
-    }
-    return {
-      ...action,
-      packageName: pkg,
-      ...(targetVersion !== undefined ? { targetVersion } : {}),
-    };
-  });
+  const validatedActions = input.actions.map(validatePlanAction);
 
   const track: UpgradeTrack =
     env.distribution === 'electron-desktop' ? 'electron-desktop' : 'cli-detached';
@@ -255,8 +310,45 @@ export async function createUpgradePlan(
   return plan;
 }
 
+function isValidUpgradePlan(value: unknown, expectedPlanId: string): value is UpgradePlan {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return false;
+  }
+  const obj = value as Record<string, unknown>;
+  if (
+    obj.planId !== expectedPlanId ||
+    typeof obj.reportId !== 'string' ||
+    typeof obj.createdAt !== 'string' ||
+    typeof obj.profile !== 'string' ||
+    typeof obj.track !== 'string' ||
+    !VALID_TRACKS.has(obj.track as UpgradeTrack) ||
+    typeof obj.fromDshVersion !== 'string' ||
+    typeof obj.targetDshVersion !== 'string' ||
+    typeof obj.isDowngrade !== 'boolean' ||
+    typeof obj.createSnapshot !== 'boolean' ||
+    typeof obj.autoRollback !== 'boolean' ||
+    !Array.isArray(obj.actions)
+  ) {
+    return false;
+  }
+  try {
+    validateSafeIdentifier(obj.reportId, 'reportId');
+    validateSafeIdentifier(obj.profile, 'profile');
+    validateSemverVersion(obj.targetDshVersion);
+    for (const action of obj.actions) {
+      if (!action || typeof action !== 'object' || Array.isArray(action)) {
+        return false;
+      }
+      validatePlanAction(action as UpgradePlanPluginAction);
+    }
+  } catch {
+    return false;
+  }
+  return true;
+}
+
 /**
- * Loads a previously saved `UpgradePlan` from `~/.dsh/update-helper/plans/<planId>.json`.
+ * [P1-8]: Loads and validates a saved `UpgradePlan` using bounded regular-file reading.
  */
 export async function loadUpgradePlan(
   dshHomeDir: string,
@@ -265,19 +357,17 @@ export async function loadUpgradePlan(
   const safePlanId = validateSafeIdentifier(planId, 'planId');
   const planFile = resolvePlanFile(dshHomeDir, safePlanId);
 
-  let raw: string;
-  try {
-    raw = await fs.promises.readFile(planFile, 'utf8');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
-      return null;
-    }
-    throw error;
+  const raw = await safeReadRegularFileUtf8(planFile, {
+    maxBytes: MAX_PLAN_STATE_FILE_BYTES,
+    allowMissing: true,
+  });
+  if (raw === null) {
+    return null;
   }
 
   try {
-    const parsed = JSON.parse(raw) as UpgradePlan;
-    if (!parsed || typeof parsed !== 'object' || parsed.planId !== safePlanId) {
+    const parsed: unknown = JSON.parse(raw);
+    if (!isValidUpgradePlan(parsed, safePlanId)) {
       return null;
     }
     return parsed;
@@ -286,25 +376,56 @@ export async function loadUpgradePlan(
   }
 }
 
+function isValidExecutionState(value: unknown): value is UpgradeExecutionState {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return false;
+  }
+  const obj = value as Record<string, unknown>;
+  if (
+    typeof obj.executionId !== 'string' ||
+    typeof obj.planId !== 'string' ||
+    typeof obj.track !== 'string' ||
+    !VALID_TRACKS.has(obj.track as UpgradeTrack) ||
+    typeof obj.profile !== 'string' ||
+    typeof obj.fromDshVersion !== 'string' ||
+    typeof obj.targetDshVersion !== 'string' ||
+    typeof obj.phase !== 'string' ||
+    !VALID_PHASES.has(obj.phase as UpgradeExecutionPhase) ||
+    typeof obj.progressPercent !== 'number' ||
+    !Array.isArray(obj.steps) ||
+    typeof obj.startedAt !== 'string' ||
+    typeof obj.updatedAt !== 'string'
+  ) {
+    return false;
+  }
+  try {
+    validateSafeIdentifier(obj.executionId, 'executionId');
+    validateSafeIdentifier(obj.planId, 'planId');
+    validateSafeIdentifier(obj.profile, 'profile');
+  } catch {
+    return false;
+  }
+  return true;
+}
+
 /**
- * Reads `~/.dsh/update-helper/execution-state.json` or returns `null` if absent.
+ * [P1-8]: Reads and validates `~/.dsh/update-helper/execution-state.json` via bounded regular-file read.
  */
 export async function readExecutionState(
   dshHomeDir: string,
 ): Promise<UpgradeExecutionState | null> {
   const paths = resolveUpdateHelperPaths(dshHomeDir);
   const statePath = assertPathWithinRoot(paths.rootDir, paths.executionStateFile);
-  let raw: string;
-  try {
-    raw = await fs.promises.readFile(statePath, 'utf8');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
-      return null;
-    }
-    throw error;
+  const raw = await safeReadRegularFileUtf8(statePath, {
+    maxBytes: MAX_PLAN_STATE_FILE_BYTES,
+    allowMissing: true,
+  });
+  if (raw === null) {
+    return null;
   }
   try {
-    return JSON.parse(raw) as UpgradeExecutionState;
+    const parsed: unknown = JSON.parse(raw);
+    return isValidExecutionState(parsed) ? parsed : null;
   } catch {
     return null;
   }
@@ -327,8 +448,7 @@ export async function writeExecutionState(
 
 /**
  * Spawns a detached CLI upgrade worker process (`detached: true, stdio: 'ignore', windowsHide: true,
- * shell: false`) and immediately `.unref()`s it so the parent host process can cleanly exit and
- * release Windows `.node` file handles.
+ * shell: false`) and immediately `.unref()`s it.
  */
 export function spawnDetachedUpgradeWorker(
   options: SpawnDetachedWorkerOptions,
@@ -344,12 +464,17 @@ export function spawnDetachedUpgradeWorker(
     throw new Error(`Invalid CLI entrypoint for detached worker: ${JSON.stringify(cliBin)}`);
   }
 
+  const waitPid = options.waitPid ?? process.pid;
+  // [P2-5]: Validate waitPid boundary.
+  if (!Number.isInteger(waitPid) || waitPid <= 0) {
+    throw new Error(`Invalid waitPid for detached worker: ${String(waitPid)}`);
+  }
+
   const helperPaths = resolveUpdateHelperPaths(options.dshHomeDir);
   const planPath = assertPathWithinRoot(
     helperPaths.plansDir,
     resolvePlanFile(options.dshHomeDir, safePlanId),
   );
-  const waitPid = options.waitPid ?? process.pid;
 
   const args: string[] = [cliBin, 'apply', '--plan', planPath, '--wait-pid', String(waitPid)];
   if (options.autoRollback === true) {
@@ -385,7 +510,13 @@ export function spawnDetachedUpgradeWorker(
 
 function buildPluginInstallSpec(action: UpgradePlanPluginAction): string {
   const pkg = validateNpmPackageName(action.packageName);
-  if (action.source === 'github' && action.targetVersion?.startsWith('github:')) {
+  if (action.source === 'github') {
+    // [P2-5]: Enforce `github:` prefix to prevent dependency confusion.
+    if (!action.targetVersion || !action.targetVersion.startsWith('github:')) {
+      throw new Error(
+        `GitHub plugin co-upgrade for "${pkg}" requires a "github:owner/repo#ref" targetVersion.`,
+      );
+    }
     return validateGitHubPluginSpec(action.targetVersion);
   }
   if (action.targetVersion !== undefined) {
@@ -396,10 +527,11 @@ function buildPluginInstallSpec(action: UpgradePlanPluginAction): string {
 }
 
 /**
- * Executes plugin co-upgrades transactionally with an anti-`#15803` manifest guardrail:
- * captures `package.json` and `pnpm-lock.yaml` before modifying anything, and on ANY failure
- * immediately restores both files atomically and attempts an offline lockfile sync so previously
- * installed plugins never vanish.
+ * Executes plugin co-upgrades transactionally with full anti-`#15803` manifest guardrail:
+ * - [P0-9]: Pre-validates ALL actions & package manager resolution before mutating any files.
+ * - [P1-11]: Only treats `ENOENT` as missing (never swallows EACCES/symlink/oversized errors),
+ *   backs up `package.json` + `pnpm-lock.yaml` + `package-lock.json`, and avoids `--frozen-lockfile`
+ *   / `npm ci` when no lockfile existed prior to the upgrade.
  */
 export async function runTransactionalPluginCoUpgrades(
   options: TransactionalCoUpgradeOptions,
@@ -415,19 +547,77 @@ export async function runTransactionalPluginCoUpgrades(
     };
   }
 
+  // [P0-9]: Pre-validate EVERY co-upgrade spec before touching disk or invoking PM!
+  const specs: { action: UpgradePlanPluginAction; spec: string }[] = [];
+  for (const action of coUpgradeActions) {
+    try {
+      specs.push({ action, spec: buildPluginInstallSpec(action) });
+    } catch (specError) {
+      return {
+        success: false,
+        updatedPlugins: [],
+        failedPlugins: [action.packageName],
+        restoredManifests: false,
+        error: `Invalid plugin co-upgrade specification for "${action.packageName}": ${specError instanceof Error ? specError.message : String(specError)}`,
+      };
+    }
+  }
+
   const controlFiles = resolveProfileControlFiles(options.dshHomeDir, safeProfile);
+  const packageLockPath = assertPathWithinRoot(
+    controlFiles.profileDir,
+    path.join(controlFiles.profileDir, 'package-lock.json'),
+  );
   const commandRunner = options.commandRunner ?? safeExecFile;
 
-  // Capture exact pre-upgrade bytes for anti-#15803 restoration.
-  const prePackageJson = await fs.promises.readFile(controlFiles.packageJson).catch(() => null);
-  const prePnpmLock = await fs.promises.readFile(controlFiles.pnpmLock).catch(() => null);
+  // [P1-11]: Capture exact pre-upgrade bytes via bounded regular-file read; only ENOENT => null!
+  let prePackageJson: Buffer | null;
+  let prePnpmLock: Buffer | null;
+  let prePackageLock: Buffer | null;
+  try {
+    prePackageJson = await safeReadRegularFile(controlFiles.packageJson, {
+      maxBytes: MAX_SNAPSHOT_FILE_BYTES,
+      allowMissing: true,
+    });
+    prePnpmLock = await safeReadRegularFile(controlFiles.pnpmLock, {
+      maxBytes: MAX_SNAPSHOT_FILE_BYTES,
+      allowMissing: true,
+    });
+    prePackageLock = await safeReadRegularFile(packageLockPath, {
+      maxBytes: MAX_SNAPSHOT_FILE_BYTES,
+      allowMissing: true,
+    });
+  } catch (readErr) {
+    return {
+      success: false,
+      updatedPlugins: [],
+      failedPlugins: coUpgradeActions.map((a) => a.packageName),
+      restoredManifests: false,
+      error: `Failed to read pre-upgrade manifests safely: ${readErr instanceof Error ? readErr.message : String(readErr)}`,
+    };
+  }
 
   const pmKind: PackageManagerKind =
     prePnpmLock !== null || options.distribution !== 'npm-global' ? 'pnpm' : 'npm';
-  const invocation = resolvePackageManagerInvocation(pmKind, {
-    nodeExecPath: options.nodeExecPath,
-    platform: options.platform,
-  });
+
+  let invocation: ReturnType<typeof resolvePackageManagerInvocation>;
+  try {
+    invocation = resolvePackageManagerInvocation(pmKind, {
+      nodeExecPath: options.nodeExecPath,
+      platform: options.platform,
+      isElectronRuntime: options.isElectronRuntime,
+    });
+  } catch (invErr) {
+    return {
+      success: false,
+      updatedPlugins: [],
+      failedPlugins: coUpgradeActions.map((a) => a.packageName),
+      restoredManifests: false,
+      error: invErr instanceof Error ? invErr.message : String(invErr),
+    };
+  }
+
+  const runnerEnv = buildCommandEnv(invocation.envOverrides);
 
   const restoreManifests = async (): Promise<boolean> => {
     let restored = false;
@@ -448,14 +638,32 @@ export async function runTransactionalPluginCoUpgrades(
       await fs.promises.unlink(controlFiles.pnpmLock).catch(() => undefined);
     }
 
-    // Attempt offline lockfile reconciliation so node_modules matches restored manifests.
+    if (prePackageLock !== null) {
+      await atomicWriteFile(packageLockPath, prePackageLock, {
+        dirMode: 0o700,
+        fileMode: 0o600,
+      });
+      restored = true;
+    } else if (fs.existsSync(packageLockPath)) {
+      await fs.promises.unlink(packageLockPath).catch(() => undefined);
+    }
+
+    // [P1-11]: Only use `--frozen-lockfile` / `ci` if the corresponding lockfile existed beforehand!
     if (restored) {
       const syncArgs =
         pmKind === 'pnpm'
-          ? [...invocation.prefixArgs, 'install', '--offline', '--frozen-lockfile']
-          : [...invocation.prefixArgs, 'ci', '--offline'];
+          ? [
+              ...invocation.prefixArgs,
+              'install',
+              '--offline',
+              ...(prePnpmLock !== null ? ['--frozen-lockfile'] : []),
+            ]
+          : prePackageLock !== null
+            ? [...invocation.prefixArgs, 'ci', '--offline']
+            : [...invocation.prefixArgs, 'install', '--offline'];
       await commandRunner(invocation.bin, syncArgs, {
         cwd: controlFiles.profileDir,
+        env: runnerEnv,
         timeoutMs: 120_000,
       }).catch(() => undefined);
     }
@@ -465,8 +673,7 @@ export async function runTransactionalPluginCoUpgrades(
   const updatedPlugins: string[] = [];
   const failedPlugins: string[] = [];
 
-  for (const action of coUpgradeActions) {
-    const spec = buildPluginInstallSpec(action);
+  for (const { action, spec } of specs) {
     options.onLog?.(`Co-upgrading plugin ${spec} via ${pmKind}...`);
     const installArgs =
       pmKind === 'pnpm'
@@ -476,15 +683,14 @@ export async function runTransactionalPluginCoUpgrades(
     try {
       const result = await commandRunner(invocation.bin, installArgs, {
         cwd: controlFiles.profileDir,
+        env: runnerEnv,
         timeoutMs: 180_000,
       });
       if (result.exitCode !== 0) {
         failedPlugins.push(action.packageName);
         const detail =
           result.stderr.trim() || result.stdout.trim() || `exit code ${result.exitCode}`;
-        options.onLog?.(
-          `Plugin co-upgrade failed for ${spec} (${detail}); restoring package.json and pnpm-lock.yaml...`,
-        );
+        options.onLog?.(`Plugin co-upgrade failed for ${spec} (${detail}); restoring manifests...`);
         const restored = await restoreManifests();
         return {
           success: false,
@@ -498,9 +704,7 @@ export async function runTransactionalPluginCoUpgrades(
     } catch (error) {
       failedPlugins.push(action.packageName);
       const message = error instanceof Error ? error.message : String(error);
-      options.onLog?.(
-        `Plugin co-upgrade threw for ${spec} (${message}); restoring package.json and pnpm-lock.yaml...`,
-      );
+      options.onLog?.(`Plugin co-upgrade threw for ${spec} (${message}); restoring manifests...`);
       const restored = await restoreManifests();
       return {
         success: false,
@@ -522,8 +726,8 @@ export async function runTransactionalPluginCoUpgrades(
 
 /**
  * Upgrades `@deepseek-ai/dsh@<target>` globally.
- * STRICTLY restricted to `npm-global` and `pnpm-global` distributions — refuses Electron Desktop
- * binaries, npx ephemeral installs, git checkouts, and unknown distributions.
+ * STRICTLY restricted to `npm-global` and `pnpm-global` distributions.
+ * [P0-9]: Catches all resolution & execution exceptions into `{ success: false, error }`.
  */
 export async function runHostBinaryUpgrade(
   options: HostBinaryUpgradeOptions,
@@ -535,33 +739,42 @@ export async function runHostBinaryUpgrade(
     };
   }
 
-  const safeTarget = validateSemverVersion(options.targetDshVersion);
-  const pmKind: PackageManagerKind = options.distribution === 'pnpm-global' ? 'pnpm' : 'npm';
-  const invocation = resolvePackageManagerInvocation(pmKind, {
-    nodeExecPath: options.nodeExecPath,
-    platform: options.platform,
-  });
-  const commandRunner = options.commandRunner ?? safeExecFile;
-  const spec = `@deepseek-ai/dsh@${safeTarget}`;
-  const args =
-    pmKind === 'pnpm'
-      ? [...invocation.prefixArgs, 'add', '-g', spec]
-      : [...invocation.prefixArgs, 'install', '-g', spec];
+  try {
+    const safeTarget = validateSemverVersion(options.targetDshVersion);
+    const pmKind: PackageManagerKind = options.distribution === 'pnpm-global' ? 'pnpm' : 'npm';
+    const invocation = resolvePackageManagerInvocation(pmKind, {
+      nodeExecPath: options.nodeExecPath,
+      platform: options.platform,
+      isElectronRuntime: options.isElectronRuntime,
+    });
+    const commandRunner = options.commandRunner ?? safeExecFile;
+    const spec = `@deepseek-ai/dsh@${safeTarget}`;
+    const args =
+      pmKind === 'pnpm'
+        ? [...invocation.prefixArgs, 'add', '-g', spec]
+        : [...invocation.prefixArgs, 'install', '-g', spec];
 
-  options.onLog?.(`Upgrading host package ${spec} via ${pmKind}...`);
-  const result = await commandRunner(invocation.bin, args, {
-    timeoutMs: 240_000,
-  });
+    options.onLog?.(`Upgrading host package ${spec} via ${pmKind}...`);
+    const result = await commandRunner(invocation.bin, args, {
+      env: buildCommandEnv(invocation.envOverrides),
+      timeoutMs: 240_000,
+    });
 
-  if (result.exitCode !== 0) {
-    const detail = result.stderr.trim() || result.stdout.trim() || `exit code ${result.exitCode}`;
+    if (result.exitCode !== 0) {
+      const detail = result.stderr.trim() || result.stdout.trim() || `exit code ${result.exitCode}`;
+      return {
+        success: false,
+        error: `Host upgrade to ${spec} failed: ${detail}`,
+      };
+    }
+
+    return { success: true };
+  } catch (error) {
     return {
       success: false,
-      error: `Host upgrade to ${spec} failed: ${detail}`,
+      error: `Host upgrade threw: ${error instanceof Error ? error.message : String(error)}`,
     };
   }
-
-  return { success: true };
 }
 
 export function createInitialSteps(): UpgradeStepState[] {
@@ -585,7 +798,7 @@ export function updateStepInList(
 /**
  * Executes the Web/CLI track 5-step transactional upgrade state machine with live
  * `execution-state.json` persistence, `--wait-pid` draining, anti-`#15803` co-upgrade guard,
- * host package upgrade, watchdog verification, and automatic rollback on failure.
+ * host package upgrade, watchdog verification, and guaranteed terminal state persistence.
  */
 export async function executeCliUpgrade(
   options: ExecuteCliUpgradeOptions,
@@ -593,7 +806,20 @@ export async function executeCliUpgrade(
   const { dshHomeDir, plan, env } = options;
   const now = options.now ?? (() => new Date());
   const autoRollback = options.autoRollback ?? plan.autoRollback;
+  // [P0-10]: Respect env.nodeRuntime.executablePath fallback.
+  const effectiveNodeExec = options.nodeExecPath ?? env.nodeRuntime.executablePath;
   const executionId = generateId('exec', now());
+
+  // [P2-5]: Pre-reject non-self-upgradable distributions BEFORE acquiring mutations / snapshot / quarantine!
+  if (
+    env.canSelfUpgradeHostBinary === false ||
+    (env.distribution !== 'npm-global' && env.distribution !== 'pnpm-global')
+  ) {
+    throw new TransactionServiceError(
+      'NON_SELF_UPGRADABLE_HOST',
+      `CLI upgrade cannot self-upgrade host binary for distribution "${env.distribution}" (canSelfUpgradeHostBinary=${String(env.canSelfUpgradeHostBinary)}).`,
+    );
+  }
 
   return withLock(
     {
@@ -686,38 +912,54 @@ export async function executeCliUpgrade(
             error: errorMessage,
           });
 
-          const rb = await executeRollback({
-            dshHomeDir,
-            profile: plan.profile,
-            snapshotId,
-            restoreHostBinary,
-            commandRunner: options.commandRunner,
-            nodeExecPath: options.nodeExecPath,
-            platform: options.platform,
-            now,
-            lockHeld: true,
-          });
+          try {
+            const rb = await executeRollback({
+              dshHomeDir,
+              profile: plan.profile,
+              snapshotId,
+              restoreHostBinary,
+              currentDistribution: env.distribution,
+              canSelfUpgradeHostBinary: env.canSelfUpgradeHostBinary,
+              commandRunner: options.commandRunner,
+              nodeExecPath: effectiveNodeExec,
+              platform: options.platform,
+              isElectronRuntime: options.isElectronRuntime,
+              now,
+              lockHeld: true,
+            });
 
-          if (rb.success) {
+            if (rb.success) {
+              await persist({
+                phase: 'rolled-back',
+                finishedAt: now().toISOString(),
+                currentLogLine: `Automatic rollback to snapshot ${snapshotId} succeeded.`,
+                ...(failedPlugins ? { failedPlugins } : {}),
+                error: errorMessage,
+              });
+              return state;
+            }
+
+            const combinedError = `${errorMessage} | Automatic rollback also failed: ${rb.error ?? 'unknown error'}`;
             await persist({
-              phase: 'rolled-back',
+              phase: 'failed',
               finishedAt: now().toISOString(),
-              currentLogLine: `Automatic rollback to snapshot ${snapshotId} succeeded.`,
+              currentLogLine: combinedError,
               ...(failedPlugins ? { failedPlugins } : {}),
-              error: errorMessage,
+              error: combinedError,
+            });
+            return state;
+          } catch (rbErr) {
+            // [P0-9]: Catch rollback exceptions so execution-state.json NEVER stalls in `running`.
+            const combinedError = `${errorMessage} | Automatic rollback threw: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`;
+            await persist({
+              phase: 'failed',
+              finishedAt: now().toISOString(),
+              currentLogLine: combinedError,
+              ...(failedPlugins ? { failedPlugins } : {}),
+              error: combinedError,
             });
             return state;
           }
-
-          const combinedError = `${errorMessage} | Automatic rollback also failed: ${rb.error ?? 'unknown error'}`;
-          await persist({
-            phase: 'failed',
-            finishedAt: now().toISOString(),
-            currentLogLine: combinedError,
-            ...(failedPlugins ? { failedPlugins } : {}),
-            error: combinedError,
-          });
-          return state;
         }
 
         await persist({
@@ -792,6 +1034,7 @@ export async function executeCliUpgrade(
 
       // Step 2: Quarantine blocking plugins.
       const quarantineActions = plan.actions.filter((a) => a.action === 'quarantine');
+      const quarantinedIds = quarantineActions.flatMap((a) => [a.id, a.packageName]);
       const qStart = now();
       if (quarantineActions.length > 0) {
         steps = updateStepInList(steps, 'quarantine', {
@@ -855,18 +1098,28 @@ export async function executeCliUpgrade(
           currentLogLine: `Step 3/5: Co-upgrading ${coUpgradeActions.length} plugin(s)...`,
         });
 
-        const coResult = await runTransactionalPluginCoUpgrades({
-          dshHomeDir,
-          profile: plan.profile,
-          actions: coUpgradeActions,
-          distribution: env.distribution,
-          commandRunner: options.commandRunner,
-          nodeExecPath: options.nodeExecPath,
-          platform: options.platform,
-          onLog: (line) => {
-            state = { ...state, currentLogLine: line, updatedAt: now().toISOString() };
-          },
-        });
+        let coResult: CoUpgradeResult;
+        try {
+          coResult = await runTransactionalPluginCoUpgrades({
+            dshHomeDir,
+            profile: plan.profile,
+            actions: coUpgradeActions,
+            distribution: env.distribution,
+            commandRunner: options.commandRunner,
+            nodeExecPath: effectiveNodeExec,
+            platform: options.platform,
+            isElectronRuntime: options.isElectronRuntime,
+            onLog: (line) => {
+              state = { ...state, currentLogLine: line, updatedAt: now().toISOString() };
+            },
+          });
+        } catch (coErr) {
+          return handleFailureWithRollback(
+            'co-upgrade',
+            `Plugin co-upgrade threw: ${coErr instanceof Error ? coErr.message : String(coErr)}`,
+            coUpgradeActions.map((a) => a.packageName),
+          );
+        }
 
         if (!coResult.success) {
           return handleFailureWithRollback(
@@ -910,8 +1163,9 @@ export async function executeCliUpgrade(
         distribution: env.distribution,
         targetDshVersion: plan.targetDshVersion,
         commandRunner: options.commandRunner,
-        nodeExecPath: options.nodeExecPath,
+        nodeExecPath: effectiveNodeExec,
         platform: options.platform,
+        isElectronRuntime: options.isElectronRuntime,
         onLog: (line) => {
           state = { ...state, currentLogLine: line, updatedAt: now().toISOString() };
         },
@@ -954,7 +1208,7 @@ export async function executeCliUpgrade(
         currentLogLine: `Step 4/5 completed: @deepseek-ai/dsh@${plan.targetDshVersion} installed.`,
       });
 
-      // Step 5: 15–30s health watchdog.
+      // Step 5: 15–30s health watchdog (wrapped in try/catch per [P0-9]).
       const wdStart = now();
       steps = updateStepInList(steps, 'watchdog', {
         status: 'running',
@@ -966,19 +1220,35 @@ export async function executeCliUpgrade(
         currentLogLine: 'Step 5/5: Running post-upgrade health watchdog...',
       });
 
-      const wdResult = await runWatchdog({
-        ...options.watchdogProbe,
-        ...(restartedHostPid !== undefined && options.watchdogProbe?.hostPid === undefined
-          ? { hostPid: restartedHostPid }
-          : {}),
-        ...(options.isPidAlive && !options.watchdogProbe?.isPidAlive
-          ? { isPidAlive: options.isPidAlive }
-          : {}),
-        ...(options.sleep && !options.watchdogProbe?.sleep ? { sleep: options.sleep } : {}),
-        onLog: (line) => {
-          state = { ...state, currentLogLine: line, updatedAt: now().toISOString() };
-        },
-      });
+      const ignoredPluginIds = [
+        ...(options.watchdogProbe?.ignoredPluginIds ?? []),
+        ...quarantinedIds,
+      ];
+
+      let wdResult: Awaited<ReturnType<typeof runWatchdog>>;
+      try {
+        wdResult = await runWatchdog({
+          ...options.watchdogProbe,
+          ignoredPluginIds,
+          ...(restartedHostPid !== undefined && options.watchdogProbe?.hostPid === undefined
+            ? { hostPid: restartedHostPid }
+            : {}),
+          ...(options.isPidAlive && !options.watchdogProbe?.isPidAlive
+            ? { isPidAlive: options.isPidAlive }
+            : {}),
+          ...(options.sleep && !options.watchdogProbe?.sleep ? { sleep: options.sleep } : {}),
+          onLog: (line) => {
+            state = { ...state, currentLogLine: line, updatedAt: now().toISOString() };
+          },
+        });
+      } catch (wdErr) {
+        return handleFailureWithRollback(
+          'watchdog',
+          `Watchdog threw unexpectedly: ${wdErr instanceof Error ? wdErr.message : String(wdErr)}`,
+          undefined,
+          true,
+        );
+      }
 
       if (!wdResult.healthy) {
         return handleFailureWithRollback(

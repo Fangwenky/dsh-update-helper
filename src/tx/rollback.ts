@@ -21,22 +21,49 @@ import {
   validateSafeIdentifier,
   validateSemverVersion,
 } from '../core/index.js';
-import { type LockfileDeps, cleanStaleLockfile, inspectLockfile, withLock } from './lockfile.js';
 import {
+  type LockfileDeps,
+  cleanStaleLockfile,
+  inspectLockfile,
+  safeReadRegularFileUtf8,
+  withLock,
+} from './lockfile.js';
+import { MAX_QUARANTINE_FILE_BYTES, listQuarantined } from './quarantineStore.js';
+import {
+  MAX_SNAPSHOT_FILE_BYTES,
   type SnapshotAllowlistRelativePath,
   createSnapshot,
   listSnapshots,
-  readSnapshotFile,
   resolveSnapshotSourceMap,
   verifySnapshotIntegrity,
 } from './snapshotStore.js';
 import {
+  MAX_CORDIS_YAML_BYTES,
   findFatalRecoveryBakFiles,
   listCordisPatchEntries,
   mergeFatalRecoveryBackupYaml,
   parseCordisDocument,
   patchCordisPatchFile,
 } from './yamlPatcher.js';
+
+export type TransactionServiceErrorCode =
+  | 'PLAN_NOT_FOUND'
+  | 'PLUGIN_QUARANTINED'
+  | 'USER_APPROVAL_REQUIRED'
+  | 'HOST_BLOCKERS_NOT_ACKNOWLEDGED'
+  | 'DESKTOP_HOST_BINARY_FORBIDDEN'
+  | 'NON_SELF_UPGRADABLE_HOST'
+  | 'PREFERENCES_CORRUPT';
+
+export class TransactionServiceError extends Error {
+  readonly code: TransactionServiceErrorCode;
+
+  constructor(code: TransactionServiceErrorCode, message: string) {
+    super(message);
+    this.name = 'TransactionServiceError';
+    this.code = code;
+  }
+}
 
 export type PackageManagerKind = 'pnpm' | 'npm';
 
@@ -50,6 +77,8 @@ export interface PackageManagerInvocation {
   readonly bin: string;
   readonly prefixArgs: readonly string[];
   readonly kind: PackageManagerKind;
+  /** Extra environment variables required when invoking via Electron (`ELECTRON_RUN_AS_NODE=1`). */
+  readonly envOverrides?: Readonly<Record<string, string>>;
 }
 
 export interface ResolvePackageManagerOptions {
@@ -57,6 +86,8 @@ export interface ResolvePackageManagerOptions {
   readonly platform?: NodeJS.Platform;
   readonly env?: NodeJS.ProcessEnv;
   readonly jsEntrypointOverride?: string;
+  /** Override Electron runtime detection (defaults to `Boolean(process.versions.electron)`). */
+  readonly isElectronRuntime?: boolean;
 }
 
 const WINDOWS_BATCH_RE = /\.(?:cmd|bat)$/i;
@@ -66,8 +97,23 @@ function isJsEntrypoint(candidate: string): boolean {
 }
 
 /**
+ * Merges optional `envOverrides` (e.g. `ELECTRON_RUN_AS_NODE=1`) with base `process.env`.
+ */
+export function buildCommandEnv(
+  envOverrides?: Readonly<Record<string, string>>,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv | undefined {
+  if (!envOverrides || Object.keys(envOverrides).length === 0) {
+    return undefined;
+  }
+  return { ...baseEnv, ...envOverrides };
+}
+
+/**
  * Resolves a shell-free, batch-free (`no .cmd/.bat`) executable + prefix args for `pnpm` or `npm`.
- * On Windows, resolves the underlying `.js`/`.cjs` CLI entrypoint and invokes it directly via `nodeExecPath`.
+ * - [P0-6]: Strictly avoids matching `pnpm.cjs` as `npm`.
+ * - [P0-10]: Injects `ELECTRON_RUN_AS_NODE=1` when running JS entrypoints via Electron's `process.execPath`,
+ *   and recognizes native Windows `pnpm.exe` + pnpm v9+ `global/5/node_modules/pnpm/bin/pnpm.cjs`.
  */
 export function resolvePackageManagerInvocation(
   kind: PackageManagerKind,
@@ -76,6 +122,11 @@ export function resolvePackageManagerInvocation(
   const nodeExec = options.nodeExecPath ?? process.execPath;
   const platform = options.platform ?? process.platform;
   const env = options.env ?? process.env;
+  const isElectron =
+    options.isElectronRuntime ??
+    Boolean((process.versions as Record<string, string | undefined>).electron);
+  const electronEnvOverrides: Readonly<Record<string, string>> | undefined =
+    isElectron && nodeExec === process.execPath ? { ELECTRON_RUN_AS_NODE: '1' } : undefined;
 
   if (options.jsEntrypointOverride) {
     if (WINDOWS_BATCH_RE.test(options.jsEntrypointOverride)) {
@@ -87,36 +138,75 @@ export function resolvePackageManagerInvocation(
       bin: nodeExec,
       prefixArgs: [options.jsEntrypointOverride],
       kind,
+      ...(electronEnvOverrides ? { envOverrides: electronEnvOverrides } : {}),
     };
   }
 
-  // Honor npm_execpath if it points to a matching JS/CJS entrypoint (works across all OSes).
+  // [P0-6]: Honor `npm_execpath` ONLY when its basename accurately matches the requested PM!
   const npmExecPath = env.npm_execpath;
   if (npmExecPath && isJsEntrypoint(npmExecPath) && !WINDOWS_BATCH_RE.test(npmExecPath)) {
     const base = path.basename(npmExecPath).toLowerCase();
-    if ((kind === 'pnpm' && base.includes('pnpm')) || (kind === 'npm' && base.includes('npm'))) {
-      if (fs.existsSync(npmExecPath)) {
-        return { bin: nodeExec, prefixArgs: [npmExecPath], kind };
-      }
+    const matchesPnpm = kind === 'pnpm' && base.includes('pnpm');
+    const matchesNpm = kind === 'npm' && !base.includes('pnpm') && /^npm(?:[-.]|$)/i.test(base);
+    if ((matchesPnpm || matchesNpm) && fs.existsSync(npmExecPath)) {
+      return {
+        bin: nodeExec,
+        prefixArgs: [npmExecPath],
+        kind,
+        ...(electronEnvOverrides ? { envOverrides: electronEnvOverrides } : {}),
+      };
     }
   }
 
   if (platform === 'win32') {
     const nodeDir = path.dirname(nodeExec);
-    const candidates: string[] = [];
+
+    if (kind === 'pnpm') {
+      // [P0-10]: Prefer official standalone native Windows PE `pnpm.exe` (works with shell: false!).
+      const exeCandidates: string[] = [
+        ...(env.PNPM_HOME ? [path.join(env.PNPM_HOME, 'pnpm.exe')] : []),
+        ...(env.LOCALAPPDATA ? [path.join(env.LOCALAPPDATA, 'pnpm', 'pnpm.exe')] : []),
+        ...(env.USERPROFILE
+          ? [path.join(env.USERPROFILE, 'AppData', 'Local', 'pnpm', 'pnpm.exe')]
+          : []),
+      ];
+      for (const exe of exeCandidates) {
+        if (fs.existsSync(exe)) {
+          return { bin: exe, prefixArgs: [], kind };
+        }
+      }
+    }
+
+    const jsCandidates: string[] = [];
     if (kind === 'npm') {
-      candidates.push(
+      jsCandidates.push(
         path.join(nodeDir, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
         ...(env.APPDATA
           ? [path.join(env.APPDATA, 'npm', 'node_modules', 'npm', 'bin', 'npm-cli.js')]
           : []),
       );
     } else {
-      candidates.push(
+      jsCandidates.push(
         ...(env.PNPM_HOME
           ? [
               path.join(env.PNPM_HOME, 'pnpm.cjs'),
+              path.join(env.PNPM_HOME, 'global', '5', 'node_modules', 'pnpm', 'bin', 'pnpm.cjs'),
               path.join(env.PNPM_HOME, 'global', 'node_modules', 'pnpm', 'bin', 'pnpm.cjs'),
+            ]
+          : []),
+        ...(env.LOCALAPPDATA
+          ? [
+              path.join(
+                env.LOCALAPPDATA,
+                'pnpm',
+                'global',
+                '5',
+                'node_modules',
+                'pnpm',
+                'bin',
+                'pnpm.cjs',
+              ),
+              path.join(env.LOCALAPPDATA, 'pnpm', 'pnpm.cjs'),
             ]
           : []),
         ...(env.APPDATA
@@ -127,20 +217,29 @@ export function resolvePackageManagerInvocation(
       );
     }
 
-    for (const candidate of candidates) {
+    for (const candidate of jsCandidates) {
       if (fs.existsSync(candidate)) {
-        return { bin: nodeExec, prefixArgs: [candidate], kind };
+        return {
+          bin: nodeExec,
+          prefixArgs: [candidate],
+          kind,
+          ...(electronEnvOverrides ? { envOverrides: electronEnvOverrides } : {}),
+        };
       }
     }
 
-    // Fallback to corepack JS entrypoint next to node if available for pnpm.
     const corepackJs = path.join(nodeDir, 'node_modules', 'corepack', 'dist', 'corepack.js');
     if (kind === 'pnpm' && fs.existsSync(corepackJs)) {
-      return { bin: nodeExec, prefixArgs: [corepackJs, 'pnpm'], kind };
+      return {
+        bin: nodeExec,
+        prefixArgs: [corepackJs, 'pnpm'],
+        kind,
+        ...(electronEnvOverrides ? { envOverrides: electronEnvOverrides } : {}),
+      };
     }
 
     throw new Error(
-      `Unable to locate a non-batch JavaScript entrypoint for "${kind}" on Windows (refusing ${kind}.cmd).`,
+      `Unable to locate a non-batch executable or JavaScript entrypoint for "${kind}" on Windows (refusing ${kind}.cmd).`,
     );
   }
 
@@ -157,9 +256,16 @@ export interface ExecuteRollbackOptions extends LockfileDeps {
   readonly snapshotId?: string;
   readonly restoreHostBinary?: boolean;
   readonly restoreDependencies?: boolean;
+  /** [P0-5]: Live host distribution for enforcing Desktop binary immutability. */
+  readonly currentDistribution?: DshDistributionKind;
+  /** [P0-5]: Live host capability flag for enforcing binary immutability. */
+  readonly canSelfUpgradeHostBinary?: boolean;
+  /** Skip creating the automatic `pre-rollback` safety snapshot (default false). */
+  readonly skipPreRollbackSnapshot?: boolean;
   readonly commandRunner?: CommandRunner;
   readonly nodeExecPath?: string;
   readonly platform?: NodeJS.Platform;
+  readonly isElectronRuntime?: boolean;
   /** Set true when caller already holds `lock.json` (e.g. auto-rollback inside upgrade). */
   readonly lockHeld?: boolean;
 }
@@ -198,10 +304,10 @@ export function isProtectedCorePlugin(name: string): boolean {
   return name.startsWith('@deepseek-ai/dsh-') || name.startsWith('@deepseek-ai/cordis-');
 }
 
-async function detectProfilePackageManager(
+function detectProfilePackageManager(
   profileDir: string,
   distribution: DshDistributionKind,
-): Promise<PackageManagerKind> {
+): PackageManagerKind {
   if (distribution === 'npm-global') {
     const hasPnpmLock = fs.existsSync(path.join(profileDir, 'pnpm-lock.yaml'));
     return hasPnpmLock ? 'pnpm' : 'npm';
@@ -215,6 +321,18 @@ async function performRollbackUnlocked(options: ExecuteRollbackOptions): Promise
   const restoredFiles: string[] = [];
   const restoredPlugins: string[] = [];
   const commandRunner = options.commandRunner ?? safeExecFile;
+
+  // [P0-5]: Pre-check live host Desktop / non-self-upgradable restriction before any disk reads/writes.
+  if (
+    options.restoreHostBinary === true &&
+    (options.currentDistribution === 'electron-desktop' ||
+      options.canSelfUpgradeHostBinary === false)
+  ) {
+    throw new TransactionServiceError(
+      'DESKTOP_HOST_BINARY_FORBIDDEN',
+      `Refusing to modify signed/non-self-upgradable host binary (distribution="${options.currentDistribution ?? 'unknown'}"). Use the official installer to change versions.`,
+    );
+  }
 
   // 1. Resolve target snapshot ID.
   let targetSnapshotId = options.snapshotId;
@@ -239,7 +357,7 @@ async function performRollbackUnlocked(options: ExecuteRollbackOptions): Promise
     targetSnapshotId = latest.snapshotId;
   }
 
-  // 2. Mandatory SHA-256 integrity verification BEFORE writing anything.
+  // 2. [P1-3]: Mandatory SHA-256 verification buffering ALL verified bytes into memory (zero TOCTOU).
   const integrity = await verifySnapshotIntegrity(options.dshHomeDir, targetSnapshotId);
   if (!integrity.valid || !integrity.manifest) {
     return {
@@ -256,29 +374,86 @@ async function performRollbackUnlocked(options: ExecuteRollbackOptions): Promise
   }
 
   const manifest = integrity.manifest;
-  const targetProfile = manifest.profile;
-  const sourceMap = resolveSnapshotSourceMap(options.dshHomeDir, targetProfile);
+
+  // [P1-14]: Prevent cross-profile rollback overwrite!
+  if (manifest.profile !== safeProfile) {
+    return {
+      success: false,
+      snapshotId: targetSnapshotId,
+      profile: safeProfile,
+      restoredDshVersion: manifest.dshVersion,
+      restoredFiles: [],
+      restoredPlugins: [],
+      hostDowngraded: false,
+      warnings: [],
+      error: `Cross-profile rollback denied: snapshot "${targetSnapshotId}" belongs to profile "${manifest.profile}", not "${safeProfile}".`,
+    };
+  }
+
+  // [P0-5]: Also hard-forbid when target snapshot itself belongs to Electron Desktop!
+  if (options.restoreHostBinary === true && manifest.distribution === 'electron-desktop') {
+    throw new TransactionServiceError(
+      'DESKTOP_HOST_BINARY_FORBIDDEN',
+      `Electron Desktop binaries are code-signed and cannot be downgraded automatically. Reinstall DeepSeek Harness Desktop v${manifest.dshVersion} using the official installer.`,
+    );
+  }
+
+  // 3. [P0-4]: Create automatic `pre-rollback` safety snapshot BEFORE overwriting live files,
+  // protecting `targetSnapshotId` from rotation pruning!
+  if (!options.skipPreRollbackSnapshot) {
+    try {
+      await createSnapshot({
+        dshHomeDir: options.dshHomeDir,
+        profile: safeProfile,
+        trigger: 'pre-rollback',
+        dshVersion: manifest.dshVersion,
+        distribution: options.currentDistribution ?? manifest.distribution,
+        note: `Automatic pre-rollback backup before restoring snapshot ${targetSnapshotId}`,
+        now: options.now,
+        protectedSnapshotIds: [targetSnapshotId],
+      });
+    } catch (preSnapError) {
+      warnings.push(
+        `Unable to create pre-rollback backup snapshot (${preSnapError instanceof Error ? preSnapError.message : String(preSnapError)}); proceeding with verified rollback.`,
+      );
+    }
+  }
+
+  const sourceMap = resolveSnapshotSourceMap(options.dshHomeDir, safeProfile);
   const helperPaths = resolveUpdateHelperPaths(options.dshHomeDir);
-  const controlFiles = resolveProfileControlFiles(options.dshHomeDir, targetProfile);
+  const controlFiles = resolveProfileControlFiles(options.dshHomeDir, safeProfile);
   const restoredRelativeSet = new Set<string>();
 
-  // 3. Atomically restore allowlisted control-plane files (NEVER touch sessions/workspaces/secrets).
+  // 4. Atomically restore allowlisted control-plane files straight from memory-verified buffers.
   for (const entry of manifest.files) {
     const rel = entry.relativePath as SnapshotAllowlistRelativePath;
+    const verifiedBuf = integrity.verifiedContents.get(rel);
+    if (!verifiedBuf) {
+      return {
+        success: false,
+        snapshotId: targetSnapshotId,
+        profile: safeProfile,
+        restoredDshVersion: manifest.dshVersion,
+        restoredFiles,
+        restoredPlugins,
+        hostDowngraded: false,
+        warnings,
+        error: `Verified content buffer missing for "${rel}".`,
+      };
+    }
     const canonicalDest = assertPathWithinRoot(helperPaths.dshHomeDir, sourceMap[rel]);
-    const content = await readSnapshotFile(options.dshHomeDir, targetSnapshotId, rel);
-    await atomicWriteFile(canonicalDest, content, { dirMode: 0o700, fileMode: 0o600 });
+    await atomicWriteFile(canonicalDest, verifiedBuf, { dirMode: 0o700, fileMode: 0o600 });
     restoredFiles.push(canonicalDest);
     restoredRelativeSet.add(rel);
   }
 
   // If quarantine file did NOT exist at snapshot time, clear any quarantine records added afterward.
   if (!restoredRelativeSet.has('profile-quarantine.json')) {
-    const quarantinePath = resolveQuarantineFile(options.dshHomeDir, targetProfile);
+    const quarantinePath = resolveQuarantineFile(options.dshHomeDir, safeProfile);
     if (fs.existsSync(quarantinePath)) {
       const emptyDoc = {
         schemaVersion: 1,
-        profile: targetProfile,
+        profile: safeProfile,
         updatedAt: (options.now ?? (() => new Date()))().toISOString(),
         records: [],
       };
@@ -290,31 +465,34 @@ async function performRollbackUnlocked(options: ExecuteRollbackOptions): Promise
     }
   }
 
-  // 4. Detect official fatal-recovery.ts `cordis.patch.yml.bak-*` files and assist recovery.
-  const bakFiles = await findFatalRecoveryBakFiles(options.dshHomeDir, targetProfile);
+  // 5. Detect official fatal-recovery.ts `cordis.patch.yml.bak-*` files and assist recovery.
+  const bakFiles = await findFatalRecoveryBakFiles(options.dshHomeDir, safeProfile);
+  let mergedProfileBak = false;
   if (bakFiles.length > 0) {
     warnings.push(
       `Detected ${bakFiles.length} official fatal-recovery backup file(s): ${bakFiles.map((b) => b.fileName).join(', ')}.`,
     );
 
-    // If snapshot lacked profile-cordis.patch.yml, merge from the latest profile .bak-* file.
     if (!restoredRelativeSet.has('profile-cordis.patch.yml')) {
       const latestProfileBak = bakFiles.find((b) => b.scope === 'profile');
       if (latestProfileBak) {
         try {
-          const bakRaw = await fs.promises.readFile(latestProfileBak.path, 'utf8');
-          let currentRaw = '';
-          try {
-            currentRaw = await fs.promises.readFile(controlFiles.cordisPatch, 'utf8');
-          } catch {
-            // Current file may not exist yet.
-          }
-          const merged = mergeFatalRecoveryBackupYaml(currentRaw, bakRaw);
+          const bakRaw = await safeReadRegularFileUtf8(latestProfileBak.path, {
+            maxBytes: MAX_CORDIS_YAML_BYTES,
+            allowMissing: false,
+          });
+          const currentRaw =
+            (await safeReadRegularFileUtf8(controlFiles.cordisPatch, {
+              maxBytes: MAX_CORDIS_YAML_BYTES,
+              allowMissing: true,
+            })) ?? '';
+          const merged = mergeFatalRecoveryBackupYaml(currentRaw, bakRaw as string);
           await atomicWriteFile(controlFiles.cordisPatch, merged.yaml, {
             dirMode: 0o700,
             fileMode: 0o600,
           });
           restoredFiles.push(controlFiles.cordisPatch);
+          mergedProfileBak = true;
           for (const entryName of merged.restoredEntries) {
             restoredPlugins.push(entryName);
           }
@@ -330,34 +508,60 @@ async function performRollbackUnlocked(options: ExecuteRollbackOptions): Promise
     }
   }
 
+  // [P1-14]: If `profile-cordis.patch.yml` did not exist at snapshot time (and no .bak-* was merged),
+  // remove any newly created `cordis.patch.yml` (e.g., quarantine overrides created during failed upgrade).
+  if (!restoredRelativeSet.has('profile-cordis.patch.yml') && !mergedProfileBak) {
+    try {
+      const st = await fs.promises.lstat(controlFiles.cordisPatch);
+      if (st.isFile() && !st.isSymbolicLink()) {
+        await fs.promises.unlink(controlFiles.cordisPatch);
+        restoredFiles.push(controlFiles.cordisPatch);
+      }
+    } catch (unlinkErr) {
+      if ((unlinkErr as NodeJS.ErrnoException | null)?.code !== 'ENOENT') {
+        warnings.push(
+          `Unable to remove post-snapshot cordis.patch.yml: ${unlinkErr instanceof Error ? unlinkErr.message : String(unlinkErr)}`,
+        );
+      }
+    }
+  }
+
   for (const pluginName of manifest.enabledPlugins) {
     if (!restoredPlugins.includes(pluginName)) {
       restoredPlugins.push(pluginName);
     }
   }
 
-  // 5. Restore plugin dependencies offline when package.json / pnpm-lock.yaml were restored.
+  // 6. Restore plugin dependencies offline when package.json / pnpm-lock.yaml were restored.
   const shouldRestoreDeps =
     options.restoreDependencies !== false &&
     (restoredRelativeSet.has('profile-package.json') ||
       restoredRelativeSet.has('profile-pnpm-lock.yaml'));
 
   if (shouldRestoreDeps) {
-    const pmKind = await detectProfilePackageManager(
-      controlFiles.profileDir,
-      manifest.distribution,
-    );
+    const pmKind = detectProfilePackageManager(controlFiles.profileDir, manifest.distribution);
     try {
       const invocation = resolvePackageManagerInvocation(pmKind, {
         nodeExecPath: options.nodeExecPath,
         platform: options.platform,
+        isElectronRuntime: options.isElectronRuntime,
       });
+      const hasPnpmLock = fs.existsSync(controlFiles.pnpmLock);
+      const hasNpmLock = fs.existsSync(path.join(controlFiles.profileDir, 'package-lock.json'));
       const installArgs =
         pmKind === 'pnpm'
-          ? [...invocation.prefixArgs, 'install', '--offline', '--frozen-lockfile']
-          : [...invocation.prefixArgs, 'ci', '--offline'];
+          ? [
+              ...invocation.prefixArgs,
+              'install',
+              '--offline',
+              ...(hasPnpmLock ? ['--frozen-lockfile'] : []),
+            ]
+          : hasNpmLock
+            ? [...invocation.prefixArgs, 'ci', '--offline']
+            : [...invocation.prefixArgs, 'install', '--offline'];
       const installResult = await commandRunner(invocation.bin, installArgs, {
         cwd: controlFiles.profileDir,
+        env: buildCommandEnv(invocation.envOverrides),
         timeoutMs: 120_000,
       });
       if (installResult.exitCode !== 0) {
@@ -372,57 +576,77 @@ async function performRollbackUnlocked(options: ExecuteRollbackOptions): Promise
     }
   }
 
-  // 6. Optional host binary downgrade (STRICTLY npm-global / pnpm-global ONLY — NEVER Desktop).
+  // 7. [P1-12]: Optional host binary downgrade (STRICTLY npm-global / pnpm-global ONLY).
+  // If `restoreHostBinary: true` was requested and fails, return `success: false` to prevent split-brain!
   let hostDowngraded = false;
+  let hostDowngradeError: string | undefined;
   if (options.restoreHostBinary) {
-    if (manifest.distribution === 'electron-desktop') {
-      warnings.push(
-        `Electron Desktop binaries are code-signed and cannot be downgraded automatically. Reinstall DeepSeek Harness Desktop v${manifest.dshVersion} using the official installer.`,
-      );
-    } else if (manifest.distribution === 'npm-global' || manifest.distribution === 'pnpm-global') {
-      if (!semver.valid(manifest.dshVersion)) {
-        warnings.push(
-          `Snapshot dshVersion "${manifest.dshVersion}" is not a valid SemVer version; skipped host binary downgrade.`,
-        );
+    const effectiveDist =
+      options.currentDistribution && options.currentDistribution !== 'unknown'
+        ? options.currentDistribution
+        : manifest.distribution;
+
+    if (effectiveDist !== 'npm-global' && effectiveDist !== 'pnpm-global') {
+      hostDowngradeError = `Distribution "${effectiveDist}" does not support automatic host binary downgrade.`;
+    } else {
+      let safeVersion: string | null = null;
+      try {
+        if (semver.valid(manifest.dshVersion)) {
+          safeVersion = validateSemverVersion(manifest.dshVersion);
+        }
+      } catch {
+        safeVersion = null;
+      }
+
+      if (!safeVersion) {
+        hostDowngradeError = `Snapshot dshVersion "${manifest.dshVersion}" is not a valid strict SemVer version; cannot downgrade host binary.`;
       } else {
-        const safeVersion = validateSemverVersion(manifest.dshVersion);
-        const pmKind: PackageManagerKind = manifest.distribution === 'pnpm-global' ? 'pnpm' : 'npm';
+        const pmKind: PackageManagerKind = effectiveDist === 'pnpm-global' ? 'pnpm' : 'npm';
         try {
           const invocation = resolvePackageManagerInvocation(pmKind, {
             nodeExecPath: options.nodeExecPath,
             platform: options.platform,
+            isElectronRuntime: options.isElectronRuntime,
           });
           const hostArgs =
             pmKind === 'pnpm'
               ? [...invocation.prefixArgs, 'add', '-g', `@deepseek-ai/dsh@${safeVersion}`]
               : [...invocation.prefixArgs, 'install', '-g', `@deepseek-ai/dsh@${safeVersion}`];
           const hostResult = await commandRunner(invocation.bin, hostArgs, {
+            env: buildCommandEnv(invocation.envOverrides),
             timeoutMs: 180_000,
           });
           if (hostResult.exitCode === 0) {
             hostDowngraded = true;
           } else {
-            warnings.push(
-              `Host downgrade to @deepseek-ai/dsh@${safeVersion} failed with exit code ${hostResult.exitCode}: ${hostResult.stderr.trim() || hostResult.stdout.trim()}`,
-            );
+            hostDowngradeError = `Host downgrade to @deepseek-ai/dsh@${safeVersion} failed with exit code ${hostResult.exitCode}: ${hostResult.stderr.trim() || hostResult.stdout.trim()}`;
           }
         } catch (hostError) {
-          warnings.push(
-            `Host downgrade to @deepseek-ai/dsh@${safeVersion} failed: ${hostError instanceof Error ? hostError.message : String(hostError)}`,
-          );
+          hostDowngradeError = `Host downgrade to @deepseek-ai/dsh@${safeVersion} failed: ${hostError instanceof Error ? hostError.message : String(hostError)}`;
         }
       }
-    } else {
-      warnings.push(
-        `Distribution "${manifest.distribution}" does not support automatic host binary downgrade.`,
-      );
     }
+  }
+
+  if (hostDowngradeError) {
+    warnings.push(hostDowngradeError);
+    return {
+      success: false,
+      snapshotId: targetSnapshotId,
+      profile: safeProfile,
+      restoredDshVersion: manifest.dshVersion,
+      restoredFiles,
+      restoredPlugins,
+      hostDowngraded: false,
+      warnings,
+      error: hostDowngradeError,
+    };
   }
 
   return {
     success: true,
     snapshotId: targetSnapshotId,
-    profile: targetProfile,
+    profile: safeProfile,
     restoredDshVersion: manifest.dshVersion,
     restoredFiles,
     restoredPlugins,
@@ -432,8 +656,8 @@ async function performRollbackUnlocked(options: ExecuteRollbackOptions): Promise
 }
 
 /**
- * Verifies snapshot integrity (SHA-256) and atomically rolls back control-plane files,
- * quarantine state, and optional dependencies / global CLI host binary.
+ * Verifies snapshot integrity (SHA-256), creates a `pre-rollback` backup snapshot, and atomically
+ * rolls back control-plane files, quarantine state, and optional dependencies / global CLI binary.
  */
 export async function executeRollback(options: ExecuteRollbackOptions): Promise<RollbackResult> {
   if (options.lockHeld) {
@@ -456,14 +680,14 @@ export async function executeRollback(options: ExecuteRollbackOptions): Promise<
 
 /**
  * Enters Safe Mode: first creates a `safe-mode` snapshot, then disables all non-core extensions
- * (keeping core `@deepseek-ai/dsh*`, `@deepseek-ai/cordis*`, and `dsh-update-helper` enabled).
+ * (both npm packages and safe non-npm Cordis plugin IDs per [P2-8]), keeping core packages and
+ * `dsh-update-helper` enabled.
  */
 export async function enterSafeMode(
   options: EnterSafeModeOptions,
 ): Promise<{ readonly snapshot: SnapshotManifest; readonly disabledPlugins: readonly string[] }> {
   const safeProfile = validateSafeIdentifier(options.profile, 'profile');
   const run = async () => {
-    // Step 1: Always take an atomic snapshot before disabling extensions.
     const snapshot = await createSnapshot({
       dshHomeDir: options.dshHomeDir,
       profile: safeProfile,
@@ -478,35 +702,45 @@ export async function enterSafeMode(
     const controlFiles = resolveProfileControlFiles(options.dshHomeDir, safeProfile);
     const candidates = new Set<string>();
 
-    // Collect plugins from profile package.json.
+    // Collect plugins from profile package.json (bounded regular-file read).
     try {
-      const pkgRaw = await fs.promises.readFile(controlFiles.packageJson, 'utf8');
-      const pkg = JSON.parse(pkgRaw) as {
-        dependencies?: Record<string, unknown>;
-        optionalDependencies?: Record<string, unknown>;
-      };
-      for (const section of [pkg.dependencies, pkg.optionalDependencies]) {
-        if (section && typeof section === 'object') {
-          for (const pkgName of Object.keys(section)) {
-            candidates.add(pkgName);
+      const pkgRaw = await safeReadRegularFileUtf8(controlFiles.packageJson, {
+        maxBytes: MAX_SNAPSHOT_FILE_BYTES,
+        allowMissing: true,
+      });
+      if (pkgRaw !== null) {
+        const pkg = JSON.parse(pkgRaw) as {
+          dependencies?: Record<string, unknown>;
+          optionalDependencies?: Record<string, unknown>;
+        };
+        for (const section of [pkg.dependencies, pkg.optionalDependencies]) {
+          if (section && typeof section === 'object') {
+            for (const pkgName of Object.keys(section)) {
+              candidates.add(pkgName);
+            }
           }
         }
       }
     } catch {
-      // Missing or unreadable package.json is tolerated.
+      // Missing or unreadable package.json is tolerated during emergency rescue.
     }
 
-    // Collect plugins from profile cordis.patch.yml.
+    // Collect plugins from profile cordis.patch.yml (bounded regular-file read).
     try {
-      const yamlRaw = await fs.promises.readFile(controlFiles.cordisPatch, 'utf8');
-      for (const entry of listCordisPatchEntries(yamlRaw)) {
-        const name = entry.name ?? entry.id;
-        if (name) {
-          candidates.add(name);
+      const yamlRaw = await safeReadRegularFileUtf8(controlFiles.cordisPatch, {
+        maxBytes: MAX_CORDIS_YAML_BYTES,
+        allowMissing: true,
+      });
+      if (yamlRaw !== null) {
+        for (const entry of listCordisPatchEntries(yamlRaw)) {
+          const name = entry.name ?? entry.id;
+          if (name) {
+            candidates.add(name);
+          }
         }
       }
     } catch {
-      // Missing cordis.patch.yml is tolerated.
+      // Missing or invalid cordis.patch.yml is tolerated.
     }
 
     // Collect plugins from runtime pluginInventory if provided.
@@ -534,10 +768,15 @@ export async function enterSafeMode(
       if (isProtectedCorePlugin(candidate)) {
         continue;
       }
+      // [P2-8]: Accept both valid npm package names AND safe non-npm Cordis plugin IDs.
       try {
         toDisable.push(validateNpmPackageName(candidate));
       } catch {
-        // Ignore non-npm identifiers.
+        try {
+          toDisable.push(validateSafeIdentifier(candidate, 'pluginId'));
+        } catch {
+          // Ignore unsafe/malformed identifiers.
+        }
       }
     }
     toDisable.sort();
@@ -574,12 +813,52 @@ export async function enterSafeMode(
   );
 }
 
-/**
- * Inspects transaction control-plane health (stale locks, official `cordis.patch.yml.bak-*`
- * recovery files, pending desktop plans, YAML validity, and latest snapshot integrity),
- * optionally applying safe automatic repairs when `fix: true`.
- */
-export async function runDoctor(options: RunDoctorOptions): Promise<DoctorReport> {
+async function safeUnlinkVerified(filePath: string): Promise<boolean> {
+  try {
+    await fs.promises.unlink(filePath);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException | null)?.code === 'ENOENT';
+  }
+}
+
+async function archiveProcessedBakFile(dshHomeDir: string, bakPath: string): Promise<boolean> {
+  const helperPaths = resolveUpdateHelperPaths(dshHomeDir);
+  const archiveDir = assertPathWithinRoot(
+    helperPaths.rootDir,
+    path.join(helperPaths.rootDir, 'archived-baks'),
+  );
+  await fs.promises.mkdir(archiveDir, { recursive: true, mode: 0o700 });
+  const baseName = path.basename(bakPath);
+  const destPath = assertPathWithinRoot(archiveDir, path.join(archiveDir, baseName));
+  try {
+    await fs.promises.rename(bakPath, destPath);
+    return true;
+  } catch {
+    try {
+      const raw = await safeReadRegularFileUtf8(bakPath, {
+        maxBytes: MAX_CORDIS_YAML_BYTES,
+        allowMissing: true,
+      });
+      if (raw !== null) {
+        await atomicWriteFile(destPath, raw, { dirMode: 0o700, fileMode: 0o600 });
+      }
+      return await safeUnlinkVerified(bakPath);
+    } catch {
+      return false;
+    }
+  }
+}
+
+async function runDoctorBody(
+  options: RunDoctorOptions,
+  preCleanedStaleLock: {
+    readonly detected: boolean;
+    readonly fixed: boolean;
+    readonly reason?: string;
+    readonly lockPath?: string;
+  },
+): Promise<DoctorReport> {
   const safeProfile = validateSafeIdentifier(options.profile, 'profile');
   const now = options.now ?? (() => new Date());
   const fix = options.fix === true;
@@ -587,22 +866,36 @@ export async function runDoctor(options: RunDoctorOptions): Promise<DoctorReport
   const controlFiles = resolveProfileControlFiles(options.dshHomeDir, safeProfile);
   const issues: DoctorIssue[] = [];
 
-  // 1. Check stale lockfile.
-  const lockInspection = await inspectLockfile(options.dshHomeDir, options);
-  const staleLockDetected = lockInspection.exists && lockInspection.isStale;
+  // 1. Report stale lockfile status (already inspected/cleaned before lock when fix=true).
+  const staleLockDetected = preCleanedStaleLock.detected;
   if (staleLockDetected) {
-    let fixed = false;
-    if (fix) {
-      fixed = await cleanStaleLockfile(options.dshHomeDir, options);
-    }
     issues.push({
       code: 'STALE_LOCKFILE',
       severity: 'warning',
-      message: lockInspection.reason ?? 'Detected stale transaction lockfile.',
-      path: lockInspection.lockPath,
+      message: preCleanedStaleLock.reason ?? 'Detected stale transaction lockfile.',
+      ...(preCleanedStaleLock.lockPath ? { path: preCleanedStaleLock.lockPath } : {}),
       fixable: true,
-      ...(fix ? { fixed } : {}),
+      ...(fix ? { fixed: preCleanedStaleLock.fixed } : {}),
       remediation: 'Run `dsh-update-helper doctor --fix` to safely clear the zombie lockfile.',
+    });
+  }
+
+  // Load quarantined packages (best-effort) so `.bak-*` recovery never re-enables quarantined plugins.
+  const quarantinedPkgSet = new Set<string>();
+  try {
+    const qRecs = await listQuarantined(options.dshHomeDir, safeProfile);
+    for (const rec of qRecs) {
+      quarantinedPkgSet.add(rec.packageName);
+      quarantinedPkgSet.add(rec.id);
+    }
+  } catch (qErr) {
+    issues.push({
+      code: 'QUARANTINE_STORE_CORRUPT',
+      severity: 'error',
+      message: qErr instanceof Error ? qErr.message : String(qErr),
+      path: resolveQuarantineFile(options.dshHomeDir, safeProfile),
+      fixable: false,
+      remediation: 'Inspect or restore quarantine/<profile>.json from a verified snapshot.',
     });
   }
 
@@ -614,19 +907,32 @@ export async function runDoctor(options: RunDoctorOptions): Promise<DoctorReport
     const latestProfileBak = bakFiles.find((b) => b.scope === 'profile');
     if (fix && latestProfileBak) {
       try {
-        const bakRaw = await fs.promises.readFile(latestProfileBak.path, 'utf8');
-        let curRaw = '';
-        try {
-          curRaw = await fs.promises.readFile(controlFiles.cordisPatch, 'utf8');
-        } catch {
-          // Current file may be absent.
-        }
-        const merged = mergeFatalRecoveryBackupYaml(curRaw, bakRaw);
+        const bakRaw = await safeReadRegularFileUtf8(latestProfileBak.path, {
+          maxBytes: MAX_CORDIS_YAML_BYTES,
+          allowMissing: false,
+        });
+        const curRaw =
+          (await safeReadRegularFileUtf8(controlFiles.cordisPatch, {
+            maxBytes: MAX_CORDIS_YAML_BYTES,
+            allowMissing: true,
+          })) ?? '';
+        // [P1-14]: Exclude currently quarantined plugins when merging `.bak-*`!
+        const merged = mergeFatalRecoveryBackupYaml(curRaw, bakRaw as string, {
+          excludePackages: quarantinedPkgSet,
+        });
         await atomicWriteFile(controlFiles.cordisPatch, merged.yaml, {
           dirMode: 0o700,
           fileMode: 0o600,
         });
-        fixed = true;
+        // [P1-14]: Archive processed `.bak-*` files so subsequent doctor runs report healthy!
+        let allArchived = true;
+        for (const bak of bakFiles.filter((b) => b.scope === 'profile')) {
+          const archived = await archiveProcessedBakFile(options.dshHomeDir, bak.path);
+          if (!archived) {
+            allArchived = false;
+          }
+        }
+        fixed = allArchived;
       } catch {
         fixed = false;
       }
@@ -643,84 +949,140 @@ export async function runDoctor(options: RunDoctorOptions): Promise<DoctorReport
     });
   }
 
-  // 3. Check `pending-plan.json`.
+  // 3. Check `pending-plan.json` (bounded regular-file read + verified unlink per [P2-8]).
   let pendingPlanPresent = false;
   try {
-    const pendingRaw = await fs.promises.readFile(helperPaths.pendingPlanFile, 'utf8');
-    pendingPlanPresent = true;
-    try {
-      const parsed = JSON.parse(pendingRaw) as { status?: string; targetDshVersion?: string };
-      if (parsed.status === 'failed') {
+    const pendingRaw = await safeReadRegularFileUtf8(helperPaths.pendingPlanFile, {
+      maxBytes: MAX_SNAPSHOT_FILE_BYTES,
+      allowMissing: true,
+    });
+    if (pendingRaw !== null) {
+      pendingPlanPresent = true;
+      try {
+        const parsed = JSON.parse(pendingRaw) as { status?: string; targetDshVersion?: string };
+        if (parsed.status === 'failed') {
+          let fixed = false;
+          if (fix) {
+            fixed = await safeUnlinkVerified(helperPaths.pendingPlanFile);
+            if (fixed) {
+              pendingPlanPresent = false;
+            }
+          }
+          issues.push({
+            code: 'PENDING_DESKTOP_PLAN_FAILED',
+            severity: 'warning',
+            message: 'Found a failed Desktop pending-plan.json from a previous upgrade attempt.',
+            path: helperPaths.pendingPlanFile,
+            fixable: true,
+            ...(fix ? { fixed } : {}),
+            remediation: 'Run `dsh-update-helper doctor --fix` to clear the failed pending plan.',
+          });
+        } else {
+          issues.push({
+            code: 'PENDING_DESKTOP_PLAN_PRESENT',
+            severity: 'info',
+            message: `Desktop upgrade handoff pending for target v${parsed.targetDshVersion ?? 'unknown'} (status=${parsed.status ?? 'unknown'}).`,
+            path: helperPaths.pendingPlanFile,
+            fixable: false,
+            remediation:
+              'Complete the official DeepSeek Harness Desktop update and restart to resume co-upgrades.',
+          });
+        }
+      } catch {
         let fixed = false;
         if (fix) {
-          await fs.promises.unlink(helperPaths.pendingPlanFile).catch(() => undefined);
-          fixed = true;
-          pendingPlanPresent = false;
+          fixed = await safeUnlinkVerified(helperPaths.pendingPlanFile);
+          if (fixed) {
+            pendingPlanPresent = false;
+          }
         }
         issues.push({
-          code: 'PENDING_DESKTOP_PLAN_FAILED',
-          severity: 'warning',
-          message: 'Found a failed Desktop pending-plan.json from a previous upgrade attempt.',
+          code: 'PENDING_DESKTOP_PLAN_CORRUPT',
+          severity: 'error',
+          message: 'pending-plan.json contains invalid JSON.',
           path: helperPaths.pendingPlanFile,
           fixable: true,
           ...(fix ? { fixed } : {}),
-          remediation: 'Run `dsh-update-helper doctor --fix` to clear the failed pending plan.',
-        });
-      } else {
-        issues.push({
-          code: 'PENDING_DESKTOP_PLAN_PRESENT',
-          severity: 'info',
-          message: `Desktop upgrade handoff pending for target v${parsed.targetDshVersion ?? 'unknown'} (status=${parsed.status ?? 'unknown'}).`,
-          path: helperPaths.pendingPlanFile,
-          fixable: false,
-          remediation:
-            'Complete the official DeepSeek Harness Desktop update and restart to resume co-upgrades.',
+          remediation: 'Run `dsh-update-helper doctor --fix` to remove the corrupted file.',
         });
       }
-    } catch {
-      let fixed = false;
-      if (fix) {
-        await fs.promises.unlink(helperPaths.pendingPlanFile).catch(() => undefined);
-        fixed = true;
-        pendingPlanPresent = false;
-      }
-      issues.push({
-        code: 'PENDING_DESKTOP_PLAN_CORRUPT',
-        severity: 'error',
-        message: 'pending-plan.json contains invalid JSON.',
-        path: helperPaths.pendingPlanFile,
-        fixable: true,
-        ...(fix ? { fixed } : {}),
-        remediation: 'Run `dsh-update-helper doctor --fix` to remove the corrupted file.',
-      });
     }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException | null)?.code !== 'ENOENT') {
-      throw error;
-    }
+  } catch (pendingReadErr) {
+    issues.push({
+      code: 'PENDING_DESKTOP_PLAN_UNSAFE',
+      severity: 'error',
+      message: `Unable to safely read pending-plan.json: ${pendingReadErr instanceof Error ? pendingReadErr.message : String(pendingReadErr)}`,
+      path: helperPaths.pendingPlanFile,
+      fixable: false,
+      remediation: 'Inspect ~/.dsh/update-helper/pending-plan.json manually.',
+    });
   }
 
-  // 4. Validate profile `cordis.patch.yml` syntax (with `!!js` tag support).
+  // 4. Validate profile `cordis.patch.yml` syntax (bounded regular-file read + `!!js` tag support).
   try {
-    const yamlRaw = await fs.promises.readFile(controlFiles.cordisPatch, 'utf8');
-    const parsed = parseCordisDocument(yamlRaw);
-    if (parsed.errors.length > 0) {
-      issues.push({
-        code: 'CORDIS_PATCH_SYNTAX_ERROR',
-        severity: 'error',
-        message: `Profile cordis.patch.yml has YAML syntax error(s): ${parsed.errors.join('; ')}`,
-        path: controlFiles.cordisPatch,
-        fixable: false,
-        remediation: 'Run `dsh-update-helper rollback` to restore a verified snapshot.',
-      });
+    const yamlRaw = await safeReadRegularFileUtf8(controlFiles.cordisPatch, {
+      maxBytes: MAX_CORDIS_YAML_BYTES,
+      allowMissing: true,
+    });
+    if (yamlRaw !== null) {
+      const parsed = parseCordisDocument(yamlRaw);
+      if (parsed.errors.length > 0) {
+        issues.push({
+          code: 'CORDIS_PATCH_SYNTAX_ERROR',
+          severity: 'error',
+          message: `Profile cordis.patch.yml has YAML syntax error(s): ${parsed.errors.join('; ')}`,
+          path: controlFiles.cordisPatch,
+          fixable: false,
+          remediation: 'Run `dsh-update-helper rollback` to restore a verified snapshot.',
+        });
+      }
     }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException | null)?.code !== 'ENOENT') {
-      throw error;
+  } catch (yamlReadErr) {
+    issues.push({
+      code: 'CORDIS_PATCH_UNSAFE',
+      severity: 'error',
+      message: `Unable to safely read profile cordis.patch.yml: ${yamlReadErr instanceof Error ? yamlReadErr.message : String(yamlReadErr)}`,
+      path: controlFiles.cordisPatch,
+      fixable: false,
+      remediation: 'Run `dsh-update-helper rollback` to restore a verified snapshot.',
+    });
+  }
+
+  // 5. [P2-8]: Validate JSON syntax of remaining control-plane files (`package.json`, `compatibility.json`).
+  const jsonControlChecks: readonly { filePath: string; code: string; label: string }[] = [
+    {
+      filePath: controlFiles.packageJson,
+      code: 'PACKAGE_JSON_CORRUPT',
+      label: 'profile package.json',
+    },
+    {
+      filePath: controlFiles.compatibilityJson,
+      code: 'COMPATIBILITY_JSON_CORRUPT',
+      label: 'profile compatibility.json',
+    },
+  ];
+  for (const check of jsonControlChecks) {
+    try {
+      const raw = await safeReadRegularFileUtf8(check.filePath, {
+        maxBytes: MAX_QUARANTINE_FILE_BYTES,
+        allowMissing: true,
+      });
+      if (raw !== null) {
+        JSON.parse(raw);
+      }
+    } catch (jsonErr) {
+      issues.push({
+        code: check.code,
+        severity: 'error',
+        message: `Invalid or unreadable ${check.label}: ${jsonErr instanceof Error ? jsonErr.message : String(jsonErr)}`,
+        path: check.filePath,
+        fixable: false,
+        remediation: 'Run `dsh-update-helper rollback` to restore verified control-plane files.',
+      });
     }
   }
 
-  // 5. Verify integrity of latest snapshot for this profile (if any exists).
+  // 6. Verify integrity of latest snapshot for this profile (if any exists).
   const snapshots = await listSnapshots(options.dshHomeDir, { profile: safeProfile });
   const latestSnap = snapshots[0];
   if (latestSnap) {
@@ -750,6 +1112,55 @@ export async function runDoctor(options: RunDoctorOptions): Promise<DoctorReport
     pendingPlanPresent,
     staleLockDetected,
   };
+}
+
+/**
+ * Inspects transaction control-plane health and, when `fix: true`, performs locked safe repairs
+ * (cleaning stale locks, merging & archiving `.bak-*` files while respecting quarantine, and
+ * clearing failed/corrupt pending plans).
+ */
+export async function runDoctor(options: RunDoctorOptions): Promise<DoctorReport> {
+  const safeProfile = validateSafeIdentifier(options.profile, 'profile');
+  const fix = options.fix === true;
+
+  const lockInspection = await inspectLockfile(options.dshHomeDir, options);
+  const staleDetected = lockInspection.exists && lockInspection.isStale;
+
+  if (!fix) {
+    return runDoctorBody(options, {
+      detected: staleDetected,
+      fixed: false,
+      reason: lockInspection.reason,
+      lockPath: lockInspection.lockPath,
+    });
+  }
+
+  // Clean stale lock BEFORE acquiring doctor-fix lock so zombie locks never deadlock `doctor --fix`.
+  let staleFixed = false;
+  if (staleDetected) {
+    staleFixed = await cleanStaleLockfile(options.dshHomeDir, options);
+  }
+
+  // [P1-14]: Acquire cross-process lock while mutating control-plane files during `doctor --fix`.
+  return withLock(
+    {
+      dshHomeDir: options.dshHomeDir,
+      operation: 'doctor-fix',
+      profile: safeProfile,
+      isPidAlive: options.isPidAlive,
+      now: options.now,
+      sleep: options.sleep,
+      currentPid: options.currentPid,
+      hostname: options.hostname,
+    },
+    () =>
+      runDoctorBody(options, {
+        detected: staleDetected,
+        fixed: staleFixed,
+        reason: lockInspection.reason,
+        lockPath: lockInspection.lockPath,
+      }),
+  );
 }
 
 export type { RollbackInput };

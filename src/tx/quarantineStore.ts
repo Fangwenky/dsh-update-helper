@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import {
   type QuarantineRecord,
   type RestoreQuarantinedInput,
@@ -12,7 +11,20 @@ import {
   validateSafeIdentifier,
   validateSemverVersion,
 } from '../core/index.js';
-import { patchCordisPatchFile } from './yamlPatcher.js';
+import { safeReadRegularFileUtf8 } from './lockfile.js';
+import { applyQuarantineOverridesFile, removeQuarantineOverridesFile } from './yamlPatcher.js';
+
+export const MAX_QUARANTINE_FILE_BYTES = 512 * 1024;
+
+export class QuarantineStoreError extends Error {
+  readonly code: 'QUARANTINE_STORE_CORRUPT';
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'QuarantineStoreError';
+    this.code = 'QUARANTINE_STORE_CORRUPT';
+  }
+}
 
 interface QuarantineStoreDocument {
   readonly schemaVersion: 1;
@@ -58,6 +70,10 @@ function isQuarantineRecord(value: unknown): value is QuarantineRecord {
   );
 }
 
+/**
+ * [P1-7] & [P2-3]: Reads `quarantine/<profile>.json` via bounded regular-file read (`O_NOFOLLOW`)
+ * and throws `QuarantineStoreError` on corrupted JSON instead of silently clearing records.
+ */
 async function readQuarantineRecords(
   dshHomeDir: string,
   profile: string,
@@ -65,21 +81,21 @@ async function readQuarantineRecords(
   const safeProfile = validateSafeIdentifier(profile, 'profile');
   const filePath = resolveQuarantineFile(dshHomeDir, safeProfile);
 
-  let raw: string;
-  try {
-    raw = await fs.promises.readFile(filePath, 'utf8');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
-      return [];
-    }
-    throw error;
+  const raw = await safeReadRegularFileUtf8(filePath, {
+    maxBytes: MAX_QUARANTINE_FILE_BYTES,
+    allowMissing: true,
+  });
+  if (raw === null) {
+    return [];
   }
 
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
-    return [];
+    throw new QuarantineStoreError(
+      `Quarantine store file "${filePath}" contains invalid JSON; refusing to silently discard records.`,
+    );
   }
 
   if (Array.isArray(parsed)) {
@@ -92,7 +108,10 @@ async function readQuarantineRecords(
   ) {
     return (parsed as { records: unknown[] }).records.filter(isQuarantineRecord);
   }
-  return [];
+
+  throw new QuarantineStoreError(
+    `Quarantine store file "${filePath}" has an unexpected schema; refusing to silently discard records.`,
+  );
 }
 
 async function writeQuarantineRecords(
@@ -131,9 +150,10 @@ export async function listQuarantined(
 }
 
 /**
- * Quarantines one or more plugins by recording full metadata in
- * `~/.dsh/update-helper/quarantine/<profile>.json` and disabling them in
- * `~/.dsh/profiles/<profile>/cordis.patch.yml` (preserving all user plugin configs).
+ * Quarantines one or more plugins by appending marker-commented quarantine overrides to
+ * `~/.dsh/profiles/<profile>/cordis.patch.yml` (preserving all user config and `!!js` guards)
+ * and recording full metadata in `~/.dsh/update-helper/quarantine/<profile>.json`.
+ * [P2-3]: Preserves the original `prior.previousEnabled` on repeated quarantine.
  */
 export async function quarantinePlugins(
   dshHomeDir: string,
@@ -173,7 +193,9 @@ export async function quarantinePlugins(
       packageName,
       displayName: entry.displayName ?? prior?.displayName ?? packageName,
       previousVersion: entry.previousVersion,
-      previousEnabled: entry.previousEnabled ?? prior?.previousEnabled ?? true,
+      // [P2-3]: Preserve first-recorded `prior.previousEnabled` when re-quarantining.
+      previousEnabled:
+        prior !== undefined ? prior.previousEnabled : (entry.previousEnabled ?? true),
       quarantinedAt: timestamp,
       reason: entry.reason,
       targetDshVersion,
@@ -186,15 +208,14 @@ export async function quarantinePlugins(
 
   const merged = [...byPackage.values()].sort((a, b) => a.packageName.localeCompare(b.packageName));
 
-  // Disable in profile cordis.patch.yml WITHOUT removing user config or !!js tags.
+  // [P1-5]: Append marker-commented quarantine overrides (never mutating user `!!js` guards in-place).
   const controlFiles = resolveProfileControlFiles(dshHomeDir, safeProfile);
-  await patchCordisPatchFile(
+  await applyQuarantineOverridesFile(
     dshHomeDir,
     controlFiles.cordisPatch,
     newlyQuarantined.map((record) => ({
       packageName: record.packageName,
       id: record.id,
-      enabled: false,
     })),
   );
 
@@ -203,8 +224,9 @@ export async function quarantinePlugins(
 }
 
 /**
- * Restores one or more quarantined plugins back to their previous enabled state
- * and removes them from `~/.dsh/update-helper/quarantine/<profile>.json`.
+ * Restores one or more quarantined plugins by cleanly removing their dedicated quarantine
+ * override markers from `cordis.patch.yml` and removing them from `quarantine/<profile>.json`.
+ * [P2-3]: In `all: true` mode, a single invalid record is reported in `failed` without blocking others.
  */
 export async function restoreQuarantinedPlugins(
   dshHomeDir: string,
@@ -216,17 +238,31 @@ export async function restoreQuarantinedPlugins(
   const now = options.now ?? (() => new Date());
   const existing = await readQuarantineRecords(dshHomeDir, safeProfile);
 
-  const requestedNames = input.all
-    ? existing.map((rec) => rec.packageName)
-    : (input.packageNames ?? []).map((name) => validateNpmPackageName(name));
-
-  const targetSet = new Set(requestedNames);
   const byPackage = new Map(existing.map((rec) => [rec.packageName, rec]));
-
   const restored: string[] = [];
   const failed: { readonly packageName: string; readonly error: string }[] = [];
   const remaining = new Map(byPackage);
-  const cordisUpdates: { packageName: string; id: string; enabled: boolean }[] = [];
+  const cordisRemovals: { packageName: string; id: string; previousEnabled: boolean }[] = [];
+
+  const targetNames: string[] = [];
+  if (input.all) {
+    for (const rec of existing) {
+      try {
+        targetNames.push(validateNpmPackageName(rec.packageName));
+      } catch (err) {
+        failed.push({
+          packageName: rec.packageName,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  } else {
+    for (const name of input.packageNames ?? []) {
+      targetNames.push(validateNpmPackageName(name));
+    }
+  }
+
+  const targetSet = new Set(targetNames);
 
   for (const packageName of targetSet) {
     const record = byPackage.get(packageName);
@@ -250,18 +286,18 @@ export async function restoreQuarantinedPlugins(
       }
     }
 
-    cordisUpdates.push({
+    cordisRemovals.push({
       packageName: record.packageName,
       id: record.id,
-      enabled: record.previousEnabled,
+      previousEnabled: record.previousEnabled,
     });
     remaining.delete(packageName);
     restored.push(packageName);
   }
 
-  if (cordisUpdates.length > 0) {
+  if (cordisRemovals.length > 0) {
     const controlFiles = resolveProfileControlFiles(dshHomeDir, safeProfile);
-    await patchCordisPatchFile(dshHomeDir, controlFiles.cordisPatch, cordisUpdates);
+    await removeQuarantineOverridesFile(dshHomeDir, controlFiles.cordisPatch, cordisRemovals);
     const updatedRecords = [...remaining.values()].sort((a, b) =>
       a.packageName.localeCompare(b.packageName),
     );

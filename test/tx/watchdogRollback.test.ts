@@ -79,7 +79,7 @@ describe('tx/watchdog, tx/rollback, safe-mode, doctor & TransactionService', () 
     expect(failedPlugin.reason).toBe('failed-plugins');
     expect(failedPlugin.failedPlugins).toEqual(['bad-plugin']);
 
-    // 4. HTTP health probe stays 503 past timeout -> returns timeout/http-unhealthy.
+    // 4. HTTP health probe stays 503 past timeout -> returns reason: 'timeout' with 503 detail.
     let t = 0;
     const timedOut = await runWatchdog({
       timeoutMs: 3_000,
@@ -91,7 +91,8 @@ describe('tx/watchdog, tx/rollback, safe-mode, doctor & TransactionService', () 
       httpProbe: async () => ({ ok: false, status: 503 }),
     });
     expect(timedOut.healthy).toBe(false);
-    expect(timedOut.reason).toBe('http-unhealthy');
+    expect(timedOut.reason).toBe('timeout');
+    expect(timedOut.detail).toContain('503');
   });
 
   it('executeRollback verifies SHA-256, refuses tampered snapshots, restores control files without touching sessions/secrets, and handles .bak-*', async () => {

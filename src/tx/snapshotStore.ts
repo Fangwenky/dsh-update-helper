@@ -16,11 +16,29 @@ import {
   validateSafeIdentifier,
   validateSemverVersion,
 } from '../core/index.js';
+import { SafeReadFileError, safeReadRegularFile, safeReadRegularFileUtf8 } from './lockfile.js';
 import { listCordisPatchEntries } from './yamlPatcher.js';
 
 export const MAX_SNAPSHOT_FILE_BYTES = 512 * 1024; // 512 KB hard cap per file
 export const MAX_SNAPSHOT_TOTAL_BYTES = 1024 * 1024; // 1 MB hard cap per snapshot directory
+export const MAX_SNAPSHOT_MANIFEST_BYTES = 128 * 1024; // 128 KB hard cap for manifest.json
 export const MAX_RETAINED_SNAPSHOTS = 10;
+
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
+const VALID_TRIGGERS = new Set<SnapshotTrigger>([
+  'auto-upgrade',
+  'manual',
+  'safe-mode',
+  'pre-rollback',
+]);
+const VALID_DISTRIBUTIONS = new Set<DshDistributionKind>([
+  'electron-desktop',
+  'npm-global',
+  'pnpm-global',
+  'npx-ephemeral',
+  'git-source',
+  'unknown',
+]);
 
 export type SnapshotAllowlistRelativePath =
   | 'global-cordis.patch.yml'
@@ -71,6 +89,8 @@ export interface CreateSnapshotParams {
   readonly note?: string;
   readonly now?: () => Date;
   readonly maxRetained?: number;
+  /** Additional snapshot IDs that must NEVER be pruned during rotation (e.g., active rollback target). */
+  readonly protectedSnapshotIds?: readonly string[];
 }
 
 export interface SnapshotIntegrityResult {
@@ -78,6 +98,8 @@ export interface SnapshotIntegrityResult {
   readonly snapshotId: string;
   readonly manifest?: SnapshotManifest;
   readonly verifiedFiles: readonly string[];
+  /** Exact SHA-256-verified file contents buffered in memory for TOCTOU-free rollback restoration. */
+  readonly verifiedContents: ReadonlyMap<SnapshotAllowlistRelativePath, Buffer>;
   readonly errors: readonly string[];
 }
 
@@ -118,6 +140,9 @@ function generateSnapshotId(date: Date): string {
   return validateSafeIdentifier(`snap-${stamp}-${suffix}`, 'snapshotId');
 }
 
+/**
+ * [P2-2]: Processes plugin states in order so a later `disabled: false` clears an earlier `disabled: true`.
+ */
 function extractPluginSummary(
   packageJsonBytes: Buffer | null,
   cordisYamlBytes: Buffer | null,
@@ -154,6 +179,8 @@ function extractPluginSummary(
         discovered.add(key);
         if (entry.disabled) {
           disabled.add(key);
+        } else {
+          disabled.delete(key);
         }
       }
     } catch {
@@ -168,29 +195,154 @@ function extractPluginSummary(
   };
 }
 
-function isValidManifestObject(value: unknown): value is SnapshotManifest {
+function isValidSnapshotFileEntry(value: unknown): value is SnapshotFileEntry {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     return false;
   }
   const obj = value as Record<string, unknown>;
   return (
-    typeof obj.snapshotId === 'string' &&
-    typeof obj.createdAt === 'string' &&
-    typeof obj.trigger === 'string' &&
-    typeof obj.profile === 'string' &&
-    typeof obj.dshVersion === 'string' &&
-    typeof obj.distribution === 'string' &&
-    typeof obj.nodeVersion === 'string' &&
-    typeof obj.pluginCount === 'number' &&
-    Array.isArray(obj.enabledPlugins) &&
-    Array.isArray(obj.files) &&
-    typeof obj.totalSizeBytes === 'number'
+    typeof obj.relativePath === 'string' &&
+    typeof obj.originalPath === 'string' &&
+    typeof obj.sha256 === 'string' &&
+    SHA256_HEX_RE.test(obj.sha256) &&
+    typeof obj.sizeBytes === 'number' &&
+    Number.isInteger(obj.sizeBytes) &&
+    obj.sizeBytes >= 0
   );
 }
 
 /**
+ * [P1-3]: Strictly validates manifest schema including `snapshotId`, `profile`, and every `files[i]` item.
+ */
+function isValidManifestObject(value: unknown): value is SnapshotManifest {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return false;
+  }
+  const obj = value as Record<string, unknown>;
+  if (
+    typeof obj.snapshotId !== 'string' ||
+    typeof obj.createdAt !== 'string' ||
+    typeof obj.trigger !== 'string' ||
+    !VALID_TRIGGERS.has(obj.trigger as SnapshotTrigger) ||
+    typeof obj.profile !== 'string' ||
+    typeof obj.dshVersion !== 'string' ||
+    typeof obj.distribution !== 'string' ||
+    !VALID_DISTRIBUTIONS.has(obj.distribution as DshDistributionKind) ||
+    typeof obj.nodeVersion !== 'string' ||
+    typeof obj.pluginCount !== 'number' ||
+    !Number.isInteger(obj.pluginCount) ||
+    obj.pluginCount < 0 ||
+    !Array.isArray(obj.enabledPlugins) ||
+    !obj.enabledPlugins.every((p) => typeof p === 'string') ||
+    !Array.isArray(obj.files) ||
+    !obj.files.every(isValidSnapshotFileEntry) ||
+    typeof obj.totalSizeBytes !== 'number' ||
+    !Number.isInteger(obj.totalSizeBytes) ||
+    obj.totalSizeBytes < 0
+  ) {
+    return false;
+  }
+
+  try {
+    validateSafeIdentifier(obj.snapshotId, 'snapshotId');
+    validateSafeIdentifier(obj.profile, 'profile');
+  } catch {
+    return false;
+  }
+
+  return true;
+}
+
+function normalizeTimestampMs(iso: string): number {
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY;
+}
+
+/**
+ * [P1-4]: Collects snapshot IDs referenced by active `pending-plan.json`, `execution-state.json`,
+ * or `quarantine/*.json` so automatic rotation never prunes an in-use snapshot.
+ */
+async function collectActiveProtectedSnapshotIds(dshHomeDir: string): Promise<Set<string>> {
+  const protectedIds = new Set<string>();
+  const helperPaths = resolveUpdateHelperPaths(dshHomeDir);
+
+  const tryReadJson = async (filePath: string): Promise<unknown> => {
+    const raw = await safeReadRegularFileUtf8(filePath, {
+      maxBytes: MAX_SNAPSHOT_MANIFEST_BYTES,
+      allowMissing: true,
+    }).catch(() => null);
+    if (!raw) {
+      return null;
+    }
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  };
+
+  // 1. pending-plan.json
+  const pending = (await tryReadJson(helperPaths.pendingPlanFile)) as {
+    snapshotId?: unknown;
+    status?: unknown;
+  } | null;
+  if (pending && typeof pending.snapshotId === 'string' && pending.status !== 'completed') {
+    protectedIds.add(pending.snapshotId);
+  }
+
+  // 2. execution-state.json
+  const execState = (await tryReadJson(helperPaths.executionStateFile)) as {
+    snapshotId?: unknown;
+    phase?: unknown;
+  } | null;
+  if (
+    execState &&
+    typeof execState.snapshotId === 'string' &&
+    (execState.phase === 'running' ||
+      execState.phase === 'awaiting-desktop-restart' ||
+      execState.phase === 'prepared')
+  ) {
+    protectedIds.add(execState.snapshotId);
+  }
+
+  // 3. quarantine/*.json
+  try {
+    const qEntries = await fs.promises.readdir(helperPaths.quarantineDir, { withFileTypes: true });
+    for (const entry of qEntries) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) {
+        continue;
+      }
+      const qPath = assertPathWithinRoot(
+        helperPaths.quarantineDir,
+        path.join(helperPaths.quarantineDir, entry.name),
+      );
+      const qDoc = (await tryReadJson(qPath)) as { records?: unknown } | unknown[] | null;
+      const records = Array.isArray(qDoc)
+        ? qDoc
+        : qDoc && typeof qDoc === 'object' && Array.isArray(qDoc.records)
+          ? qDoc.records
+          : [];
+      for (const rec of records) {
+        if (
+          rec &&
+          typeof rec === 'object' &&
+          typeof (rec as { snapshotId?: unknown }).snapshotId === 'string'
+        ) {
+          protectedIds.add((rec as { snapshotId: string }).snapshotId);
+        }
+      }
+    }
+  } catch {
+    // Missing quarantine dir is normal.
+  }
+
+  return protectedIds;
+}
+
+/**
  * Creates a zero-secret, `< 100 KB` (hard capped at 512 KB/file, 1 MB total) atomic control-plane
- * snapshot with `0o700` directory permissions, SHA-256 checksums, and automatic 10-snapshot rotation.
+ * snapshot with `0o700` directory permissions, `O_NOFOLLOW` symlink rejection, SHA-256 checksums,
+ * and automatic 10-snapshot rotation.
  */
 export async function createSnapshot(params: CreateSnapshotParams): Promise<SnapshotManifest> {
   const safeProfile = validateSafeIdentifier(params.profile, 'profile');
@@ -217,6 +369,7 @@ export async function createSnapshot(params: CreateSnapshotParams): Promise<Snap
     await fs.promises.chmod(snapshotDir, 0o700).catch(() => undefined);
   }
 
+  let manifest: SnapshotManifest;
   try {
     const fileEntries: SnapshotFileEntry[] = [];
     let totalBytes = 0;
@@ -225,39 +378,50 @@ export async function createSnapshot(params: CreateSnapshotParams): Promise<Snap
 
     for (const relativePath of SNAPSHOT_ALLOWLIST_PATHS) {
       const sourcePath = sourceMap[relativePath];
-      // Verify symlink containment within dshHomeDir BEFORE reading any bytes.
-      const safeSource = assertPathWithinRoot(helperPaths.dshHomeDir, sourcePath);
-
-      let stat: fs.Stats;
+      // [P0-2]: First reject symlinks BEFORE assertPathWithinRoot/reading so even intra-root
+      // symlinks pointing at `~/.dsh/.env` or `sessions/` are strictly blocked!
+      let preLstat: fs.Stats | null = null;
       try {
-        stat = await fs.promises.stat(safeSource);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
+        preLstat = await fs.promises.lstat(sourcePath);
+      } catch (lstatError) {
+        if ((lstatError as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
           continue;
         }
-        throw error;
+        throw lstatError;
       }
-
-      if (!stat.isFile()) {
+      if (preLstat.isSymbolicLink() || !preLstat.isFile()) {
         throw new SnapshotStoreError(
           'SNAPSHOT_UNSAFE_SOURCE',
-          `Allowlisted snapshot source is not a regular file: ${safeSource}`,
+          `Allowlisted snapshot source "${relativePath}" is a symlink or non-regular file: ${sourcePath}`,
         );
       }
 
-      if (stat.size > MAX_SNAPSHOT_FILE_BYTES) {
-        throw new SnapshotStoreError(
-          'SNAPSHOT_FILE_TOO_LARGE',
-          `Control-plane file "${relativePath}" (${stat.size} bytes) exceeds hard limit of ${MAX_SNAPSHOT_FILE_BYTES} bytes.`,
-        );
+      const safeSource = assertPathWithinRoot(helperPaths.dshHomeDir, sourcePath);
+
+      let content: Buffer | null;
+      try {
+        content = await safeReadRegularFile(safeSource, {
+          maxBytes: MAX_SNAPSHOT_FILE_BYTES,
+          allowMissing: true,
+        });
+      } catch (readError) {
+        if (readError instanceof SafeReadFileError) {
+          if (readError.code === 'FILE_TOO_LARGE') {
+            throw new SnapshotStoreError(
+              'SNAPSHOT_FILE_TOO_LARGE',
+              `Control-plane file "${relativePath}" exceeds hard limit of ${MAX_SNAPSHOT_FILE_BYTES} bytes.`,
+            );
+          }
+          throw new SnapshotStoreError(
+            'SNAPSHOT_UNSAFE_SOURCE',
+            `Allowlisted snapshot source "${relativePath}" rejected: ${readError.message}`,
+          );
+        }
+        throw readError;
       }
 
-      const content = await fs.promises.readFile(safeSource);
-      if (content.byteLength > MAX_SNAPSHOT_FILE_BYTES) {
-        throw new SnapshotStoreError(
-          'SNAPSHOT_FILE_TOO_LARGE',
-          `Control-plane file "${relativePath}" (${content.byteLength} bytes) exceeds hard limit of ${MAX_SNAPSHOT_FILE_BYTES} bytes.`,
-        );
+      if (content === null) {
+        continue;
       }
 
       totalBytes += content.byteLength;
@@ -286,7 +450,7 @@ export async function createSnapshot(params: CreateSnapshotParams): Promise<Snap
     }
 
     const summary = extractPluginSummary(packageJsonBytes, cordisYamlBytes);
-    const manifest: SnapshotManifest = {
+    manifest = {
       snapshotId,
       createdAt: createdDate.toISOString(),
       trigger: params.trigger ?? 'manual',
@@ -313,35 +477,41 @@ export async function createSnapshot(params: CreateSnapshotParams): Promise<Snap
 
     const manifestPath = assertPathWithinRoot(snapshotDir, path.join(snapshotDir, 'manifest.json'));
     await atomicWriteFile(manifestPath, manifestJson, { dirMode: 0o700, fileMode: 0o600 });
-
-    await pruneOldSnapshots(
-      params.dshHomeDir,
-      params.maxRetained ?? MAX_RETAINED_SNAPSHOTS,
-      snapshotId,
-    );
-
-    return manifest;
   } catch (error) {
-    // Roll back partial snapshot directory on any error.
+    // Roll back partial snapshot directory ONLY on creation failure.
     await fs.promises.rm(snapshotDir, { recursive: true, force: true }).catch(() => undefined);
     throw error;
   }
+
+  // [P1-4]: Run rotation OUTSIDE creation try/catch so a pruning issue never deletes the new snapshot.
+  const rawLimit = params.maxRetained;
+  const effectiveLimit =
+    rawLimit !== undefined && Number.isFinite(rawLimit) && rawLimit >= 1
+      ? Math.floor(rawLimit)
+      : MAX_RETAINED_SNAPSHOTS;
+
+  const extraProtected = new Set<string>([snapshotId, ...(params.protectedSnapshotIds ?? [])]);
+  await pruneOldSnapshots(params.dshHomeDir, effectiveLimit, extraProtected).catch(() => undefined);
+
+  return manifest;
 }
 
 async function pruneOldSnapshots(
   dshHomeDir: string,
   maxRetained: number,
-  protectedSnapshotId: string,
+  explicitProtected: ReadonlySet<string>,
 ): Promise<void> {
-  const limit = Math.max(1, maxRetained);
   const all = await listSnapshots(dshHomeDir);
-  if (all.length <= limit) {
+  if (all.length <= maxRetained) {
     return;
   }
 
-  const toDelete = all.slice(limit);
+  const activeRefs = await collectActiveProtectedSnapshotIds(dshHomeDir);
+  const protectedIds = new Set<string>([...explicitProtected, ...activeRefs]);
+
+  const toDelete = all.slice(maxRetained);
   for (const snap of toDelete) {
-    if (snap.snapshotId === protectedSnapshotId) {
+    if (protectedIds.has(snap.snapshotId)) {
       continue;
     }
     const dir = resolveSnapshotDir(dshHomeDir, snap.snapshotId);
@@ -350,7 +520,7 @@ async function pruneOldSnapshots(
 }
 
 /**
- * Loads a single snapshot manifest by ID, or returns `null` if not found.
+ * Loads a single snapshot manifest by ID (bounded regular-file read), or returns `null` if not found.
  */
 export async function getSnapshot(
   dshHomeDir: string,
@@ -360,14 +530,21 @@ export async function getSnapshot(
   const snapshotDir = resolveSnapshotDir(dshHomeDir, safeId);
   const manifestPath = assertPathWithinRoot(snapshotDir, path.join(snapshotDir, 'manifest.json'));
 
-  let raw: string;
+  let raw: string | null;
   try {
-    raw = await fs.promises.readFile(manifestPath, 'utf8');
+    raw = await safeReadRegularFileUtf8(manifestPath, {
+      maxBytes: MAX_SNAPSHOT_MANIFEST_BYTES,
+      allowMissing: true,
+    });
   } catch (error) {
-    if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
+    if (error instanceof SafeReadFileError) {
       return null;
     }
     throw error;
+  }
+
+  if (raw === null) {
+    return null;
   }
 
   try {
@@ -382,7 +559,8 @@ export async function getSnapshot(
 }
 
 /**
- * Lists snapshots sorted newest-first, optionally filtered by profile.
+ * Lists snapshots sorted newest-first (strict weak ordering even with malformed timestamps),
+ * optionally filtered by profile.
  */
 export async function listSnapshots(
   dshHomeDir: string,
@@ -405,7 +583,7 @@ export async function listSnapshots(
 
   const manifests: SnapshotManifest[] = [];
   for (const entry of entries) {
-    if (!entry.isDirectory()) {
+    if (!entry.isDirectory() || entry.isSymbolicLink()) {
       continue;
     }
     let safeId: string;
@@ -425,9 +603,10 @@ export async function listSnapshots(
   }
 
   manifests.sort((a, b) => {
-    const timeDiff = Date.parse(b.createdAt) - Date.parse(a.createdAt);
-    if (!Number.isNaN(timeDiff) && timeDiff !== 0) {
-      return timeDiff;
+    const aMs = normalizeTimestampMs(a.createdAt);
+    const bMs = normalizeTimestampMs(b.createdAt);
+    if (bMs !== aMs) {
+      return bMs > aMs ? 1 : -1;
     }
     return b.snapshotId.localeCompare(a.snapshotId);
   });
@@ -437,7 +616,8 @@ export async function listSnapshots(
 
 /**
  * Verifies every file listed in a snapshot's `manifest.json` against the allowlist,
- * path containment, byte size limits, and exact SHA-256 checksums.
+ * symlink rejection, path containment, byte size limits, and exact SHA-256 checksums.
+ * Returns `verifiedContents` in memory so rollback can write atomically with zero TOCTOU.
  */
 export async function verifySnapshotIntegrity(
   dshHomeDir: string,
@@ -448,20 +628,35 @@ export async function verifySnapshotIntegrity(
   const manifestPath = assertPathWithinRoot(snapshotDir, path.join(snapshotDir, 'manifest.json'));
   const errors: string[] = [];
   const verifiedFiles: string[] = [];
+  const verifiedContents = new Map<SnapshotAllowlistRelativePath, Buffer>();
 
-  let manifestRaw: string;
+  let manifestRaw: string | null;
   try {
-    manifestRaw = await fs.promises.readFile(manifestPath, 'utf8');
+    manifestRaw = await safeReadRegularFileUtf8(manifestPath, {
+      maxBytes: MAX_SNAPSHOT_MANIFEST_BYTES,
+      allowMissing: true,
+    });
   } catch (error) {
-    if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
+    if (error instanceof SafeReadFileError) {
       return {
         valid: false,
         snapshotId: safeId,
         verifiedFiles,
-        errors: [`Snapshot manifest not found for "${safeId}".`],
+        verifiedContents,
+        errors: [`Unsafe snapshot manifest for "${safeId}": ${error.message}`],
       };
     }
     throw error;
+  }
+
+  if (manifestRaw === null) {
+    return {
+      valid: false,
+      snapshotId: safeId,
+      verifiedFiles,
+      verifiedContents,
+      errors: [`Snapshot manifest not found for "${safeId}".`],
+    };
   }
 
   let parsed: unknown;
@@ -472,6 +667,7 @@ export async function verifySnapshotIntegrity(
       valid: false,
       snapshotId: safeId,
       verifiedFiles,
+      verifiedContents,
       errors: [`Snapshot manifest.json for "${safeId}" contains invalid JSON.`],
     };
   }
@@ -481,6 +677,7 @@ export async function verifySnapshotIntegrity(
       valid: false,
       snapshotId: safeId,
       verifiedFiles,
+      verifiedContents,
       errors: [`Snapshot manifest.json for "${safeId}" failed schema validation.`],
     };
   }
@@ -515,17 +712,15 @@ export async function verifySnapshotIntegrity(
       continue;
     }
 
-    let content: Buffer;
+    let content: Buffer | null;
     try {
-      const stat = await fs.promises.stat(filePath);
-      if (!stat.isFile()) {
-        errors.push(`Snapshot entry "${entry.relativePath}" is not a regular file.`);
-        continue;
-      }
-      content = await fs.promises.readFile(filePath);
+      content = await safeReadRegularFile(filePath, {
+        maxBytes: MAX_SNAPSHOT_FILE_BYTES,
+        allowMissing: true,
+      });
     } catch (readError) {
-      if ((readError as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
-        errors.push(`Missing snapshot file: "${entry.relativePath}".`);
+      if (readError instanceof SafeReadFileError) {
+        errors.push(`Snapshot entry "${entry.relativePath}" rejected: ${readError.message}`);
       } else {
         errors.push(
           `Unable to read snapshot file "${entry.relativePath}": ${readError instanceof Error ? readError.message : String(readError)}`,
@@ -534,10 +729,8 @@ export async function verifySnapshotIntegrity(
       continue;
     }
 
-    if (content.byteLength > MAX_SNAPSHOT_FILE_BYTES) {
-      errors.push(
-        `Snapshot file "${entry.relativePath}" (${content.byteLength} bytes) exceeds 512 KB cap.`,
-      );
+    if (content === null) {
+      errors.push(`Missing snapshot file: "${entry.relativePath}".`);
       continue;
     }
 
@@ -558,6 +751,7 @@ export async function verifySnapshotIntegrity(
 
     computedTotalBytes += content.byteLength;
     verifiedFiles.push(entry.relativePath);
+    verifiedContents.set(entry.relativePath, content);
   }
 
   if (computedTotalBytes !== parsed.totalSizeBytes) {
@@ -578,6 +772,7 @@ export async function verifySnapshotIntegrity(
     snapshotId: safeId,
     manifest: parsed,
     verifiedFiles,
+    verifiedContents: errors.length === 0 ? verifiedContents : new Map(),
     errors,
   };
 }
@@ -601,7 +796,7 @@ export async function assertSnapshotIntegrity(
 }
 
 /**
- * Reads an allowlisted file from a snapshot directory (after validating path containment).
+ * Reads an allowlisted regular file from a snapshot directory (symlink-rejected & bounded).
  */
 export async function readSnapshotFile(
   dshHomeDir: string,
@@ -616,5 +811,9 @@ export async function readSnapshotFile(
   }
   const snapshotDir = resolveSnapshotDir(dshHomeDir, snapshotId);
   const filePath = assertPathWithinRoot(snapshotDir, path.join(snapshotDir, relativePath));
-  return fs.promises.readFile(filePath);
+  const buf = await safeReadRegularFile(filePath, {
+    maxBytes: MAX_SNAPSHOT_FILE_BYTES,
+    allowMissing: false,
+  });
+  return buf as Buffer;
 }

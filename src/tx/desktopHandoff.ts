@@ -10,19 +10,33 @@ import {
   assertPathWithinRoot,
   atomicWriteFile,
   resolveUpdateHelperPaths,
+  validateNpmPackageName,
   validateSafeIdentifier,
+  validateSemverVersion,
 } from '../core/index.js';
 import {
+  type CoUpgradeResult,
+  MAX_PLAN_STATE_FILE_BYTES,
   createInitialSteps,
+  loadUpgradePlan,
   runTransactionalPluginCoUpgrades,
   updateStepInList,
   writeExecutionState,
 } from './cliSupervisor.js';
-import { type LockfileDeps, withLock } from './lockfile.js';
+import { type LockfileDeps, safeReadRegularFileUtf8, withLock } from './lockfile.js';
 import { quarantinePlugins } from './quarantineStore.js';
 import { type CommandRunner, executeRollback } from './rollback.js';
 import { createSnapshot } from './snapshotStore.js';
 import { type WatchdogProbeOptions, runWatchdog } from './watchdog.js';
+
+export const DEFAULT_PENDING_PLAN_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+
+const VALID_PENDING_STATUSES = new Set<PendingDesktopPlan['status']>([
+  'awaiting-desktop-restart',
+  'resuming',
+  'completed',
+  'failed',
+]);
 
 export interface ExecuteDesktopHandoffOptions extends LockfileDeps {
   readonly dshHomeDir: string;
@@ -34,9 +48,12 @@ export interface ResumeDesktopPlanOptions extends LockfileDeps {
   readonly dshHomeDir: string;
   readonly currentDshVersion: string;
   readonly autoRollback?: boolean;
+  /** Maximum age in ms before a pending plan expires (defaults to 7 days). */
+  readonly maxAgeMs?: number;
   readonly commandRunner?: CommandRunner;
   readonly nodeExecPath?: string;
   readonly platform?: NodeJS.Platform;
+  readonly isElectronRuntime?: boolean;
   readonly watchdogProbe?: WatchdogProbeOptions;
 }
 
@@ -49,27 +66,52 @@ function generateExecutionId(date: Date): string {
   return validateSafeIdentifier(`exec-${stamp}-${randomBytes(4).toString('hex')}`, 'executionId');
 }
 
+/**
+ * [P1-8]: Strictly validates `pending-plan.json` fields with core validators.
+ */
 function isValidPendingDesktopPlan(value: unknown): value is PendingDesktopPlan {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     return false;
   }
   const obj = value as Record<string, unknown>;
-  return (
-    typeof obj.planId === 'string' &&
-    typeof obj.snapshotId === 'string' &&
-    typeof obj.createdAt === 'string' &&
-    typeof obj.updatedAt === 'string' &&
-    typeof obj.profile === 'string' &&
-    typeof obj.fromDshVersion === 'string' &&
-    typeof obj.targetDshVersion === 'string' &&
-    Array.isArray(obj.coUpgradePlugins) &&
-    Array.isArray(obj.quarantinedPlugins) &&
-    typeof obj.status === 'string'
-  );
+  if (
+    typeof obj.planId !== 'string' ||
+    typeof obj.snapshotId !== 'string' ||
+    typeof obj.createdAt !== 'string' ||
+    typeof obj.updatedAt !== 'string' ||
+    typeof obj.profile !== 'string' ||
+    typeof obj.fromDshVersion !== 'string' ||
+    typeof obj.targetDshVersion !== 'string' ||
+    !Array.isArray(obj.coUpgradePlugins) ||
+    !Array.isArray(obj.quarantinedPlugins) ||
+    typeof obj.status !== 'string' ||
+    !VALID_PENDING_STATUSES.has(obj.status as PendingDesktopPlan['status'])
+  ) {
+    return false;
+  }
+  try {
+    validateSafeIdentifier(obj.planId, 'planId');
+    validateSafeIdentifier(obj.snapshotId, 'snapshotId');
+    validateSafeIdentifier(obj.profile, 'profile');
+    validateSemverVersion(obj.targetDshVersion);
+    for (const q of obj.quarantinedPlugins) {
+      if (typeof q !== 'string') return false;
+      validateNpmPackageName(q);
+    }
+    for (const action of obj.coUpgradePlugins) {
+      if (!action || typeof action !== 'object' || Array.isArray(action)) return false;
+      const pkg = (action as { packageName?: unknown }).packageName;
+      if (typeof pkg !== 'string') return false;
+      validateNpmPackageName(pkg);
+    }
+  } catch {
+    return false;
+  }
+  return true;
 }
 
 /**
- * Reads `~/.dsh/update-helper/pending-plan.json` if present and valid.
+ * [P1-8]: Reads and validates `~/.dsh/update-helper/pending-plan.json` via bounded regular-file read.
  */
 export async function checkPendingDesktopPlan(
   dshHomeDir: string,
@@ -77,14 +119,12 @@ export async function checkPendingDesktopPlan(
   const paths = resolveUpdateHelperPaths(dshHomeDir);
   const filePath = assertPathWithinRoot(paths.rootDir, paths.pendingPlanFile);
 
-  let raw: string;
-  try {
-    raw = await fs.promises.readFile(filePath, 'utf8');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
-      return null;
-    }
-    throw error;
+  const raw = await safeReadRegularFileUtf8(filePath, {
+    maxBytes: MAX_PLAN_STATE_FILE_BYTES,
+    allowMissing: true,
+  });
+  if (raw === null) {
+    return null;
   }
 
   try {
@@ -117,9 +157,10 @@ async function clearPendingDesktopPlan(dshHomeDir: string): Promise<void> {
 }
 
 /**
- * Determines whether the newly booted Desktop version satisfies the pending handoff plan:
- * - matches `targetDshVersion` exactly, OR
- * - has progressed past `fromDshVersion` in the intended direction (upgrade vs downgrade).
+ * [P1-10]: Determines whether the newly booted Desktop version reached or surpassed the target:
+ * - Upgrade (`target > from`): requires `semver.gte(current, target)` (prevents intermediate patch
+ *   releases like `0.3.3` from prematurely triggering a `0.4.0` resume!).
+ * - Downgrade (`target < from`): requires `semver.lte(current, target)`.
  */
 export function hasDesktopVersionProgressed(
   currentDshVersion: string,
@@ -137,23 +178,32 @@ export function hasDesktopVersionProgressed(
     return false;
   }
   if (semver.gt(targetDshVersion, fromDshVersion)) {
-    return semver.gt(currentDshVersion, fromDshVersion);
+    return semver.gte(currentDshVersion, targetDshVersion);
   }
   if (semver.lt(targetDshVersion, fromDshVersion)) {
-    return semver.lt(currentDshVersion, fromDshVersion);
+    return semver.lte(currentDshVersion, targetDshVersion);
   }
   return false;
+}
+
+function isPendingPlanExpired(
+  pending: PendingDesktopPlan,
+  nowMs: number,
+  maxAgeMs: number,
+): boolean {
+  if (!Number.isFinite(maxAgeMs) || maxAgeMs <= 0) {
+    return false;
+  }
+  const createdMs = Date.parse(pending.createdAt);
+  if (Number.isNaN(createdMs)) {
+    return true;
+  }
+  return nowMs - createdMs > maxAgeMs;
 }
 
 /**
  * Pre-upgrade Electron Desktop handoff stage.
  * STRICTLY preserves code-signing boundaries: NEVER overwrites Electron app binaries!
- *
- * Step 1: Create `<100 KB` atomic control-plane snapshot.
- * Step 2: Pre-quarantine selected incompatible plugins (preserving all user config).
- * Step 3: Atomically write `~/.dsh/update-helper/pending-plan.json` and transition execution state
- *         to `awaiting-desktop-restart`, reminding the user to close active long connections and
- *         trigger the official DeepSeek Harness Desktop updater.
  */
 export async function executeDesktopHandoff(
   options: ExecuteDesktopHandoffOptions,
@@ -306,6 +356,19 @@ export async function executeDesktopHandoff(
             finishedAt: now().toISOString(),
             error: msg,
           });
+          // Roll back any partial quarantine edits cleanly to snapshotId.
+          await executeRollback({
+            dshHomeDir,
+            profile: plan.profile,
+            snapshotId,
+            restoreHostBinary: false,
+            restoreDependencies: false,
+            skipPreRollbackSnapshot: true,
+            currentDistribution: 'electron-desktop',
+            canSelfUpgradeHostBinary: false,
+            now,
+            lockHeld: true,
+          }).catch(() => undefined);
           await persist({
             phase: 'failed',
             finishedAt: now().toISOString(),
@@ -321,7 +384,7 @@ export async function executeDesktopHandoff(
         });
       }
 
-      // Step 3: Persist pending-plan.json for automatic first-boot continuation.
+      // Step 3: [P2-6]: Wrap `writePendingDesktopPlan` so failure rolls back pre-quarantine cleanly.
       const coUpgradePlugins = plan.actions.filter((a) => a.action === 'co-upgrade');
       const handoffTimestamp = now().toISOString();
       const pendingPlan: PendingDesktopPlan = {
@@ -336,7 +399,31 @@ export async function executeDesktopHandoff(
         quarantinedPlugins,
         status: 'awaiting-desktop-restart',
       };
-      await writePendingDesktopPlan(dshHomeDir, pendingPlan);
+
+      try {
+        await writePendingDesktopPlan(dshHomeDir, pendingPlan);
+      } catch (writeErr) {
+        const msg = writeErr instanceof Error ? writeErr.message : String(writeErr);
+        await executeRollback({
+          dshHomeDir,
+          profile: plan.profile,
+          snapshotId,
+          restoreHostBinary: false,
+          restoreDependencies: false,
+          skipPreRollbackSnapshot: true,
+          currentDistribution: 'electron-desktop',
+          canSelfUpgradeHostBinary: false,
+          now,
+          lockHeld: true,
+        }).catch(() => undefined);
+        await persist({
+          phase: 'failed',
+          finishedAt: now().toISOString(),
+          currentLogLine: `Failed to persist pending-plan.json (${msg}); rolled back pre-quarantine.`,
+          error: msg,
+        });
+        return state;
+      }
 
       const handoffGuidance = `Handoff ready for DeepSeek Harness Desktop v${plan.targetDshVersion}. Close active long connections (MCP/SSE/terminal sessions), then trigger the official Desktop updater to restart. Co-upgrades will resume automatically on first boot.`;
 
@@ -366,39 +453,30 @@ export async function executeDesktopHandoff(
 
 /**
  * First-boot continuation after an Electron Desktop update.
- * Inspects `pending-plan.json`; if the current Desktop version matches `targetDshVersion` (or has
- * progressed beyond `fromDshVersion`), executes queued `coUpgradePlugins` with the anti-`#15803`
- * guardrail, runs the post-upgrade watchdog, and cleans up `pending-plan.json`.
+ * - [P0-8]: Stops infinite crash loops (`completed`/`failed` => `null`; stranded `resuming` => mark `failed`).
+ * - [P0-9]: Wraps all external steps & rollback in `try/catch` to guarantee terminal state persistence.
+ * - [P1-9]: Re-reads `pending-plan.json` INSIDE `withLock` to prevent concurrent replay.
+ * - [P1-10]: Enforces `semver.gte`/`lte` against `targetDshVersion` and 7-day TTL.
+ * - [P2-6]: Honors the original `UpgradePlan.autoRollback` when `options.autoRollback` is omitted.
  */
 export async function resumePendingDesktopPlan(
   options: ResumeDesktopPlanOptions,
 ): Promise<UpgradeExecutionState | null> {
   const { dshHomeDir, currentDshVersion } = options;
-  const pending = await checkPendingDesktopPlan(dshHomeDir);
-  if (!pending || pending.status === 'completed') {
-    return null;
-  }
-
-  if (
-    !hasDesktopVersionProgressed(
-      currentDshVersion,
-      pending.fromDshVersion,
-      pending.targetDshVersion,
-    )
-  ) {
-    // User restarted on the old Desktop version before installing the official update; keep pending plan.
-    return null;
-  }
-
   const now = options.now ?? (() => new Date());
-  const autoRollback = options.autoRollback ?? true;
-  const executionId = generateExecutionId(now());
+  const maxAgeMs = options.maxAgeMs ?? DEFAULT_PENDING_PLAN_TTL_MS;
+
+  // Quick unlocked pre-check to avoid taking the lock on normal startups without a pending plan.
+  const prePending = await checkPendingDesktopPlan(dshHomeDir);
+  if (!prePending || prePending.status === 'completed' || prePending.status === 'failed') {
+    return null;
+  }
 
   return withLock(
     {
       dshHomeDir,
       operation: 'desktop-resume',
-      profile: pending.profile,
+      profile: prePending.profile,
       isPidAlive: options.isPidAlive,
       now,
       sleep: options.sleep,
@@ -406,6 +484,89 @@ export async function resumePendingDesktopPlan(
       hostname: options.hostname,
     },
     async () => {
+      // [P1-9]: Re-read pending-plan.json AFTER acquiring the lock!
+      const pending = await checkPendingDesktopPlan(dshHomeDir);
+      if (!pending || pending.status === 'completed' || pending.status === 'failed') {
+        return null;
+      }
+
+      // [P1-10]: Expire stale pending plans older than TTL (default 7 days).
+      if (isPendingPlanExpired(pending, now().getTime(), maxAgeMs)) {
+        const expiredMsg = `Pending Desktop plan "${pending.planId}" expired (createdAt=${pending.createdAt}, ttl=${maxAgeMs}ms); marked failed.`;
+        await writePendingDesktopPlan(dshHomeDir, {
+          ...pending,
+          status: 'failed',
+          updatedAt: now().toISOString(),
+        });
+        const expiredState: UpgradeExecutionState = {
+          executionId: generateExecutionId(now()),
+          planId: pending.planId,
+          track: 'electron-desktop',
+          profile: pending.profile,
+          fromDshVersion: pending.fromDshVersion,
+          targetDshVersion: pending.targetDshVersion,
+          phase: 'failed',
+          progressPercent: 100,
+          snapshotId: pending.snapshotId,
+          steps: createInitialSteps(),
+          currentLogLine: expiredMsg,
+          startedAt: now().toISOString(),
+          updatedAt: now().toISOString(),
+          finishedAt: now().toISOString(),
+          error: expiredMsg,
+        };
+        await writeExecutionState(dshHomeDir, expiredState);
+        return expiredState;
+      }
+
+      // [P0-8]: Detect stranded `'resuming'` from a prior mid-resume crash; mark `failed` instead of looping forever!
+      if (pending.status === 'resuming') {
+        const strandedMsg = `Previous Desktop resume attempt for plan "${pending.planId}" crashed while resuming; refusing to loop automatically. Run \`dsh-update-helper rollback ${pending.snapshotId}\` or \`dsh-update-helper doctor --fix\`.`;
+        await writePendingDesktopPlan(dshHomeDir, {
+          ...pending,
+          status: 'failed',
+          updatedAt: now().toISOString(),
+        });
+        const strandedState: UpgradeExecutionState = {
+          executionId: generateExecutionId(now()),
+          planId: pending.planId,
+          track: 'electron-desktop',
+          profile: pending.profile,
+          fromDshVersion: pending.fromDshVersion,
+          targetDshVersion: pending.targetDshVersion,
+          phase: 'failed',
+          progressPercent: 100,
+          snapshotId: pending.snapshotId,
+          steps: createInitialSteps(),
+          currentLogLine: strandedMsg,
+          startedAt: now().toISOString(),
+          updatedAt: now().toISOString(),
+          finishedAt: now().toISOString(),
+          error: strandedMsg,
+        };
+        await writeExecutionState(dshHomeDir, strandedState);
+        return strandedState;
+      }
+
+      if (
+        !hasDesktopVersionProgressed(
+          currentDshVersion,
+          pending.fromDshVersion,
+          pending.targetDshVersion,
+        )
+      ) {
+        return null;
+      }
+
+      // [P2-6]: Honor original UpgradePlan's `autoRollback` setting when not explicitly overridden.
+      let autoRollback = options.autoRollback;
+      if (autoRollback === undefined) {
+        const originalPlan = await loadUpgradePlan(dshHomeDir, pending.planId).catch(() => null);
+        autoRollback = originalPlan?.autoRollback ?? true;
+      }
+
+      const executionId = generateExecutionId(now());
+
       await writePendingDesktopPlan(dshHomeDir, {
         ...pending,
         status: 'resuming',
@@ -488,42 +649,62 @@ export async function resumePendingDesktopPlan(
         });
 
         if (autoRollback) {
-          const rb = await executeRollback({
-            dshHomeDir,
-            profile: pending.profile,
-            snapshotId: pending.snapshotId,
-            restoreHostBinary: false, // NEVER touch signed Desktop binary!
-            commandRunner: options.commandRunner,
-            nodeExecPath: options.nodeExecPath,
-            platform: options.platform,
-            now,
-            lockHeld: true,
-          });
-          if (rb.success) {
-            await clearPendingDesktopPlan(dshHomeDir);
+          try {
+            const rb = await executeRollback({
+              dshHomeDir,
+              profile: pending.profile,
+              snapshotId: pending.snapshotId,
+              restoreHostBinary: false, // NEVER touch signed Desktop binary!
+              currentDistribution: 'electron-desktop',
+              canSelfUpgradeHostBinary: false,
+              commandRunner: options.commandRunner,
+              nodeExecPath: options.nodeExecPath,
+              platform: options.platform,
+              isElectronRuntime: options.isElectronRuntime,
+              now,
+              lockHeld: true,
+            });
+            if (rb.success) {
+              await clearPendingDesktopPlan(dshHomeDir);
+              await persist({
+                phase: 'rolled-back',
+                finishedAt: now().toISOString(),
+                currentLogLine: `Desktop resume failed (${errorMessage}); rolled back control plane to snapshot ${pending.snapshotId}.`,
+                ...(failedPlugins ? { failedPlugins } : {}),
+                error: errorMessage,
+              });
+              return state;
+            }
+            const combined = `${errorMessage} | Rollback failed: ${rb.error ?? 'unknown error'}`;
+            await writePendingDesktopPlan(dshHomeDir, {
+              ...pending,
+              status: 'failed',
+              updatedAt: now().toISOString(),
+            });
             await persist({
-              phase: 'rolled-back',
+              phase: 'failed',
               finishedAt: now().toISOString(),
-              currentLogLine: `Desktop resume failed (${errorMessage}); rolled back control plane to snapshot ${pending.snapshotId}.`,
+              currentLogLine: combined,
               ...(failedPlugins ? { failedPlugins } : {}),
-              error: errorMessage,
+              error: combined,
+            });
+            return state;
+          } catch (rbErr) {
+            const combined = `${errorMessage} | Rollback threw: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`;
+            await writePendingDesktopPlan(dshHomeDir, {
+              ...pending,
+              status: 'failed',
+              updatedAt: now().toISOString(),
+            });
+            await persist({
+              phase: 'failed',
+              finishedAt: now().toISOString(),
+              currentLogLine: combined,
+              ...(failedPlugins ? { failedPlugins } : {}),
+              error: combined,
             });
             return state;
           }
-          const combined = `${errorMessage} | Rollback failed: ${rb.error ?? 'unknown error'}`;
-          await writePendingDesktopPlan(dshHomeDir, {
-            ...pending,
-            status: 'failed',
-            updatedAt: now().toISOString(),
-          });
-          await persist({
-            phase: 'failed',
-            finishedAt: now().toISOString(),
-            currentLogLine: combined,
-            ...(failedPlugins ? { failedPlugins } : {}),
-            error: combined,
-          });
-          return state;
         }
 
         await writePendingDesktopPlan(dshHomeDir, {
@@ -554,18 +735,28 @@ export async function resumePendingDesktopPlan(
           currentLogLine: `Resuming ${pending.coUpgradePlugins.length} queued plugin co-upgrade(s)...`,
         });
 
-        const coResult = await runTransactionalPluginCoUpgrades({
-          dshHomeDir,
-          profile: pending.profile,
-          actions: pending.coUpgradePlugins,
-          distribution: 'electron-desktop',
-          commandRunner: options.commandRunner,
-          nodeExecPath: options.nodeExecPath,
-          platform: options.platform,
-          onLog: (line) => {
-            state = { ...state, currentLogLine: line, updatedAt: now().toISOString() };
-          },
-        });
+        let coResult: CoUpgradeResult;
+        try {
+          coResult = await runTransactionalPluginCoUpgrades({
+            dshHomeDir,
+            profile: pending.profile,
+            actions: pending.coUpgradePlugins,
+            distribution: 'electron-desktop',
+            commandRunner: options.commandRunner,
+            nodeExecPath: options.nodeExecPath,
+            platform: options.platform,
+            isElectronRuntime: options.isElectronRuntime,
+            onLog: (line) => {
+              state = { ...state, currentLogLine: line, updatedAt: now().toISOString() };
+            },
+          });
+        } catch (coErr) {
+          return handleResumeFailure(
+            'co-upgrade',
+            `Desktop plugin co-upgrade threw: ${coErr instanceof Error ? coErr.message : String(coErr)}`,
+            pending.coUpgradePlugins.map((a) => a.packageName),
+          );
+        }
 
         if (!coResult.success) {
           return handleResumeFailure(
@@ -584,7 +775,7 @@ export async function resumePendingDesktopPlan(
         });
       }
 
-      // Step 5: Watchdog health probe.
+      // Step 5: Watchdog health probe (wrapped in try/catch per [P0-9]).
       const wdStart = now();
       steps = updateStepInList(steps, 'watchdog', {
         status: 'running',
@@ -596,16 +787,30 @@ export async function resumePendingDesktopPlan(
         currentLogLine: 'Running post-boot Desktop health verification...',
       });
 
-      const wdResult = await runWatchdog({
-        ...options.watchdogProbe,
-        ...(options.isPidAlive && !options.watchdogProbe?.isPidAlive
-          ? { isPidAlive: options.isPidAlive }
-          : {}),
-        ...(options.sleep && !options.watchdogProbe?.sleep ? { sleep: options.sleep } : {}),
-        onLog: (line) => {
-          state = { ...state, currentLogLine: line, updatedAt: now().toISOString() };
-        },
-      });
+      const ignoredPluginIds = [
+        ...(options.watchdogProbe?.ignoredPluginIds ?? []),
+        ...pending.quarantinedPlugins,
+      ];
+
+      let wdResult: Awaited<ReturnType<typeof runWatchdog>>;
+      try {
+        wdResult = await runWatchdog({
+          ...options.watchdogProbe,
+          ignoredPluginIds,
+          ...(options.isPidAlive && !options.watchdogProbe?.isPidAlive
+            ? { isPidAlive: options.isPidAlive }
+            : {}),
+          ...(options.sleep && !options.watchdogProbe?.sleep ? { sleep: options.sleep } : {}),
+          onLog: (line) => {
+            state = { ...state, currentLogLine: line, updatedAt: now().toISOString() };
+          },
+        });
+      } catch (wdErr) {
+        return handleResumeFailure(
+          'watchdog',
+          `Post-boot watchdog threw: ${wdErr instanceof Error ? wdErr.message : String(wdErr)}`,
+        );
+      }
 
       if (!wdResult.healthy) {
         return handleResumeFailure(
@@ -623,7 +828,6 @@ export async function resumePendingDesktopPlan(
         summary: wdResult.detail,
       });
 
-      // All green: remove pending-plan.json so future startups don't re-run.
       await clearPendingDesktopPlan(dshHomeDir);
       await persist({
         phase: 'committed',

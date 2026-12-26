@@ -137,13 +137,15 @@ describe('tx/yamlPatcher & tx/quarantineStore', () => {
     expect(listed[0]?.packageName).toBe('legacy-plugin');
     expect(listed[0]?.previousVersion).toBe('1.0.0');
 
-    // Verify cordis.patch.yml disabled legacy-plugin while keeping its config & helper !!js tag.
+    // Verify cordis.patch.yml appended a dedicated quarantine marker override while keeping config & !!js tag intact.
     const afterQuarantineYaml = await fs.promises.readFile(control.cordisPatch, 'utf8');
     expect(afterQuarantineYaml).toContain('endpoint: https://example.invalid');
     expect(afterQuarantineYaml).toContain('disabled: !!js');
-    expect(
-      listCordisPatchEntries(afterQuarantineYaml).find((e) => e.name === 'legacy-plugin')?.disabled,
-    ).toBe(true);
+    expect(afterQuarantineYaml).toContain('dsh-update-helper:quarantine:legacy-plugin');
+    const afterQEntries = listCordisPatchEntries(afterQuarantineYaml).filter(
+      (e) => e.name === 'legacy-plugin',
+    );
+    expect(afterQEntries[afterQEntries.length - 1]?.disabled).toBe(true);
 
     // If upgradeBeforeRestore fails, plugin stays quarantined and error is reported cleanly.
     const failedRestore = await restoreQuarantinedPlugins(
@@ -162,13 +164,14 @@ describe('tx/yamlPatcher & tx/quarantineStore', () => {
     ]);
     expect(await listQuarantined(tmpDir, 'desktop')).toHaveLength(1);
 
-    // Restore without upgrade succeeds and re-enables plugin in cordis.patch.yml.
+    // Restore without upgrade succeeds and cleanly removes the quarantine override marker!
     const restored = await restoreQuarantinedPlugin(tmpDir, 'desktop', 'legacy-plugin');
     expect(restored.restored).toEqual(['legacy-plugin']);
     expect(restored.failed).toEqual([]);
     expect(await listQuarantined(tmpDir, 'desktop')).toEqual([]);
 
     const afterRestoreYaml = await fs.promises.readFile(control.cordisPatch, 'utf8');
+    expect(afterRestoreYaml).not.toContain('dsh-update-helper:quarantine:legacy-plugin');
     expect(
       listCordisPatchEntries(afterRestoreYaml).find((e) => e.name === 'legacy-plugin')?.disabled,
     ).toBe(false);
