@@ -128,6 +128,7 @@ export function apply(
   let mountedWebServer: DshWebServerLike | null = null;
   let mountedToolsService: DshToolsServiceLike | null = null;
   let legacyLowerWebInjectHandle: unknown = null;
+  let connectionAuthContext: DshHostContextLike | undefined;
 
   const trackDisposable = (handle: unknown): void => {
     if (handle === undefined || handle === null) {
@@ -191,6 +192,7 @@ export function apply(
         allowedOrigins: config.allowedOrigins,
         trustedHosts: config.trustedHosts,
         hostContext: scopedCtx ?? ctx,
+        connectionContext: () => connectionAuthContext,
       });
     } catch (error) {
       mountedWebServer = null;
@@ -257,6 +259,30 @@ export function apply(
     logger?.warn(
       '[dsh-update-helper] Started in read-only degraded mode: PreflightService and/or TransactionService were not injected. Host endpoints and tools will stay safe without mutating the host.',
     );
+  }
+
+  // Optional scoped binding for `connection` + `connection.authentication` so Cordis v4
+  // `connection.admit()` has its required sibling service injected when invoked without a peer.
+  if (typeof ctx.inject === 'function') {
+    try {
+      const injectConnectionAuthHandle = ctx.inject(
+        ['connection', 'connection.authentication'],
+        (scopedConnCtx) => {
+          if (disposed) {
+            return undefined;
+          }
+          connectionAuthContext = scopedConnCtx;
+          return attachScopedDispose(scopedConnCtx, () => {
+            if (connectionAuthContext === scopedConnCtx) {
+              connectionAuthContext = undefined;
+            }
+          });
+        },
+      );
+      trackDisposable(injectConnectionAuthHandle);
+    } catch {
+      // Ignore if host context does not support optional dot-separated service injection.
+    }
   }
 
   // Primary live path: Cordis v4 `ctx.inject(['webServer'], ...)` (camelCase S).
@@ -372,6 +398,7 @@ export function apply(
       return;
     }
     disposed = true;
+    connectionAuthContext = undefined;
 
     for (const [timer, resolveTimer] of timers.entries()) {
       clearTimeout(timer);

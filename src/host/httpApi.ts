@@ -68,6 +68,7 @@ const ELECTRON_APP_PROTOCOLS = new Set(['dsh-app:', 'app:']);
 const ELECTRON_VIRTUAL_HOST_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
 const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 const CUSTOM_ORIGIN_PROTOCOL_RE = /^[a-z][a-z0-9+.-]*:$/;
+const CORDIS_MISSING_INJECT_RE = /cannot get property "[^"]+" without inject/i;
 
 export const MAX_BODY_BYTES = 256 * 1024;
 export const MAX_JSON_DEPTH = 16;
@@ -170,6 +171,7 @@ export interface HostHttpApiDependencies {
   readonly allowedOrigins?: readonly string[];
   readonly trustedHosts?: readonly string[];
   readonly hostContext?: DshHostContextLike;
+  readonly connectionContext?: DshHostContextLike | (() => DshHostContextLike | undefined);
   readonly bodyReadTimeoutMs?: number;
 }
 
@@ -1666,9 +1668,36 @@ function disposeAll(disposables: unknown[]): void {
   }
 }
 
+function isCordisMissingInjectError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'message' in error &&
+    typeof (error as { readonly message?: unknown }).message === 'string' &&
+    CORDIS_MISSING_INJECT_RE.test((error as { readonly message: string }).message)
+  );
+}
+
 function resolveHostConnection(
   hostContext: DshHostContextLike | undefined,
+  connectionContext?: DshHostContextLike | (() => DshHostContextLike | undefined),
 ): DshConnectionLike | null {
+  const scopedConnCtx =
+    typeof connectionContext === 'function' ? connectionContext() : connectionContext;
+  if (scopedConnCtx) {
+    try {
+      const directScoped = scopedConnCtx.connection;
+      if (directScoped && typeof directScoped === 'object') {
+        return directScoped;
+      }
+    } catch {
+      // Fall back to safe optional lookup on scopedConnCtx.
+    }
+    const preferred = safeGetOptionalService<DshConnectionLike>(scopedConnCtx, 'connection', true);
+    if (preferred && typeof preferred === 'object') {
+      return preferred;
+    }
+  }
   const candidate = safeGetOptionalService<DshConnectionLike>(hostContext, 'connection', true);
   if (candidate && typeof candidate === 'object') {
     return candidate;
@@ -1719,22 +1748,51 @@ async function evaluateConnectionRejection(
   hostContext: DshHostContextLike | undefined,
   nodeReq: DshNodeHttpRequestLike,
   peer: unknown,
+  logger?: DshLoggerLike,
+  connectionContext?: DshHostContextLike | (() => DshHostContextLike | undefined),
 ): Promise<DshHttpResponseLike | null> {
-  const connection = resolveHostConnection(hostContext);
+  const connection = resolveHostConnection(hostContext, connectionContext);
   if (!connection) {
     return null;
   }
 
-  if (connection.requestRejection !== undefined && connection.requestRejection !== null) {
-    let rejection: unknown = connection.requestRejection;
+  let rawRequestRejection: unknown;
+  try {
+    rawRequestRejection = connection.requestRejection;
+  } catch (error) {
+    if (isCordisMissingInjectError(error)) {
+      logger?.warn(
+        '[dsh-update-helper/httpApi] Skipping connection.requestRejection due to missing Cordis inject:',
+        (error as { readonly message: string }).message,
+      );
+      rawRequestRejection = undefined;
+    } else {
+      throw error;
+    }
+  }
+
+  if (rawRequestRejection !== undefined && rawRequestRejection !== null) {
+    let rejection: unknown = rawRequestRejection;
     if (typeof rejection === 'function') {
-      rejection = await (
-        rejection as (
-          this: DshConnectionLike,
-          req: DshNodeHttpRequestLike,
-          peer?: unknown,
-        ) => unknown | Promise<unknown>
-      ).call(connection, nodeReq, peer);
+      try {
+        rejection = await (
+          rejection as (
+            this: DshConnectionLike,
+            req: DshNodeHttpRequestLike,
+            peer?: unknown,
+          ) => unknown | Promise<unknown>
+        ).call(connection, nodeReq, peer);
+      } catch (error) {
+        if (isCordisMissingInjectError(error)) {
+          logger?.warn(
+            '[dsh-update-helper/httpApi] Skipping connection.requestRejection due to missing Cordis inject:',
+            (error as { readonly message: string }).message,
+          );
+          rejection = null;
+        } else {
+          throw error;
+        }
+      }
     }
 
     if (rejection !== null && rejection !== undefined && rejection !== false) {
@@ -1742,14 +1800,47 @@ async function evaluateConnectionRejection(
     }
   }
 
-  if (typeof connection.admit === 'function') {
-    const admitResult: unknown = await (
-      connection.admit as (
-        this: DshConnectionLike,
-        req: DshNodeHttpRequestLike,
-        peer?: unknown,
-      ) => unknown | Promise<unknown>
-    ).call(connection, nodeReq, peer);
+  // Real DSH `webServer` ALREADY runs authentication/admission for `auth: 'required'` routes and
+  // passes `peer`. Skip re-invoking `connection.admit` to avoid redundant admission and Cordis v4
+  // `cannot get property "connection.authentication" without inject` HTTP 500 errors.
+  if (peer !== undefined && peer !== null) {
+    return null;
+  }
+
+  let admitFn: unknown;
+  try {
+    admitFn = connection.admit;
+  } catch (error) {
+    if (isCordisMissingInjectError(error)) {
+      logger?.warn(
+        '[dsh-update-helper/httpApi] Skipping connection.admit due to missing Cordis inject:',
+        (error as { readonly message: string }).message,
+      );
+      return null;
+    }
+    throw error;
+  }
+
+  if (typeof admitFn === 'function') {
+    let admitResult: unknown;
+    try {
+      admitResult = await (
+        admitFn as (
+          this: DshConnectionLike,
+          req: DshNodeHttpRequestLike,
+          peer?: unknown,
+        ) => unknown | Promise<unknown>
+      ).call(connection, nodeReq, peer);
+    } catch (error) {
+      if (isCordisMissingInjectError(error)) {
+        logger?.warn(
+          '[dsh-update-helper/httpApi] Skipping connection.admit due to missing Cordis inject:',
+          (error as { readonly message: string }).message,
+        );
+        return null;
+      }
+      throw error;
+    }
 
     if (admitResult === false) {
       return jsonError(403, 'CONNECTION_REJECTED', 'Request rejected by host connection policy.');
@@ -2015,6 +2106,8 @@ export function registerHostHttpApi(
             deps.hostContext,
             nodeReq,
             peer,
+            deps.logger,
+            deps.connectionContext,
           );
           if (connectionRejection) {
             writeNodeHttpJsonResponse(nodeRes, connectionRejection);
