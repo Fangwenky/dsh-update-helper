@@ -8,9 +8,11 @@ import { cleanup, render, screen } from '@testing-library/react';
 import React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import clientPluginDefault, {
+  PLUGINS_TAB_TITLE,
   SETTINGS_SECTION_TITLE,
   apply as applyClient,
   inject as clientInject,
+  dispatchOpenPreflightView,
 } from '../../src/client/index.js';
 import {
   API_BASE_PATH,
@@ -714,18 +716,39 @@ describe('Real DSH Runtime Compatibility Suite (Cordis v4 inject, webServer, too
     };
 
     const disposeClient = applyClient(clientCtx);
-    expect(slotRegistry).toHaveLength(2);
+    expect(slotRegistry).toHaveLength(4);
 
     const settingsEntry = slotRegistry.find((s) => s.slotName === 'settings.section');
     expect(settingsEntry?.options).toMatchObject({
       name: 'settings.section',
       id: DSH_SLOT_IDS.SETTINGS_SECTION_ID,
-      group: DSH_SLOT_IDS.SETTINGS_SECTION_GROUP,
-      order: 18,
-      registrant: DSH_SLOT_IDS.REGISTRANT,
+      order: 120,
     });
+    expect('group' in (settingsEntry?.options ?? {})).toBe(false);
     expect(typeof settingsEntry?.options.label).toBe('function');
-    expect((settingsEntry?.options.label as () => string)()).toBe(SETTINGS_SECTION_TITLE);
+    expect((settingsEntry?.options.label as () => string)()).toBe('DSH 更新助手');
+    expect(SETTINGS_SECTION_TITLE).toBe('DSH 更新助手');
+
+    const iconEntry = slotRegistry.find((s) => s.slotName === 'settings.section.icon');
+    expect(iconEntry?.options).toMatchObject({
+      name: 'settings.section.icon',
+      id: DSH_SLOT_IDS.SETTINGS_SECTION_ID,
+    });
+    const iconElement = iconEntry?.render(undefined) as React.ReactElement<Record<string, unknown>>;
+    expect(React.isValidElement(iconElement)).toBe(true);
+    expect(iconElement.type).toBe('svg');
+    expect(iconElement.props.stroke).toBe('currentColor');
+    expect(iconElement.props.fill).toBe('none');
+
+    const pluginsTabEntry = slotRegistry.find((s) => s.slotName === 'plugins.tab');
+    expect(pluginsTabEntry?.options).toMatchObject({
+      name: 'plugins.tab',
+      id: DSH_SLOT_IDS.PLUGINS_TAB_ID,
+      order: 5,
+    });
+    expect(typeof pluginsTabEntry?.options.label).toBe('function');
+    expect((pluginsTabEntry?.options.label as () => string)()).toBe('更新助手');
+    expect(PLUGINS_TAB_TITLE).toBe('更新助手');
 
     // Render SettingsPanel via registered slot render callback (stubbing fetch cleanly)
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
@@ -782,10 +805,434 @@ describe('Real DSH Runtime Compatibility Suite (Cordis v4 inject, webServer, too
 
     // Dispose client & host cleanly
     disposeClient();
-    expect(disposedSlots).toEqual(['settings.section', 'tool.call.toolview']);
+    expect(disposedSlots).toEqual([
+      'settings.section',
+      'settings.section.icon',
+      'plugins.tab',
+      'tool.call.toolview',
+    ]);
     expect(slotRegistry).toHaveLength(0);
 
     hostHandle.dispose();
     expect(disposedTools).toHaveLength(6);
   }, 30_000);
+});
+
+const STRICT_CORDIS_KNOWN_SERVICES = new Set([
+  'pluginManager',
+  'pluginInventory',
+  'connection',
+  'settings',
+  'navigation',
+  'router',
+  'webServer',
+  'webserver',
+  'tools',
+  'slots',
+  'loader',
+]);
+
+/**
+ * Replicates real DSH 0.3.0-rc.5 `@deepseek-ai/cordis` v4 strict Proxy behavior:
+ * - Direct property access `ctx[prop]` on any registered or well-known service NOT listed in
+ *   `injectedServices` synchronously throws `cannot get property "<prop>" without inject`.
+ * - `ctx.get(prop)` safely returns the registered service or `undefined` without throwing.
+ * - `ctx.inject(deps, cb)` creates a child strict Proxy with `deps` added to `injectedServices`.
+ */
+function createStrictCordisV4Context(options: {
+  readonly injectedServices: readonly string[];
+  readonly availableServices: Readonly<Record<string, unknown>>;
+}): {
+  readonly ctx: DshHostContextLike;
+  readonly triggerEffectsCleanup: () => void;
+} {
+  const injectedSet = new Set(options.injectedServices);
+  const effectCleanups: Array<() => void> = [];
+
+  const isGuardedServiceProp = (prop: string): boolean =>
+    STRICT_CORDIS_KNOWN_SERVICES.has(prop) ||
+    Object.prototype.hasOwnProperty.call(options.availableServices, prop) ||
+    prop.startsWith('remote:') ||
+    prop.startsWith('remote.');
+
+  const baseTarget: Record<string, unknown> = {
+    get(serviceName: string): unknown {
+      return Object.prototype.hasOwnProperty.call(options.availableServices, serviceName)
+        ? options.availableServices[serviceName]
+        : undefined;
+    },
+    inject(deps: readonly string[], callback: (childCtx: DshHostContextLike) => unknown): unknown {
+      const allReady = deps.every(
+        (dep) =>
+          Object.prototype.hasOwnProperty.call(options.availableServices, dep) &&
+          options.availableServices[dep] !== undefined,
+      );
+      if (!allReady) {
+        return () => undefined;
+      }
+      const child = createStrictCordisV4Context({
+        injectedServices: [...injectedSet, ...deps],
+        availableServices: options.availableServices,
+      });
+      const result = callback(child.ctx);
+      return () => {
+        child.triggerEffectsCleanup();
+        if (typeof result === 'function') {
+          (result as () => void)();
+        }
+      };
+    },
+    effect(callback: () => (() => void) | undefined): () => void {
+      const cleanupFn = callback();
+      if (typeof cleanupFn === 'function') {
+        effectCleanups.push(cleanupFn);
+      }
+      return () => {
+        if (typeof cleanupFn === 'function') {
+          cleanupFn();
+        }
+      };
+    },
+  };
+
+  const proxy = new Proxy(baseTarget, {
+    get(target, prop, receiver) {
+      if (typeof prop === 'string' && isGuardedServiceProp(prop)) {
+        if (!injectedSet.has(prop)) {
+          throw new Error(`cannot get property "${prop}" without inject`);
+        }
+        return options.availableServices[prop];
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  }) as unknown as DshHostContextLike;
+
+  return {
+    ctx: proxy,
+    triggerEffectsCleanup: () => {
+      while (effectCleanups.length > 0) {
+        const fn = effectCleanups.pop();
+        fn?.();
+      }
+    },
+  };
+}
+
+describe('Cordis v4 Strict Proxy Regression Suite (DSH 0.3.0-rc.5 parity)', () => {
+  it('1. Host runs end-to-end under strict Cordis v4 Proxy (inject = []) when pluginManager, pluginInventory, connection throw on direct access', async () => {
+    const { dshHomeDir, installDir, registryClient, communityCatalog } = createDshSandbox();
+    const registeredRoutes: DshWebServerPrefixRouteDefinition[] = [];
+    const registeredTools: DshDefineToolInput[] = [];
+    const disposedTools: string[] = [];
+    let routeDisposed = false;
+
+    const webServer = {
+      register(route: DshWebServerPrefixRouteDefinition): () => void {
+        registeredRoutes.push(route);
+        return () => {
+          routeDisposed = true;
+          const idx = registeredRoutes.indexOf(route);
+          if (idx !== -1) {
+            registeredRoutes.splice(idx, 1);
+          }
+        };
+      },
+    };
+
+    const toolsService = {
+      register(tool: unknown): () => void {
+        const typed = tool as DshDefineToolInput;
+        registeredTools.push(typed);
+        return () => disposedTools.push(typed.name);
+      },
+    };
+
+    const pluginManager = {
+      listBundles: vi.fn(async () => []),
+    };
+    const pluginInventory = {
+      listPlugins: vi.fn(async () => [
+        {
+          id: 'plugin-compatible',
+          packageName: 'plugin-compatible',
+          state: 'active' as const,
+        },
+      ]),
+    };
+    let activeConnection: DshConnectionLike | undefined = {
+      requestRejection: null,
+    };
+
+    const availableServices: Record<string, unknown> = {
+      webServer,
+      tools: toolsService,
+      pluginManager,
+      pluginInventory,
+      get connection() {
+        return activeConnection;
+      },
+    };
+
+    const { ctx: strictHostCtx } = createStrictCordisV4Context({
+      injectedServices: [...hostInject],
+      availableServices,
+    });
+
+    // Sanity check: direct uninjected access MUST throw identically to real DSH 0.3.0-rc.5
+    expect(() => strictHostCtx.pluginManager).toThrow(
+      'cannot get property "pluginManager" without inject',
+    );
+    expect(() => strictHostCtx.pluginInventory).toThrow(
+      'cannot get property "pluginInventory" without inject',
+    );
+    expect(() => strictHostCtx.connection).toThrow(
+      'cannot get property "connection" without inject',
+    );
+
+    const server = http.createServer((req, res) => {
+      const url = req.url ?? '/';
+      const matched = registeredRoutes.find(
+        (r) =>
+          r.kind === 'prefix' &&
+          (url === r.path || url.startsWith(`${r.path}/`) || url.startsWith(`${r.path}?`)),
+      );
+      if (!matched) {
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'NOT_FOUND' }));
+        return;
+      }
+      void matched.handler(req, res, { remoteAddress: req.socket.remoteAddress });
+    });
+    openServers.push(server);
+
+    await new Promise<void>((resolve) => {
+      server.listen(0, '127.0.0.1', () => resolve());
+    });
+    const { port } = server.address() as AddressInfo;
+
+    const services = createDefaultHostServices({
+      dshHomeDir,
+      hostContext: strictHostCtx,
+      preflightOptions: {
+        registryClient,
+        communityCatalog,
+        hostDetectorDeps: {
+          platform: process.platform,
+          execPath: process.execPath,
+          versions: { node: '22.15.0' },
+          hostDshVersion: '0.3.5',
+          installDir,
+          resolveDshPackageJsonPath: () => path.join(installDir, 'package.json'),
+          env: { DSH_HOME: dshHomeDir },
+        },
+      },
+    });
+
+    const handle = applyHost(strictHostCtx, {
+      services,
+      autoResumeDesktopPlan: false,
+      defineTool: (def) => def,
+    });
+
+    expect(registeredRoutes).toHaveLength(1);
+    expect(registeredTools).toHaveLength(6);
+
+    const statusRes = await sendLoopbackHttpRequest({
+      port,
+      method: 'GET',
+      path: '/dsh-update-helper/api/status?profile=web',
+      headers: {
+        origin: 'dsh-app://app',
+        'sec-fetch-site': 'cross-site',
+      },
+    });
+    expect(statusRes.status).toBe(200);
+    expect(pluginInventory.listPlugins).toHaveBeenCalled();
+
+    // Even when optional `connection` is absent (ctx.get('connection') === undefined),
+    // resolveHostConnection must NEVER fall through to direct hostContext['connection']!
+    activeConnection = undefined;
+    const statusWithoutConnectionRes = await sendLoopbackHttpRequest({
+      port,
+      method: 'GET',
+      path: '/dsh-update-helper/api/status?profile=web',
+      headers: {
+        host: 'app',
+        origin: 'dsh-app://app',
+        'sec-fetch-site': 'same-origin',
+      },
+    });
+    expect(statusWithoutConnectionRes.status).toBe(200);
+
+    const preflightRes = await sendLoopbackHttpRequest({
+      port,
+      method: 'POST',
+      path: '/dsh-update-helper/api/preflight',
+      headers: {
+        origin: `http://127.0.0.1:${port}`,
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ targetDshVersion: '0.4.0-alpha.1', profile: 'web' }),
+    });
+    expect(preflightRes.status).toBe(200);
+    const reportBody = preflightRes.json as {
+      counts: { total: number; blocking: number; coUpgradeAvailable: number };
+    };
+    expect(reportBody.counts.total).toBe(4);
+    expect(reportBody.counts.blocking).toBe(1);
+    expect(reportBody.counts.coUpgradeAvailable).toBe(1);
+
+    handle.dispose();
+    expect(routeDisposed).toBe(true);
+    expect(disposedTools).toHaveLength(6);
+  }, 30_000);
+
+  it('2. Client runs cleanly under strict Cordis v4 Proxy (inject = ["slots"]) when settings/navigation/router throw on direct access, registering all 4 slots including bottom-left "DSH 更新助手"', () => {
+    const slotRegistry: Array<{
+      readonly slotName: string;
+      readonly options: DshSlotRegistrationOptions;
+      readonly render: (props: unknown) => unknown;
+    }> = [];
+    const disposedSlots: string[] = [];
+    const openSectionSpy = vi.fn();
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    const slots = {
+      register(options: DshSlotRegistrationOptions, renderFn: (props: never) => unknown) {
+        const entry = {
+          slotName: options.name,
+          options,
+          render: renderFn as (props: unknown) => unknown,
+        };
+        slotRegistry.push(entry);
+        return () => {
+          disposedSlots.push(options.name);
+          const idx = slotRegistry.indexOf(entry);
+          if (idx !== -1) {
+            slotRegistry.splice(idx, 1);
+          }
+        };
+      },
+      inject(slotName: string, factoryOrObj: (() => unknown) | Readonly<Record<string, unknown>>) {
+        expect(typeof factoryOrObj).toBe('function');
+        const disposer = (factoryOrObj as () => unknown)();
+        expect(slotRegistry.some((entry) => entry.slotName === slotName)).toBe(true);
+        return disposer;
+      },
+    };
+
+    const { ctx: strictClientCtx } = createStrictCordisV4Context({
+      injectedServices: [...clientInject],
+      availableServices: {
+        slots,
+        settings: { openSection: openSectionSpy },
+        navigation: { openSettings: vi.fn() },
+        router: { push: vi.fn() },
+      },
+    });
+
+    // Sanity check: uninjected optional services MUST throw on direct property read
+    expect(() => (strictClientCtx as Record<string, unknown>).settings).toThrow(
+      'cannot get property "settings" without inject',
+    );
+    expect(() => (strictClientCtx as Record<string, unknown>).navigation).toThrow(
+      'cannot get property "navigation" without inject',
+    );
+    expect(() => (strictClientCtx as Record<string, unknown>).router).toThrow(
+      'cannot get property "router" without inject',
+    );
+
+    const disposeClient = applyClient(strictClientCtx);
+    expect(errorSpy).not.toHaveBeenCalled();
+    expect(slotRegistry).toHaveLength(4);
+
+    // 1. settings.section (order: 120, label: 'DSH 更新助手', no unknown group field)
+    const settingsEntry = slotRegistry.find((s) => s.slotName === 'settings.section');
+    expect(settingsEntry?.options).toMatchObject({
+      name: 'settings.section',
+      id: 'dsh-update-helper',
+      order: 120,
+    });
+    expect('group' in (settingsEntry?.options ?? {})).toBe(false);
+    expect((settingsEntry?.options.label as () => string)()).toBe('DSH 更新助手');
+
+    // 2. settings.section.icon (native SVG shield with currentColor & zero hardcoded colors)
+    const iconEntry = slotRegistry.find((s) => s.slotName === 'settings.section.icon');
+    expect(iconEntry?.options).toMatchObject({
+      name: 'settings.section.icon',
+      id: 'dsh-update-helper',
+    });
+    const iconEl = iconEntry?.render(undefined) as React.ReactElement<Record<string, unknown>>;
+    expect(React.isValidElement(iconEl)).toBe(true);
+    expect(iconEl.type).toBe('svg');
+    expect(iconEl.props.stroke).toBe('currentColor');
+    expect(iconEl.props.fill).toBe('none');
+    const { container: iconContainer, unmount: unmountIcon } = render(iconEl);
+    expect(iconContainer.innerHTML).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+    expect(iconContainer.innerHTML).not.toMatch(/\b(?:rgba?|hsla?)\s*\(/i);
+    unmountIcon();
+
+    // 3. plugins.tab (order: 5, label: '更新助手')
+    const pluginsTabEntry = slotRegistry.find((s) => s.slotName === 'plugins.tab');
+    expect(pluginsTabEntry?.options).toMatchObject({
+      name: 'plugins.tab',
+      id: 'dsh-update-helper',
+      order: 5,
+    });
+    expect((pluginsTabEntry?.options.label as () => string)()).toBe('更新助手');
+
+    // 4. tool.call.toolview (update_helper_preflight)
+    const toolviewEntry = slotRegistry.find((s) => s.slotName === 'tool.call.toolview');
+    expect(toolviewEntry?.options).toMatchObject({
+      name: 'tool.call.toolview',
+      key: MODEL_TOOL_NAMES.PREFLIGHT,
+    });
+
+    // Host settings opener resolved safely via ctx.get('settings') works end-to-end
+    dispatchOpenPreflightView();
+    expect(openSectionSpy).toHaveBeenCalledWith('dsh-update-helper');
+
+    // Render SettingsPanel (via settings.section) and PreflightToolCard (via tool.call.toolview)
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          ok: false,
+          error: { code: 'SERVICE_UNAVAILABLE', message: 'mocked' },
+        }),
+        { status: 503, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+    const settingsEl = settingsEntry?.render(undefined) as React.ReactElement;
+    expect(React.isValidElement(settingsEl)).toBe(true);
+    const { unmount: unmountSettings } = render(settingsEl);
+    unmountSettings();
+
+    const pluginsTabEl = pluginsTabEntry?.render(undefined) as React.ReactElement;
+    expect(React.isValidElement(pluginsTabEl)).toBe(true);
+    const { unmount: unmountPluginsTab } = render(pluginsTabEl);
+    unmountPluginsTab();
+    fetchSpy.mockRestore();
+
+    const toolCardEl = toolviewEntry?.render({
+      phase: 'preparing',
+      toolName: MODEL_TOOL_NAMES.PREFLIGHT,
+      callId: 'call-strict-proxy-01',
+      block: {},
+    }) as React.ReactElement;
+    expect(React.isValidElement(toolCardEl)).toBe(true);
+    const { unmount: unmountToolCard } = render(toolCardEl);
+    expect(screen.getByText('正在运行安全体检')).toBeTruthy();
+    unmountToolCard();
+
+    disposeClient();
+    expect(disposedSlots).toEqual([
+      'settings.section',
+      'settings.section.icon',
+      'plugins.tab',
+      'tool.call.toolview',
+    ]);
+    expect(slotRegistry).toHaveLength(0);
+    errorSpy.mockRestore();
+  });
 });
