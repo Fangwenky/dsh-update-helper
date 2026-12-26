@@ -1,0 +1,575 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import type { PreflightService } from '../../src/core/contracts.js';
+import { CommunityCatalogClient } from '../../src/engine/communityCatalog.js';
+import { PreflightEngine, createPreflightEngine } from '../../src/engine/preflightEngine.js';
+import { type FetchLike, RegistryClient } from '../../src/engine/registryClient.js';
+
+const tempDirs: string[] = [];
+
+function createTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function writeFile(base: string, rel: string, content: string): void {
+  const full = path.join(base, ...rel.split('/'));
+  fs.mkdirSync(path.dirname(full), { recursive: true });
+  fs.writeFileSync(full, content, 'utf8');
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+function buildFixtureDshHome(): string {
+  const dshHome = createTempDir('dsh-preflight-home-');
+  const profileDir = path.join(dshHome, 'profiles', 'web');
+
+  // Profile package.json with 5 plugins representing all 4 risk tiers + pinned state
+  writeFile(
+    profileDir,
+    'package.json',
+    JSON.stringify(
+      {
+        name: 'dsh-profile-web',
+        dependencies: {
+          'plugin-wildcard-broken': '1.0.0',
+          'plugin-co-upgrade': '1.0.0',
+          'plugin-pinned-co-upgrade': '1.0.0',
+          'plugin-undeclared': '1.0.0',
+          'plugin-compatible': '2.0.0',
+        },
+      },
+      null,
+      2,
+    ),
+  );
+
+  // Profile compatibility.json with an exemption that will expire on 0.4.0-alpha.1
+  writeFile(
+    profileDir,
+    'compatibility.json',
+    JSON.stringify({
+      exemptions: {
+        'plugin-wildcard-broken': { dshVersion: '0.3.0' },
+      },
+    }),
+  );
+
+  // Preferences pinning `plugin-pinned-co-upgrade`
+  writeFile(
+    dshHome,
+    'update-helper/preferences.json',
+    JSON.stringify({
+      pinnedPlugins: ['plugin-pinned-co-upgrade'],
+    }),
+  );
+
+  // 1. plugin-wildcard-broken: declares peer: "*" (bypasses official SemVer gate)
+  //    but uses ctx.on(..., true) + agentCarrier -> Tier 2 escalates to blocking!
+  writeFile(
+    profileDir,
+    'node_modules/plugin-wildcard-broken/package.json',
+    JSON.stringify({
+      name: 'plugin-wildcard-broken',
+      version: '1.0.0',
+      peerDependencies: { '@deepseek-ai/dsh': '*' },
+    }),
+  );
+  writeFile(
+    profileDir,
+    'node_modules/plugin-wildcard-broken/lib/index.js',
+    [
+      "import { agentCarrier } from '@deepseek-ai/dsh-agent';",
+      "export function apply(ctx) { ctx.on('ready', () => agentCarrier, true); }",
+    ].join('\n'),
+  );
+
+  // 2. plugin-co-upgrade: engines.dsh ^0.3.0 fails 0.4.0-alpha.1, registry has 2.0.0
+  writeFile(
+    profileDir,
+    'node_modules/plugin-co-upgrade/package.json',
+    JSON.stringify({
+      name: 'plugin-co-upgrade',
+      version: '1.0.0',
+      engines: { dsh: '^0.3.0' },
+    }),
+  );
+  writeFile(
+    profileDir,
+    'node_modules/plugin-co-upgrade/lib/index.js',
+    'export function apply() {}\n',
+  );
+
+  // 3. plugin-pinned-co-upgrade: engines.dsh ^0.3.0 fails 0.4.0-alpha.1, registry has 1.2.0, pinned!
+  writeFile(
+    profileDir,
+    'node_modules/plugin-pinned-co-upgrade/package.json',
+    JSON.stringify({
+      name: 'plugin-pinned-co-upgrade',
+      version: '1.0.0',
+      engines: { dsh: '^0.3.0' },
+    }),
+  );
+
+  // 4. plugin-undeclared: no engines.dsh, no DSH peers, clean code -> MUST be 'unknown', NEVER 'blocking'
+  writeFile(
+    profileDir,
+    'node_modules/plugin-undeclared/package.json',
+    JSON.stringify({
+      name: 'plugin-undeclared',
+      version: '1.0.0',
+    }),
+  );
+  writeFile(
+    profileDir,
+    'node_modules/plugin-undeclared/lib/index.js',
+    'export const hello = "world";\n',
+  );
+
+  // 5. plugin-compatible: wide engines.dsh + clean code -> 'compatible'
+  writeFile(
+    profileDir,
+    'node_modules/plugin-compatible/package.json',
+    JSON.stringify({
+      name: 'plugin-compatible',
+      version: '2.0.0',
+      engines: { dsh: '>=0.2.1-rc.2 <0.5.0-0' },
+    }),
+  );
+  writeFile(
+    profileDir,
+    'node_modules/plugin-compatible/lib/index.js',
+    "export function apply(ctx) { ctx.on('ready', () => {}, { prepend: true }); }\n",
+  );
+
+  return dshHome;
+}
+
+describe('PreflightEngine (PreflightService)', () => {
+  it('enforces all 4 risk verdict levels, pinned preservation, expiring exemptions, and explainIssue', async () => {
+    const dshHome = buildFixtureDshHome();
+
+    const registryFetch: FetchLike = async (url) => {
+      const href = String(url);
+      if (href.includes('@deepseek-ai%2Fdsh')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            name: '@deepseek-ai/dsh',
+            'dist-tags': { latest: '0.3.0', alpha: '0.4.0-alpha.1' },
+            versions: {
+              '0.3.0': { version: '0.3.0', engines: { node: '>=20.11.0' } },
+              '0.4.0-alpha.1': {
+                version: '0.4.0-alpha.1',
+                engines: { node: '^24.22.3 || >=26.13.1' },
+              },
+            },
+          }),
+        };
+      }
+      if (href.endsWith('/plugin-co-upgrade')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            versions: {
+              '1.0.0': { version: '1.0.0', engines: { dsh: '^0.3.0' } },
+              '2.0.0': { version: '2.0.0', engines: { dsh: '>=0.3.0 <0.5.0-0' } },
+            },
+          }),
+        };
+      }
+      if (href.endsWith('/plugin-pinned-co-upgrade')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            versions: {
+              '1.0.0': { version: '1.0.0', engines: { dsh: '^0.3.0' } },
+              '1.2.0': { version: '1.2.0', engines: { dsh: '>=0.3.0 <0.5.0-0' } },
+            },
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    };
+
+    const catalogClient = new CommunityCatalogClient({
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => [{ packageName: 'plugin-compatible', stars: 99 }],
+      }),
+    });
+
+    const fakeInstallDir = path.join(dshHome, 'npm-global', 'node_modules', '@deepseek-ai', 'dsh');
+    const engine: PreflightService & PreflightEngine = createPreflightEngine({
+      dshHomeDir: dshHome,
+      hostDetectorDeps: {
+        platform: process.platform,
+        execPath: process.execPath,
+        versions: { node: '24.22.3' },
+        hostDshVersion: '0.3.0',
+        installDir: fakeInstallDir,
+        resolveDshPackageJsonPath: () => path.join(fakeInstallDir, 'package.json'),
+      },
+      registryClient: new RegistryClient({ fetchImpl: registryFetch }),
+      communityCatalog: catalogClient,
+    });
+
+    const report = await engine.runPreflight({
+      targetDshVersion: '0.4.0-alpha.1',
+      profile: 'web',
+    });
+
+    expect(report.targetDshVersion).toBe('0.4.0-alpha.1');
+    expect(report.isDowngrade).toBe(false);
+    expect(report.hasHardHostBlocker).toBe(false);
+    expect(report.catalogDegraded).toBe(false);
+    expect(report.counts).toEqual({
+      total: 5,
+      blocking: 1,
+      coUpgradeAvailable: 2,
+      unknown: 1,
+      compatible: 1,
+      quarantined: 0,
+    });
+
+    // Verify risk verdicts & recommended actions
+    const byPkg = new Map(report.plugins.map((p) => [p.packageName, p]));
+
+    const wildcardBroken = byPkg.get('plugin-wildcard-broken');
+    expect(wildcardBroken?.risk).toBe('blocking');
+    expect(wildcardBroken?.recommendedAction).toBe('quarantine');
+    expect(
+      wildcardBroken?.staticHits.some((h) => h.ruleId === 'cordis-ctx-on-boolean-third-arg'),
+    ).toBe(true);
+    expect(wildcardBroken?.staticHits.some((h) => h.ruleId === 'dsh-agent-carrier-removed')).toBe(
+      true,
+    );
+
+    const coUpgrade = byPkg.get('plugin-co-upgrade');
+    expect(coUpgrade?.risk).toBe('co-upgrade-available');
+    expect(coUpgrade?.coUpgradeCandidate?.version).toBe('2.0.0');
+    expect(coUpgrade?.recommendedAction).toBe('co-upgrade');
+
+    const pinnedCoUpgrade = byPkg.get('plugin-pinned-co-upgrade');
+    expect(pinnedCoUpgrade?.risk).toBe('co-upgrade-available');
+    expect(pinnedCoUpgrade?.pinned).toBe(true);
+    expect(pinnedCoUpgrade?.coUpgradeCandidate?.version).toBe('1.2.0');
+    expect(pinnedCoUpgrade?.recommendedAction).toBe('skip-pinned');
+
+    const undeclared = byPkg.get('plugin-undeclared');
+    expect(undeclared?.risk).toBe('unknown');
+    expect(undeclared?.recommendedAction).toBe('keep');
+
+    const compatible = byPkg.get('plugin-compatible');
+    expect(compatible?.risk).toBe('compatible');
+    expect(compatible?.recommendedAction).toBe('keep');
+    expect(compatible?.communityMeta?.stars).toBe(99);
+    expect(compatible?.communityMeta?.dshPluginAppUrl).toBe(
+      'https://dshplugin.app/plugins/plugin-compatible',
+    );
+
+    // Expiring exemption warning must appear in hostGates
+    expect(report.hostGates.some((g) => g.code === 'EXEMPTIONS_WILL_EXPIRE')).toBe(true);
+
+    // explainIssue by ruleId
+    const ruleExplanation = await engine.explainIssue({
+      ruleId: 'cordis-ctx-on-boolean-third-arg',
+    });
+    expect(ruleExplanation.found).toBe(true);
+    expect(ruleExplanation.introducedInDsh).toBe('0.4.0-alpha.1');
+    expect(ruleExplanation.upgradeGuideUrl).toMatch(/^https:\/\//);
+
+    // explainPluginIssue by packageName (static hit)
+    const pluginExplanation = await engine.explainPluginIssue({
+      packageName: 'plugin-wildcard-broken',
+    });
+    expect(pluginExplanation.found).toBe(true);
+    expect(pluginExplanation.ruleId).toBeDefined();
+    expect(pluginExplanation.summary).toContain('lib/index.js');
+
+    // explainIssue for pinned co-upgrade plugin
+    const pinnedExplanation = await engine.explainIssue({
+      packageName: 'plugin-pinned-co-upgrade',
+    });
+    expect(pinnedExplanation.found).toBe(true);
+    expect(pinnedExplanation.remediation).toContain('pinned');
+
+    // explainIssue for missing plugin
+    const missing = await engine.explainIssue({ packageName: 'does-not-exist' });
+    expect(missing.found).toBe(false);
+
+    // getLatestReleaseInfo & getStatus
+    const latest = await engine.getLatestReleaseInfo({ channel: 'alpha' });
+    expect(latest.version).toBe('0.4.0-alpha.1');
+    expect(latest.breakingChangesCount).toBeGreaterThan(0);
+
+    const status = await engine.getStatus({ targetDshVersion: '0.4.0-alpha.1', profile: 'web' });
+    expect(status.target.targetVersion).toBe('0.4.0-alpha.1');
+    expect(status.target.isUpToDate).toBe(false);
+  });
+
+  it('supports offline mode with graceful degradation and detects downgrades', async () => {
+    const dshHome = buildFixtureDshHome();
+    const fakeInstallDir = path.join(dshHome, 'npm-global', 'node_modules', '@deepseek-ai', 'dsh');
+
+    const engine = new PreflightEngine({
+      dshHomeDir: dshHome,
+      hostDetectorDeps: {
+        platform: process.platform,
+        execPath: process.execPath,
+        versions: { node: '20.11.0' },
+        hostDshVersion: '0.4.0-alpha.1',
+        installDir: fakeInstallDir,
+        resolveDshPackageJsonPath: () => path.join(fakeInstallDir, 'package.json'),
+      },
+      registryClient: new RegistryClient({
+        fetchImpl: async () => {
+          throw new Error('Network unreachable');
+        },
+      }),
+      communityCatalog: new CommunityCatalogClient({
+        fetchImpl: async () => {
+          throw new Error('Network unreachable');
+        },
+      }),
+    });
+
+    const report = await engine.runPreflight({
+      targetDshVersion: '0.3.0',
+      profile: 'web',
+      offline: true,
+    });
+
+    expect(report.isDowngrade).toBe(true);
+    expect(report.catalogDegraded).toBe(true);
+    expect(report.plugins.length).toBe(5);
+  });
+
+  it('surfaces hard host blockers (NODE_VERSION_TOO_LOW and CORE_PACKAGE_SHADOWED) through PreflightEngine', async () => {
+    const dshHome = createTempDir('dsh-preflight-blocker-');
+    const profileDir = path.join(dshHome, 'profiles', 'web');
+    const fakeInstallDir = path.join(dshHome, 'npm-global', 'node_modules', '@deepseek-ai', 'dsh');
+
+    writeFile(
+      profileDir,
+      'package.json',
+      JSON.stringify({
+        name: 'dsh-profile-web',
+        dependencies: { 'shadowing-plugin': '1.0.0' },
+      }),
+    );
+    writeFile(
+      profileDir,
+      'node_modules/shadowing-plugin/package.json',
+      JSON.stringify({
+        name: 'shadowing-plugin',
+        version: '1.0.0',
+        engines: { dsh: '>=0.2.1-rc.2 <0.5.0-0' },
+        dependencies: { '@deepseek-ai/dsh-storage-domain': '^0.3.0' },
+      }),
+    );
+
+    const engine = new PreflightEngine({
+      dshHomeDir: dshHome,
+      hostDetectorDeps: {
+        platform: process.platform,
+        execPath: process.execPath,
+        versions: { node: '22.14.0' },
+        hostDshVersion: '0.3.0',
+        installDir: fakeInstallDir,
+        resolveDshPackageJsonPath: () => path.join(fakeInstallDir, 'package.json'),
+      },
+      registryClient: new RegistryClient({
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            name: '@deepseek-ai/dsh',
+            'dist-tags': { alpha: '0.4.0-alpha.1' },
+            versions: {
+              '0.4.0-alpha.1': {
+                version: '0.4.0-alpha.1',
+                engines: { node: '^24.22.3 || >=26.13.1' },
+              },
+            },
+          }),
+        }),
+      }),
+      communityCatalog: new CommunityCatalogClient({
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => [] }),
+      }),
+    });
+
+    const report = await engine.runPreflight({
+      targetDshVersion: '0.4.0-alpha.1',
+      profile: 'web',
+    });
+
+    expect(report.hasHardHostBlocker).toBe(true);
+    expect(report.hostGates.some((g) => g.code === 'NODE_VERSION_TOO_LOW')).toBe(true);
+    expect(report.hostGates.some((g) => g.code === 'CORE_PACKAGE_SHADOWED')).toBe(true);
+    expect(report.plugins[0]?.risk).toBe('blocking');
+    expect(report.plugins[0]?.warnings.shadowsCorePackages).toEqual([
+      '@deepseek-ai/dsh-storage-domain',
+    ]);
+  });
+
+  it('[P1-11, P1-12, P1-13, P2-6] enforces offline Node floor, profile/manifest shadowing, getStatus metadata, and non-mutating explainIssue', async () => {
+    const dshHome = createTempDir('dsh-preflight-r2-');
+    const profileDir = path.join(dshHome, 'profiles', 'web');
+    const fakeInstallDir = path.join(dshHome, 'npm-global', 'node_modules', '@deepseek-ai', 'dsh');
+
+    // Profile directly installs @deepseek-ai/dsh-storage-domain in node_modules (#13385)
+    writeFile(
+      profileDir,
+      'package.json',
+      JSON.stringify({
+        name: 'dsh-profile-web',
+        dependencies: {
+          'disabled-by-id-plugin': '1.0.0',
+          'manifest-only-shadow': '1.0.0',
+        },
+      }),
+    );
+    writeFile(
+      profileDir,
+      'cordis.patch.yml',
+      [
+        '- insert:',
+        '    - id: custom-disabled-id',
+        '      name: disabled-by-id-plugin',
+        '      disabled: true',
+      ].join('\n'),
+    );
+    writeFile(
+      profileDir,
+      'node_modules/disabled-by-id-plugin/package.json',
+      JSON.stringify({
+        name: 'disabled-by-id-plugin',
+        version: '1.0.0',
+        engines: { dsh: '>=0.2.1-rc.2 <0.5.0-0' },
+      }),
+    );
+    writeFile(
+      profileDir,
+      'node_modules/@deepseek-ai/dsh-storage-domain/package.json',
+      JSON.stringify({ name: '@deepseek-ai/dsh-storage-domain', version: '0.3.0' }),
+    );
+
+    const engine = new PreflightEngine({
+      dshHomeDir: dshHome,
+      hostDetectorDeps: {
+        platform: process.platform,
+        env: { PATH: '' },
+        execPath: process.execPath,
+        versions: { node: '18.20.4' },
+        hostDshVersion: '0.3.0',
+        installDir: fakeInstallDir,
+        resolveDshPackageJsonPath: () => path.join(fakeInstallDir, 'package.json'),
+      },
+      registryClient: new RegistryClient({
+        fetchImpl: async () => {
+          throw new Error('offline');
+        },
+      }),
+      communityCatalog: new CommunityCatalogClient({
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => [] }),
+      }),
+    });
+
+    // getStatus must report offlineDegraded: true when registry fails even if catalog succeeds
+    const status = await engine.getStatus({ targetDshVersion: '0.4.0-alpha.1', profile: 'web' });
+    expect(status.target.offlineDegraded).toBe(true);
+    expect(status.report.hasHardHostBlocker).toBe(true);
+    expect(status.report.hostGates.some((g) => g.code === 'NODE_VERSION_TOO_LOW')).toBe(true);
+    expect(status.report.hostGates.some((g) => g.code === 'CORE_PACKAGE_SHADOWED')).toBe(true);
+
+    // disabled-by-id-plugin must be detected as disabled
+    const disabledPlugin = status.report.plugins.find(
+      (p) => p.packageName === 'disabled-by-id-plugin',
+    );
+    expect(disabledPlugin?.enabled).toBe(false);
+
+    // explainIssue with invalid targetDshVersion returns found: false without throwing
+    const badVer = await engine.explainIssue({
+      packageName: 'disabled-by-id-plugin',
+      targetDshVersion: 'not-a-semver',
+    });
+    expect(badVer.found).toBe(false);
+
+    // Fallback manifest shadowing when installPath is absent
+    const manifestOnlyEngine = new PreflightEngine({
+      dshHomeDir: dshHome,
+      hostDetectorDeps: {
+        platform: process.platform,
+        execPath: process.execPath,
+        versions: { node: '24.22.3' },
+        hostDshVersion: '0.3.0',
+        installDir: fakeInstallDir,
+        resolveDshPackageJsonPath: () => path.join(fakeInstallDir, 'package.json'),
+      },
+      registryClient: new RegistryClient({
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            'dist-tags': { alpha: '0.4.0-alpha.1' },
+            time: { '0.4.0-alpha.1': '2026-12-20T00:00:00.000Z' },
+            versions: {
+              '0.4.0-alpha.1': { version: '0.4.0-alpha.1', engines: { node: '>=20.11.0' } },
+            },
+          }),
+        }),
+      }),
+      communityCatalog: new CommunityCatalogClient({
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => [] }),
+      }),
+      discoverPlugins: async () => [
+        {
+          id: 'virtual-shadow',
+          packageName: 'virtual-shadow',
+          displayName: 'virtual-shadow',
+          source: 'npm',
+          currentVersion: '1.0.0',
+          enabled: true,
+          pinned: false,
+          quarantined: false,
+          fiberState: 'active',
+          manifest: {
+            name: 'virtual-shadow',
+            version: '1.0.0',
+            engines: { dsh: '>=0.2.1-rc.2 <0.5.0-0' },
+            dependencies: { '@deepseek-ai/dsh-storage-domain': '^0.3.0' },
+          },
+        },
+      ],
+    });
+
+    const onlineStatus = await manifestOnlyEngine.getStatus({
+      targetDshVersion: '0.4.0-alpha.1',
+      profile: 'web',
+    });
+    expect(onlineStatus.target.publishedAt).toBe('2026-12-20T00:00:00.000Z');
+    expect(onlineStatus.target.releaseNotesUrl).toBe(
+      'https://github.com/deepseek-ai/deepseek-harness/releases/tag/v0.4.0-alpha.1',
+    );
+    expect(onlineStatus.report.plugins[0]?.risk).toBe('blocking');
+    expect(onlineStatus.report.plugins[0]?.warnings.shadowsCorePackages).toEqual([
+      '@deepseek-ai/dsh-storage-domain',
+    ]);
+  });
+});
