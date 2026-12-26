@@ -19,6 +19,7 @@ export {
   buildUpgradeTargetInfo,
   createHostHttpRoutes,
   createHostRuntimeState,
+  DEFAULT_BODY_READ_TIMEOUT_MS,
   dispatchHostHttpRequest,
   type HostHttpApiDependencies,
   type HostRuntimeState,

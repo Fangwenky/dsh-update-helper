@@ -1,3 +1,4 @@
+import React from 'react';
 import { DSH_SLOT_IDS, type DshHostContextLike, type DshSlotsLike } from '../core/contracts.js';
 import {
   DU_NAVIGATE_EVENT,
@@ -10,6 +11,7 @@ import {
   isAbortLikeError,
   isValidExecutionState,
   registerHostSettingsOpener,
+  resolveDefaultApiBasePath,
   toSafeHttpsUrl,
 } from './api.js';
 import { DashboardView } from './components/DashboardView.js';
@@ -22,9 +24,7 @@ import { DU_STYLES, DU_STYLE_ATTRIBUTE, mountDuStyles, useDuStyles } from './sty
 
 export const SETTINGS_SECTION_TITLE = '更新与插件管理' as const;
 
-export const inject = {
-  optional: ['slots'],
-} as const;
+export const inject = ['slots'] as const;
 
 interface HostNavigationLike {
   readonly settings?: {
@@ -77,8 +77,7 @@ export function apply(ctx: DshHostContextLike): () => void {
   const disposables: unknown[] = [];
   let disposed = false;
   let slotsRegistered = false;
-
-  const cleanupHostOpener = registerHostSettingsOpener(resolveHostSettingsOpener(ctx));
+  let cleanupHostOpener: () => void = () => undefined;
 
   const rollbackDisposables = (): void => {
     const handles = disposables.splice(0, disposables.length);
@@ -93,24 +92,54 @@ export function apply(ctx: DshHostContextLike): () => void {
     }
     slotsRegistered = true;
 
-    let settingsHandle: unknown;
     try {
-      settingsHandle = slots.inject('settings.section', {
-        id: DSH_SLOT_IDS.SETTINGS_SECTION_ID,
-        group: DSH_SLOT_IDS.SETTINGS_SECTION_GROUP,
-        order: DSH_SLOT_IDS.SETTINGS_SECTION_ORDER,
-        registrant: DSH_SLOT_IDS.REGISTRANT,
-        title: SETTINGS_SECTION_TITLE,
-        component: SettingsPanel,
-      });
-      disposables.push(settingsHandle);
+      if (typeof slots.register === 'function') {
+        const registerSlot = slots.register.bind(slots);
 
-      const toolHandle = slots.inject('tool.call.toolview', {
-        key: DSH_SLOT_IDS.TOOLVIEW_KEY,
-        registrant: DSH_SLOT_IDS.REGISTRANT,
-        component: PreflightToolCard,
-      });
-      disposables.push(toolHandle);
+        const settingsHandle = slots.inject('settings.section', () =>
+          registerSlot(
+            {
+              name: 'settings.section',
+              id: DSH_SLOT_IDS.SETTINGS_SECTION_ID,
+              group: DSH_SLOT_IDS.SETTINGS_SECTION_GROUP,
+              order: DSH_SLOT_IDS.SETTINGS_SECTION_ORDER,
+              label: () => SETTINGS_SECTION_TITLE,
+              registrant: DSH_SLOT_IDS.REGISTRANT,
+            },
+            () => React.createElement(SettingsPanel),
+          ),
+        );
+        disposables.push(settingsHandle);
+
+        const toolHandle = slots.inject('tool.call.toolview', () =>
+          registerSlot(
+            {
+              name: 'tool.call.toolview',
+              key: DSH_SLOT_IDS.TOOLVIEW_KEY,
+              registrant: DSH_SLOT_IDS.REGISTRANT,
+            },
+            PreflightToolCard,
+          ),
+        );
+        disposables.push(toolHandle);
+      } else {
+        const settingsHandle = slots.inject('settings.section', {
+          id: DSH_SLOT_IDS.SETTINGS_SECTION_ID,
+          group: DSH_SLOT_IDS.SETTINGS_SECTION_GROUP,
+          order: DSH_SLOT_IDS.SETTINGS_SECTION_ORDER,
+          registrant: DSH_SLOT_IDS.REGISTRANT,
+          title: SETTINGS_SECTION_TITLE,
+          component: SettingsPanel,
+        });
+        disposables.push(settingsHandle);
+
+        const toolHandle = slots.inject('tool.call.toolview', {
+          key: DSH_SLOT_IDS.TOOLVIEW_KEY,
+          registrant: DSH_SLOT_IDS.REGISTRANT,
+          component: PreflightToolCard,
+        });
+        disposables.push(toolHandle);
+      }
     } catch (error) {
       slotsRegistered = false;
       rollbackDisposables();
@@ -119,20 +148,32 @@ export function apply(ctx: DshHostContextLike): () => void {
     }
   };
 
-  if (ctx.slots) {
-    registerSlots(ctx.slots);
-  } else if (typeof ctx.inject === 'function') {
-    const injectHandle = ctx.inject(['slots'], (injectedCtx) => {
-      if (disposed) {
-        return;
+  try {
+    cleanupHostOpener = registerHostSettingsOpener(resolveHostSettingsOpener(ctx));
+
+    if (ctx.slots) {
+      registerSlots(ctx.slots);
+    } else if (typeof ctx.inject === 'function') {
+      const injectHandle = ctx.inject(['slots'], (injectedCtx) => {
+        if (disposed) {
+          return;
+        }
+        if (injectedCtx.slots) {
+          try {
+            registerSlots(injectedCtx.slots);
+          } catch (err) {
+            console.error('[dsh-update-helper] client apply failed:', err);
+          }
+        }
+      });
+      if (injectHandle !== undefined) {
+        disposables.push(injectHandle);
       }
-      if (injectedCtx.slots) {
-        registerSlots(injectedCtx.slots);
-      }
-    });
-    if (injectHandle !== undefined) {
-      disposables.push(injectHandle);
     }
+  } catch (err) {
+    console.error('[dsh-update-helper] client apply failed:', err);
+    rollbackDisposables();
+    cleanupHostOpener();
   }
 
   return () => {
@@ -166,6 +207,7 @@ export {
   isValidExecutionState,
   mountDuStyles,
   registerHostSettingsOpener,
+  resolveDefaultApiBasePath,
   toSafeHttpsUrl,
   useDuStyles,
 };

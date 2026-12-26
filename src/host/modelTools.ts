@@ -1,8 +1,15 @@
+import { createRequire } from 'node:module';
+import path from 'node:path';
 import {
   DSH_SLOT_IDS,
+  type DshDefineToolFn,
+  type DshDefineToolInput,
   type DshDisposable,
   type DshLoggerLike,
   type DshModelToolDefinition,
+  type DshToolExecutionContextLike,
+  type DshToolOutputDefinition,
+  type DshToolParameterDefinition,
   type DshToolsServiceLike,
   MODEL_TOOL_NAMES,
   type PreflightService,
@@ -48,6 +55,7 @@ export interface ModelToolsDependencies {
   readonly state?: HostRuntimeState;
   readonly logger?: DshLoggerLike;
   readonly approvalHook?: ToolApprovalHook;
+  readonly defineTool?: DshDefineToolFn;
 }
 
 export interface PreflightToolCardPayload {
@@ -191,13 +199,24 @@ function parseOptionalNote(value: unknown): string | undefined {
   return value;
 }
 
+function isApprovalResultGranted(value: unknown): boolean {
+  if (value === true) {
+    return true;
+  }
+  if (value && typeof value === 'object') {
+    const obj = value as { readonly approved?: unknown; readonly confirmed?: unknown };
+    return obj.approved === true || obj.confirmed === true;
+  }
+  return false;
+}
+
 /**
  * Resolves explicit user approval strictly from the host tool execution context or host approval
  * hook — NEVER trusting AI-supplied tool arguments alone.
- * Explicit `context.approved === false` always takes precedence; hook errors fail closed.
+ * Explicit `context.approved === false` always takes precedence; host confirmation/hook errors fail closed.
  */
 async function checkExplicitApproval(
-  context: { readonly approved?: boolean; readonly [key: string]: unknown } | undefined,
+  context: DshToolExecutionContextLike | undefined,
   approvalHook: ToolApprovalHook | undefined,
   request: ToolApprovalRequest,
   logger?: DshLoggerLike,
@@ -208,6 +227,28 @@ async function checkExplicitApproval(
   if (context?.approved === true) {
     return true;
   }
+
+  const hostConfirmFn =
+    typeof context?.requestApproval === 'function'
+      ? context.requestApproval.bind(context)
+      : typeof context?.confirm === 'function'
+        ? context.confirm.bind(context)
+        : typeof context?.askApproval === 'function'
+          ? context.askApproval.bind(context)
+          : null;
+
+  if (hostConfirmFn) {
+    try {
+      return isApprovalResultGranted(await hostConfirmFn(request));
+    } catch (error) {
+      logger?.warn(
+        '[dsh-update-helper/modelTools] Host execution approval callback threw; failing closed:',
+        error instanceof Error ? error.message : String(error),
+      );
+      return false;
+    }
+  }
+
   if (approvalHook) {
     try {
       return (await approvalHook(request)) === true;
@@ -220,6 +261,66 @@ async function checkExplicitApproval(
     }
   }
   return false;
+}
+
+const DEFAULT_JSON_TOOL_OUTPUT: DshToolOutputDefinition = {
+  schema: { type: 'json' },
+  render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+};
+
+function buildParametersFromInputSchema(
+  inputSchema: Readonly<Record<string, unknown>>,
+): Readonly<Record<string, DshToolParameterDefinition>> {
+  const properties = inputSchema.properties;
+  if (!properties || typeof properties !== 'object' || Array.isArray(properties)) {
+    return {};
+  }
+  const requiredSet = new Set<string>(
+    Array.isArray(inputSchema.required)
+      ? inputSchema.required.filter((item): item is string => typeof item === 'string')
+      : [],
+  );
+
+  const parameters: Record<string, DshToolParameterDefinition> = {};
+  for (const [key, rawProp] of Object.entries(properties as Record<string, unknown>)) {
+    if (!rawProp || typeof rawProp !== 'object' || Array.isArray(rawProp)) {
+      continue;
+    }
+    const prop = rawProp as Record<string, unknown>;
+    const type = typeof prop.type === 'string' ? prop.type : 'string';
+    const description = typeof prop.description === 'string' ? prop.description : undefined;
+    const enumValues = Array.isArray(prop.enum)
+      ? prop.enum.filter((item): item is string => typeof item === 'string')
+      : undefined;
+
+    parameters[key] = {
+      type,
+      ...(requiredSet.has(key) ? { required: true } : {}),
+      ...(description !== undefined ? { description } : {}),
+      ...(enumValues && enumValues.length > 0 ? { enum: enumValues } : {}),
+    };
+  }
+  return parameters;
+}
+
+function withDshToolMetadata(
+  spec: Omit<DshModelToolDefinition, 'parameters' | 'output'>,
+): DshModelToolDefinition {
+  return {
+    ...spec,
+    parameters: buildParametersFromInputSchema(spec.inputSchema),
+    output: DEFAULT_JSON_TOOL_OUTPUT,
+  };
+}
+
+function toDefineToolInput(tool: DshModelToolDefinition): DshDefineToolInput {
+  return {
+    name: tool.name,
+    description: tool.description,
+    parameters: tool.parameters,
+    output: tool.output,
+    execute: tool.execute,
+  };
 }
 
 /**
@@ -459,7 +560,7 @@ function buildRollbackDiff(
 export function createModelTools(deps: ModelToolsDependencies): readonly DshModelToolDefinition[] {
   const state = deps.state ?? createHostRuntimeState();
 
-  const statusTool: DshModelToolDefinition = {
+  const statusTool: DshModelToolDefinition = withDshToolMetadata({
     name: MODEL_TOOL_NAMES.STATUS,
     description:
       'Inspect current DeepSeek Harness distribution/version, plugin health summary, quarantined plugins, and recent snapshots (read-only).',
@@ -573,9 +674,9 @@ export function createModelTools(deps: ModelToolsDependencies): readonly DshMode
         };
       },
     ),
-  };
+  });
 
-  const preflightTool: DshModelToolDefinition = {
+  const preflightTool: DshModelToolDefinition = withDshToolMetadata({
     name: MODEL_TOOL_NAMES.PREFLIGHT,
     description:
       'Run a read-only upgrade compatibility preflight check against a target DeepSeek Harness version and return a compact structured summary card.',
@@ -632,9 +733,9 @@ export function createModelTools(deps: ModelToolsDependencies): readonly DshMode
         return buildPreflightToolPayload(report);
       },
     ),
-  };
+  });
 
-  const explainIssueTool: DshModelToolDefinition = {
+  const explainIssueTool: DshModelToolDefinition = withDshToolMetadata({
     name: MODEL_TOOL_NAMES.EXPLAIN_ISSUE,
     description:
       'Explain why a specific plugin or breaking-change rule is flagged as incompatible, including source line hits and recommended remediation (read-only).',
@@ -756,9 +857,9 @@ export function createModelTools(deps: ModelToolsDependencies): readonly DshMode
         };
       },
     ),
-  };
+  });
 
-  const snapshotTool: DshModelToolDefinition = {
+  const snapshotTool: DshModelToolDefinition = withDshToolMetadata({
     name: MODEL_TOOL_NAMES.SNAPSHOT,
     description:
       'Create a zero-secret manual control-plane snapshot before making changes. Requires explicit user approval.',
@@ -832,9 +933,9 @@ export function createModelTools(deps: ModelToolsDependencies): readonly DshMode
         };
       },
     ),
-  };
+  });
 
-  const applyPlanTool: DshModelToolDefinition = {
+  const applyPlanTool: DshModelToolDefinition = withDshToolMetadata({
     name: MODEL_TOOL_NAMES.APPLY_PLAN,
     description:
       'Execute a previously generated dry-run UpgradePlan. Strictly requires a valid planId from preflight and explicit user approval.',
@@ -948,9 +1049,9 @@ export function createModelTools(deps: ModelToolsDependencies): readonly DshMode
         };
       },
     ),
-  };
+  });
 
-  const rollbackTool: DshModelToolDefinition = {
+  const rollbackTool: DshModelToolDefinition = withDshToolMetadata({
     name: MODEL_TOOL_NAMES.ROLLBACK,
     description:
       'Roll back DSH control-plane files and optionally host binary to a saved snapshot. Displays current vs target version diff and requires explicit user approval.',
@@ -1089,7 +1190,7 @@ export function createModelTools(deps: ModelToolsDependencies): readonly DshMode
         };
       },
     ),
-  };
+  });
 
   return [statusTool, preflightTool, explainIssueTool, snapshotTool, applyPlanTool, rollbackTool];
 }
@@ -1118,44 +1219,144 @@ function disposeAll(disposables: unknown[]): void {
   }
 }
 
+type DefineToolResolution =
+  | { readonly kind: 'sync'; readonly defineTool: DshDefineToolFn }
+  | { readonly kind: 'esm-async' }
+  | { readonly kind: 'absent' };
+
+const DSH_TOOLS_PACKAGE = '@deepseek-ai/dsh-tools';
+
+function tryResolveDshDefineToolSync(): DefineToolResolution {
+  const requireCandidates = [createRequire(import.meta.url)];
+  try {
+    requireCandidates.push(createRequire(path.join(process.cwd(), 'package.json')));
+  } catch {
+    // Ignore invalid cwd fallback.
+  }
+
+  for (const req of requireCandidates) {
+    let resolvedPath: string;
+    try {
+      resolvedPath = req.resolve(DSH_TOOLS_PACKAGE);
+    } catch {
+      continue;
+    }
+
+    try {
+      const loaded = req(resolvedPath) as { readonly defineTool?: unknown } | null;
+      if (typeof loaded?.defineTool === 'function') {
+        return { kind: 'sync', defineTool: loaded.defineTool as DshDefineToolFn };
+      }
+      return { kind: 'absent' };
+    } catch (error) {
+      const code = (error as { readonly code?: unknown } | null)?.code;
+      if (code === 'ERR_REQUIRE_ESM') {
+        return { kind: 'esm-async' };
+      }
+      return { kind: 'absent' };
+    }
+  }
+
+  return { kind: 'absent' };
+}
+
 /**
  * Registers all 6 `update_helper_*` Model Tools on a DSH tools service and returns a teardown handle.
- * Rolls back already-registered tools if any tool registration throws.
+ * - For real DSH `ctx.tools.register`, wraps tools with `@deepseek-ai/dsh-tools`'s `defineTool(...)`
+ *   when installed (optional soft dependency, zero error when absent) and otherwise registers
+ *   structurally `defineTool`-compatible definitions with `parameters`, `output.render`, and `execute`.
+ * - Preserves synchronous `registerTool` / `addTool` registration and rolls back already-registered
+ *   tools if any registration throws.
  */
 export function registerModelTools(
   toolsService: DshToolsServiceLike,
   deps: ModelToolsDependencies,
 ): () => void {
-  const registerFn =
-    typeof toolsService.registerTool === 'function'
+  const useRegister =
+    typeof toolsService.register === 'function' && typeof toolsService.registerTool !== 'function';
+  const registerFn: ((tool: unknown) => unknown) | null = useRegister
+    ? (toolsService.register?.bind(toolsService) ?? null)
+    : typeof toolsService.registerTool === 'function'
       ? toolsService.registerTool.bind(toolsService)
       : typeof toolsService.register === 'function'
         ? toolsService.register.bind(toolsService)
-        : null;
+        : typeof toolsService.addTool === 'function'
+          ? toolsService.addTool.bind(toolsService)
+          : null;
 
   if (!registerFn) {
     deps.logger?.warn(
-      '[dsh-update-helper/modelTools] Tools service exposes neither registerTool nor register.',
+      '[dsh-update-helper/modelTools] Tools service exposes none of register, registerTool, or addTool.',
     );
     return () => undefined;
   }
 
   const tools = createModelTools(deps);
   const disposables: unknown[] = [];
+  let disposed = false;
 
-  try {
-    for (const tool of tools) {
-      const handle: unknown = registerFn(tool);
-      if (handle !== undefined && handle !== null) {
-        disposables.push(handle as DshDisposable);
+  const registerAllWithWrapper = (defineToolFn?: DshDefineToolFn): void => {
+    try {
+      for (const tool of tools) {
+        if (disposed) {
+          disposeAll(disposables);
+          return;
+        }
+        const payload = defineToolFn ? defineToolFn(toDefineToolInput(tool)) : tool;
+        const handle: unknown = registerFn(payload);
+        if (handle !== undefined && handle !== null) {
+          if (disposed) {
+            invokeDisposable(handle);
+          } else {
+            disposables.push(handle as DshDisposable);
+          }
+        }
+      }
+    } catch (error) {
+      disposeAll(disposables);
+      throw error;
+    }
+  };
+
+  if (useRegister) {
+    if (deps.defineTool) {
+      registerAllWithWrapper(deps.defineTool);
+    } else {
+      const resolution = tryResolveDshDefineToolSync();
+      if (resolution.kind === 'sync') {
+        registerAllWithWrapper(resolution.defineTool);
+      } else if (resolution.kind === 'esm-async') {
+        void (async () => {
+          let dynamicDefineTool: DshDefineToolFn | undefined;
+          try {
+            const specifier: string = DSH_TOOLS_PACKAGE;
+            const mod = (await import(specifier)) as { readonly defineTool?: unknown } | null;
+            if (typeof mod?.defineTool === 'function') {
+              dynamicDefineTool = mod.defineTool as DshDefineToolFn;
+            }
+          } catch {
+            // Optional dependency absent or failed to load; fall back to plain defineTool-compatible shape.
+          }
+          if (disposed) {
+            return;
+          }
+          try {
+            registerAllWithWrapper(dynamicDefineTool);
+          } catch (error) {
+            deps.logger?.error(
+              '[dsh-update-helper/modelTools] Failed to register model tools asynchronously:',
+              error instanceof Error ? error.message : String(error),
+            );
+          }
+        })();
+      } else {
+        registerAllWithWrapper();
       }
     }
-  } catch (error) {
-    disposeAll(disposables);
-    throw error;
+  } else {
+    registerAllWithWrapper(deps.defineTool);
   }
 
-  let disposed = false;
   return () => {
     if (disposed) {
       return;

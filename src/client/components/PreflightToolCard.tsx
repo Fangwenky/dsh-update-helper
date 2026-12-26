@@ -15,8 +15,27 @@ export interface PreflightToolCardOpenOptions {
   readonly profile?: string;
 }
 
+export interface ToolCallBlockLike {
+  readonly result?: unknown;
+  readonly output?: unknown;
+  readonly content?: unknown;
+  readonly data?: unknown;
+  readonly error?: unknown;
+  readonly status?: string;
+  readonly [key: string]: unknown;
+}
+
 export interface PreflightToolCardProps {
+  /** Real DSH `ToolCallOwnerProps` lifecycle phase. */
+  readonly phase?: 'preparing' | 'start' | 'result' | string;
+  /** Real DSH `ToolCallOwnerProps` block envelope carrying `result` / `output` / `content`. */
+  readonly block?: ToolCallBlockLike;
+  /** Real DSH `ToolCallOwnerProps` tool name. */
+  readonly toolName?: string;
+  /** Real DSH `ToolCallOwnerProps` call identifier. */
+  readonly callId?: string;
   readonly report?: PreflightReport;
+  readonly payload?: unknown;
   readonly result?: unknown;
   readonly output?: unknown;
   readonly data?: unknown;
@@ -404,16 +423,31 @@ function normalizeCompactPayload(payload: Record<string, unknown>): NormalizedCa
   };
 }
 
-function tryExtractModel(candidate: unknown): NormalizedCardModel | null {
-  if (candidate === null || candidate === undefined) {
+function tryExtractModel(candidate: unknown, depth = 0): NormalizedCardModel | null {
+  if (candidate === null || candidate === undefined || depth > 6) {
     return null;
   }
   if (typeof candidate === 'string') {
     try {
-      return tryExtractModel(JSON.parse(candidate));
+      return tryExtractModel(JSON.parse(candidate), depth + 1);
     } catch {
       return null;
     }
+  }
+  if (Array.isArray(candidate)) {
+    for (const item of candidate) {
+      if (isRecord(item) && typeof item.text === 'string') {
+        const nestedFromText = tryExtractModel(item.text, depth + 1);
+        if (nestedFromText) {
+          return nestedFromText;
+        }
+      }
+      const nested = tryExtractModel(item, depth + 1);
+      if (nested) {
+        return nested;
+      }
+    }
+    return null;
   }
   if (isFullPreflightReport(candidate)) {
     return normalizeFullReport(candidate);
@@ -422,20 +456,16 @@ function tryExtractModel(candidate: unknown): NormalizedCardModel | null {
     return normalizeCompactPayload(candidate);
   }
   if (isRecord(candidate)) {
-    if ('report' in candidate) {
-      const nested = tryExtractModel(candidate.report);
-      if (nested) {
-        return nested;
+    for (const key of ['report', 'payload', 'result', 'output', 'data', 'content'] as const) {
+      if (key in candidate && candidate[key] !== undefined) {
+        const nested = tryExtractModel(candidate[key], depth + 1);
+        if (nested) {
+          return nested;
+        }
       }
     }
-    if ('data' in candidate) {
-      const nested = tryExtractModel(candidate.data);
-      if (nested) {
-        return nested;
-      }
-    }
-    if ('content' in candidate && typeof candidate.content === 'string') {
-      const nested = tryExtractModel(candidate.content);
+    if (typeof candidate.text === 'string') {
+      const nested = tryExtractModel(candidate.text, depth + 1);
       if (nested) {
         return nested;
       }
@@ -444,9 +474,19 @@ function tryExtractModel(candidate: unknown): NormalizedCardModel | null {
   return null;
 }
 
-function extractFallbackErrorMessage(candidates: readonly unknown[]): string | null {
+function extractFallbackErrorMessage(candidates: readonly unknown[], depth = 0): string | null {
+  if (depth > 6) {
+    return null;
+  }
   for (const candidate of candidates) {
     if (candidate === null || candidate === undefined) {
+      continue;
+    }
+    if (Array.isArray(candidate)) {
+      const nested = extractFallbackErrorMessage(candidate, depth + 1);
+      if (nested) {
+        return nested;
+      }
       continue;
     }
     if (typeof candidate === 'string') {
@@ -454,10 +494,10 @@ function extractFallbackErrorMessage(candidates: readonly unknown[]): string | n
       if (trimmed.length === 0) {
         continue;
       }
-      if (trimmed.startsWith('{')) {
+      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
         try {
           const parsed = JSON.parse(trimmed);
-          const nested = extractFallbackErrorMessage([parsed]);
+          const nested = extractFallbackErrorMessage([parsed], depth + 1);
           if (nested) {
             return nested;
           }
@@ -478,8 +518,14 @@ function extractFallbackErrorMessage(candidates: readonly unknown[]): string | n
       if (typeof candidate.message === 'string' && candidate.message.trim().length > 0) {
         return candidate.message;
       }
+      if (typeof candidate.text === 'string') {
+        const nested = extractFallbackErrorMessage([candidate.text], depth + 1);
+        if (nested) {
+          return nested;
+        }
+      }
       if ('error' in candidate) {
-        const nested = extractFallbackErrorMessage([candidate.error]);
+        const nested = extractFallbackErrorMessage([candidate.error], depth + 1);
         if (nested) {
           return nested;
         }
@@ -519,27 +565,50 @@ export function PreflightToolCard(props: PreflightToolCardProps): React.ReactEle
   const model = React.useMemo(() => {
     return (
       tryExtractModel(props.report) ??
+      tryExtractModel(props.payload) ??
       tryExtractModel(props.result) ??
       tryExtractModel(props.output) ??
       tryExtractModel(props.data) ??
+      tryExtractModel(props.block?.result) ??
+      tryExtractModel(props.block?.output) ??
+      tryExtractModel(props.block?.content) ??
+      tryExtractModel(props.block?.data) ??
+      tryExtractModel(props.block) ??
       tryExtractModel(props.toolCall?.result) ??
       tryExtractModel(props.toolCall?.output)
     );
-  }, [props.report, props.result, props.output, props.data, props.toolCall]);
-
-  const effectiveStatus = props.status ?? props.state ?? props.toolCall?.status;
-  const fallbackMessage = extractFallbackErrorMessage([
-    props.error,
-    props.toolCall?.error,
+  }, [
+    props.report,
+    props.payload,
     props.result,
     props.output,
     props.data,
+    props.block,
+    props.toolCall,
+  ]);
+
+  const effectiveStatus =
+    props.status ?? props.state ?? props.block?.status ?? props.toolCall?.status;
+  const displayToolName = props.toolName || props.toolCall?.name || MODEL_TOOL_NAMES.PREFLIGHT;
+  const fallbackMessage = extractFallbackErrorMessage([
+    props.error,
+    props.block?.error,
+    props.toolCall?.error,
+    props.payload,
+    props.result,
+    props.output,
+    props.data,
+    props.block?.result,
+    props.block?.output,
+    props.block?.content,
     props.toolCall?.result,
     props.toolCall?.output,
   ]);
 
   if (!model) {
     if (
+      props.phase === 'preparing' ||
+      props.phase === 'start' ||
       effectiveStatus === 'running' ||
       effectiveStatus === 'pending' ||
       effectiveStatus === 'loading'
@@ -548,7 +617,7 @@ export function PreflightToolCard(props: PreflightToolCardProps): React.ReactEle
         <div className="du-root du-toolview">
           <div className="du-tool-row">
             <span>正在运行安全体检</span>
-            <code className="du-code">{MODEL_TOOL_NAMES.PREFLIGHT}</code>
+            <code className="du-code">{displayToolName}</code>
           </div>
         </div>
       );

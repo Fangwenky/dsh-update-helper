@@ -1,4 +1,5 @@
 import type {
+  DshDefineToolFn,
   DshDisposable,
   DshEventOptions,
   DshHostContextLike,
@@ -16,9 +17,12 @@ import { type ToolApprovalHook, registerModelTools } from './modelTools.js';
 
 export const name = 'dsh-update-helper' as const;
 
-export const inject = {
-  optional: ['webserver', 'tools', 'pluginManager', 'pluginInventory', 'loader'] as const,
-} as const;
+/**
+ * Cordis v4 `inject` MUST be an array of required service names (never `{ optional: [...] }`).
+ * Keeping `inject = []` ensures immediate activation on Desktop / Web / Headless / SDK profiles
+ * without stalling on "Waiting for dependencies". Optional services are bound via `ctx.inject(...)`.
+ */
+export const inject = [] as const;
 
 export interface DshUpdateHelperServices {
   readonly preflight: PreflightService;
@@ -30,7 +34,9 @@ export interface DshUpdateHelperPluginConfig {
   readonly autoResumeDesktopPlan?: boolean;
   readonly resumeCheckDelayMs?: number;
   readonly allowedOrigins?: readonly string[];
+  readonly trustedHosts?: readonly string[];
   readonly approvalHook?: ToolApprovalHook;
+  readonly defineTool?: DshDefineToolFn;
   readonly onDesktopPlanResumed?: (state: UpgradeExecutionState | null) => void;
 }
 
@@ -59,7 +65,7 @@ function invokeDisposable(disposable: unknown): void {
 /**
  * Probes a host service across DSH v0.2.x / v0.3.x / v0.4.x naming conventions:
  * direct property (`ctx[key]`), colon-prefixed (`ctx["remote:" + key]`),
- * and dot-prefixed (`ctx["remote." + key]`).
+ * dot-prefixed (`ctx["remote." + key]`), and Cordis v4 `ctx.get(key)`.
  */
 export function probeHostService<T>(
   ctx: DshHostContextLike | undefined,
@@ -75,7 +81,26 @@ export function probeHostService<T>(
       return value as T;
     }
   }
+  if (typeof ctx.get === 'function') {
+    for (const key of candidates) {
+      try {
+        const value = ctx.get(key);
+        if (value !== undefined && value !== null) {
+          return value as T;
+        }
+      } catch {
+        // Ignore dynamic service lookup errors for absent services.
+      }
+    }
+  }
   return undefined;
+}
+
+function probeWebServer(ctx: DshHostContextLike | undefined): DshWebServerLike | undefined {
+  return (
+    probeHostService<DshWebServerLike>(ctx, 'webServer') ??
+    probeHostService<DshWebServerLike>(ctx, 'webserver')
+  );
 }
 
 /**
@@ -117,6 +142,9 @@ export function apply(
   let disposed = false;
   let httpApiDispose: (() => void) | null = null;
   let modelToolsDispose: (() => void) | null = null;
+  let mountedWebServer: DshWebServerLike | null = null;
+  let mountedToolsService: DshToolsServiceLike | null = null;
+  let legacyLowerWebInjectHandle: unknown = null;
 
   const trackDisposable = (handle: unknown): void => {
     if (handle === undefined || handle === null) {
@@ -152,8 +180,12 @@ export function apply(
       teardown();
     };
 
-    if (scopedCtx && typeof scopedCtx.on === 'function' && scopedCtx !== ctx) {
-      offScoped = scopedCtx.on('dispose', wrapped, DEFAULT_EVENT_OPTIONS);
+    if (scopedCtx && scopedCtx !== ctx) {
+      if (typeof scopedCtx.effect === 'function') {
+        offScoped = scopedCtx.effect(() => wrapped);
+      } else if (typeof scopedCtx.on === 'function') {
+        offScoped = scopedCtx.on('dispose', wrapped, DEFAULT_EVENT_OPTIONS);
+      }
     }
     return wrapped;
   };
@@ -162,23 +194,44 @@ export function apply(
     webserver: DshWebServerLike | undefined,
     scopedCtx?: DshHostContextLike,
   ): (() => void) | undefined => {
-    if (!webserver || disposed || httpApiDispose) {
+    if (!webserver || disposed || httpApiDispose || mountedWebServer === webserver) {
       return undefined;
     }
-    const teardown = registerHostHttpApi(webserver, {
-      preflight,
-      tx,
-      state: runtimeState,
-      logger,
-      allowedOrigins: config.allowedOrigins,
-    });
+    mountedWebServer = webserver;
+    let teardown: () => void;
+    try {
+      teardown = registerHostHttpApi(webserver, {
+        preflight,
+        tx,
+        state: runtimeState,
+        logger,
+        allowedOrigins: config.allowedOrigins,
+        trustedHosts: config.trustedHosts,
+        hostContext: scopedCtx ?? ctx,
+      });
+    } catch (error) {
+      mountedWebServer = null;
+      throw error;
+    }
     const release = attachScopedDispose(scopedCtx, () => {
       if (httpApiDispose === release) {
         httpApiDispose = null;
       }
+      if (mountedWebServer === webserver) {
+        mountedWebServer = null;
+      }
       teardown();
     });
     httpApiDispose = release;
+    if (legacyLowerWebInjectHandle !== null && legacyLowerWebInjectHandle !== undefined) {
+      const staleHandle = legacyLowerWebInjectHandle;
+      legacyLowerWebInjectHandle = null;
+      try {
+        invokeDisposable(staleHandle);
+      } catch {
+        // Ignore fallback inject cleanup error.
+      }
+    }
     return release;
   };
 
@@ -186,19 +239,30 @@ export function apply(
     tools: DshToolsServiceLike | undefined,
     scopedCtx?: DshHostContextLike,
   ): (() => void) | undefined => {
-    if (!tools || disposed || modelToolsDispose) {
+    if (!tools || disposed || modelToolsDispose || mountedToolsService === tools) {
       return undefined;
     }
-    const teardown = registerModelTools(tools, {
-      preflight,
-      tx,
-      state: runtimeState,
-      logger,
-      approvalHook: config.approvalHook,
-    });
+    mountedToolsService = tools;
+    let teardown: () => void;
+    try {
+      teardown = registerModelTools(tools, {
+        preflight,
+        tx,
+        state: runtimeState,
+        logger,
+        approvalHook: config.approvalHook,
+        defineTool: config.defineTool,
+      });
+    } catch (error) {
+      mountedToolsService = null;
+      throw error;
+    }
     const release = attachScopedDispose(scopedCtx, () => {
       if (modelToolsDispose === release) {
         modelToolsDispose = null;
+      }
+      if (mountedToolsService === tools) {
+        mountedToolsService = null;
       }
       teardown();
     });
@@ -212,24 +276,34 @@ export function apply(
     );
   }
 
-  // Soft-inject webserver (with fallback probing for remote:webserver / remote.webserver).
+  // Primary live path: Cordis v4 `ctx.inject(['webServer'], ...)` (camelCase S).
   if (typeof ctx.inject === 'function') {
-    const injectWebHandle = ctx.inject(['webserver'], (scopedCtx) => {
-      const server =
-        probeHostService<DshWebServerLike>(scopedCtx, 'webserver') ??
-        probeHostService<DshWebServerLike>(ctx, 'webserver');
+    const injectWebHandle = ctx.inject(['webServer'], (scopedCtx) => {
+      const server = probeWebServer(scopedCtx) ?? probeWebServer(ctx);
       return mountWebserver(server, scopedCtx);
     });
     trackDisposable(injectWebHandle);
   }
+  // Direct / remote fallback probing (`webServer`, `webserver`, `remote:*`, `remote.*`, `ctx.get`).
   if (!httpApiDispose) {
-    const directOrRemoteWebserver = probeHostService<DshWebServerLike>(ctx, 'webserver');
+    const directOrRemoteWebserver = probeWebServer(ctx);
     if (directOrRemoteWebserver) {
       trackDisposable(mountWebserver(directOrRemoteWebserver));
     }
   }
+  // Legacy lowercase `ctx.inject(['webserver'], ...)` fallback for older stubs/mocks.
+  if (!httpApiDispose && typeof ctx.inject === 'function') {
+    const lowerHandle = ctx.inject(['webserver'], (scopedCtx) => {
+      const server = probeWebServer(scopedCtx) ?? probeWebServer(ctx);
+      return mountWebserver(server, scopedCtx);
+    });
+    if (!httpApiDispose) {
+      legacyLowerWebInjectHandle = lowerHandle;
+    }
+    trackDisposable(lowerHandle);
+  }
 
-  // Soft-inject model tools service (with fallback probing for remote:tools / remote.tools).
+  // Soft-inject model tools service (with fallback probing for remote:tools / remote.tools / ctx.get).
   if (typeof ctx.inject === 'function') {
     const injectToolsHandle = ctx.inject(['tools'], (scopedCtx) => {
       const toolsService =

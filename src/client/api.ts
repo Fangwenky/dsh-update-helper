@@ -57,6 +57,7 @@ export interface UpdateHelperApiClient {
 export interface CreateApiClientOptions {
   readonly fetchImpl?: typeof fetch;
   readonly basePath?: string;
+  readonly baseUrl?: string;
 }
 
 export class UpdateHelperApiError extends Error {
@@ -111,11 +112,67 @@ function normalizeError(error: unknown, fallbackStatus = 0): UpdateHelperApiErro
   return new UpdateHelperApiError('UNKNOWN_ERROR', String(error), fallbackStatus);
 }
 
-function resolveRoute(route: string, basePath?: string): string {
-  if (!basePath || basePath === API_BASE_PATH) {
+const SUPPORTED_BASE_URI_PROTOCOLS = new Set(['http:', 'https:', 'dsh-app:', 'app:']);
+
+/**
+ * Resolves the default API base path against `document.baseURI` for subpath-hosted DSH Web
+ * and custom-protocol Electron (`dsh-app://`, `app://`) deployments, while falling back cleanly
+ * to `/dsh-update-helper/api` for `about:blank`, non-hierarchical URIs, missing DOM, or
+ * root-mounted same-origin pages.
+ */
+export function resolveDefaultApiBasePath(baseUri?: string, locationOrigin?: string): string {
+  const rawBaseUri =
+    baseUri ??
+    (typeof document !== 'undefined' && typeof document.baseURI === 'string'
+      ? document.baseURI
+      : '');
+  if (!rawBaseUri || rawBaseUri.trim().length === 0) {
+    return API_BASE_PATH;
+  }
+
+  let baseParsed: URL;
+  try {
+    baseParsed = new URL(rawBaseUri);
+  } catch {
+    return API_BASE_PATH;
+  }
+
+  const protocol = baseParsed.protocol.toLowerCase();
+  if (!SUPPORTED_BASE_URI_PROTOCOLS.has(protocol) || !baseParsed.host) {
+    return API_BASE_PATH;
+  }
+
+  let resolved: URL;
+  try {
+    resolved = new URL('dsh-update-helper/api', baseParsed);
+  } catch {
+    return API_BASE_PATH;
+  }
+
+  const effectiveLocationOrigin =
+    locationOrigin ??
+    (typeof window !== 'undefined' && typeof window.location?.origin === 'string'
+      ? window.location.origin
+      : undefined);
+
+  if (
+    (protocol === 'http:' || protocol === 'https:') &&
+    resolved.pathname === API_BASE_PATH &&
+    effectiveLocationOrigin !== undefined &&
+    resolved.origin.toLowerCase() === effectiveLocationOrigin.toLowerCase()
+  ) {
+    return API_BASE_PATH;
+  }
+
+  return resolved.toString().replace(/\/+$/, '');
+}
+
+function resolveRoute(route: string, explicitBase?: string): string {
+  const effectiveBase = explicitBase ?? resolveDefaultApiBasePath();
+  if (!effectiveBase || effectiveBase === API_BASE_PATH) {
     return route;
   }
-  const trimmedBase = basePath.replace(/\/+$/, '');
+  const trimmedBase = effectiveBase.replace(/\/+$/, '');
   const suffix = route.startsWith(API_BASE_PATH) ? route.slice(API_BASE_PATH.length) : route;
   return `${trimmedBase}${suffix}`;
 }
@@ -173,7 +230,7 @@ function unwrapSnapshotsPayload(payload: unknown): readonly SnapshotManifest[] {
 
 export function createApiClient(options: CreateApiClientOptions = {}): UpdateHelperApiClient {
   const explicitFetch = options.fetchImpl;
-  const basePath = options.basePath;
+  const basePath = options.baseUrl ?? options.basePath;
 
   async function requestJson<T>(
     method: 'GET' | 'POST',

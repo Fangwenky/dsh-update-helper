@@ -1,13 +1,19 @@
 import semver from 'semver';
 import {
+  API_BASE_PATH,
   API_ROUTES,
   type ApiErrorResponse,
   type ApplyPlanInput,
   type CreatePlanInput,
+  type DshConnectionLike,
+  type DshConnectionRejectionLike,
   type DshDisposable,
+  type DshHostContextLike,
   type DshHttpRequestLike,
   type DshHttpResponseLike,
   type DshLoggerLike,
+  type DshNodeHttpRequestLike,
+  type DshNodeHttpResponseLike,
   type DshWebRouteDefinition,
   type DshWebServerLike,
   type PreflightOptions,
@@ -57,11 +63,14 @@ const NOT_FOUND_ERROR_CODES = new Set([
   'PLUGIN_NOT_FOUND',
 ]);
 const FORBIDDEN_ORIGIN_PROTOCOLS = new Set(['file:', 'javascript:', 'data:', 'blob:', 'about:']);
+const ELECTRON_APP_PROTOCOLS = new Set(['dsh-app:', 'app:']);
+const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 const CUSTOM_ORIGIN_PROTOCOL_RE = /^[a-z][a-z0-9+.-]*:$/;
 
 export const MAX_BODY_BYTES = 256 * 1024;
 export const MAX_JSON_DEPTH = 16;
 export const MAX_JSON_NODES = 2_000;
+export const DEFAULT_BODY_READ_TIMEOUT_MS = 15_000;
 
 const MAX_NOTE_LENGTH = 500;
 const MAX_REASON_LENGTH = 500;
@@ -157,6 +166,9 @@ export interface HostHttpApiDependencies {
   readonly state?: HostRuntimeState;
   readonly logger?: DshLoggerLike;
   readonly allowedOrigins?: readonly string[];
+  readonly trustedHosts?: readonly string[];
+  readonly hostContext?: DshHostContextLike;
+  readonly bodyReadTimeoutMs?: number;
 }
 
 /**
@@ -414,6 +426,11 @@ function parseRefererOrigin(
   };
 }
 
+function isBuiltInElectronOrigin(rawValue: string): boolean {
+  const lower = rawValue.trim().toLowerCase();
+  return lower.startsWith('dsh-app://') || lower.startsWith('app://');
+}
+
 function matchesHostHeader(parsed: ParsedOrigin, hostHeader: string | undefined): boolean {
   if (!parsed.isHttp || !hostHeader) {
     return false;
@@ -422,14 +439,67 @@ function matchesHostHeader(parsed: ParsedOrigin, hostHeader: string | undefined)
   return expectedHost !== null && expectedHost === parsed.host;
 }
 
+function matchesLoopbackHost(parsed: ParsedOrigin, hostHeader: string | undefined): boolean {
+  if (!parsed.isHttp || !hostHeader) {
+    return false;
+  }
+  const expectedHost = normalizeHostForProtocol(hostHeader, parsed.protocol);
+  if (!expectedHost) {
+    return false;
+  }
+  try {
+    const originUrl = new URL(parsed.origin);
+    const hostUrl = new URL(`${parsed.protocol}//${expectedHost}`);
+    const originName = originUrl.hostname.toLowerCase();
+    const hostName = hostUrl.hostname.toLowerCase();
+    if (!LOOPBACK_HOSTNAMES.has(originName) || !LOOPBACK_HOSTNAMES.has(hostName)) {
+      return false;
+    }
+    return originUrl.port === hostUrl.port;
+  } catch {
+    return false;
+  }
+}
+
+function normalizeTrustedHosts(trustedHosts?: readonly string[]): ReadonlySet<string> {
+  const normalized = new Set<string>();
+  if (!trustedHosts) {
+    return normalized;
+  }
+  for (const raw of trustedHosts) {
+    const trimmed = raw.trim().toLowerCase();
+    if (trimmed.length === 0 || CONTROL_CHARS_RE.test(trimmed) || /[\s/@?#\\]/.test(trimmed)) {
+      continue;
+    }
+    normalized.add(trimmed);
+  }
+  return normalized;
+}
+
+function matchesTrustedHosts(parsed: ParsedOrigin, trustedHosts: ReadonlySet<string>): boolean {
+  if (!parsed.isHttp || trustedHosts.size === 0) {
+    return false;
+  }
+  if (trustedHosts.has(parsed.host)) {
+    return true;
+  }
+  try {
+    const hostname = new URL(parsed.origin).hostname.toLowerCase();
+    return trustedHosts.has(hostname);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Enforces strict same-origin & anti-CSRF checks on every Host HTTP API request.
- * Evaluates explicit `allowedOrigins` (including Electron custom protocols) before falling back
- * to strict `Sec-Fetch-Site` + `Host` same-origin matching.
+ * Evaluates explicit `allowedOrigins` and Electron `dsh-app://` / `app://` origins before falling
+ * back to strict `Sec-Fetch-Site` + `Host` / loopback / `trustedHosts` matching.
  */
 export function assertSameOriginRequest(
   req: DshHttpRequestLike,
   allowedOrigins?: readonly string[],
+  options?: { readonly trustedHosts?: readonly string[] },
 ): void {
   const normalizedAllowed = new Set<string>();
   if (allowedOrigins) {
@@ -441,6 +511,7 @@ export function assertSameOriginRequest(
     }
   }
   const hasAllowedOrigins = normalizedAllowed.size > 0;
+  const normalizedTrustedHosts = normalizeTrustedHosts(options?.trustedHosts);
 
   const method = (req.method || 'GET').toUpperCase();
   const isStateChanging = method !== 'GET' && method !== 'HEAD';
@@ -470,7 +541,7 @@ export function assertSameOriginRequest(
 
   if (originHeader !== undefined) {
     const parsedOrigin = parseOriginHeader(originHeader, {
-      allowCustomProtocol: hasAllowedOrigins,
+      allowCustomProtocol: hasAllowedOrigins || isBuiltInElectronOrigin(originHeader),
     });
     if (!parsedOrigin) {
       throw new HttpApiError(
@@ -479,10 +550,17 @@ export function assertSameOriginRequest(
         'Request Origin header is invalid or forbidden.',
       );
     }
-    if (normalizedAllowed.has(parsedOrigin.origin)) {
+    if (
+      normalizedAllowed.has(parsedOrigin.origin) ||
+      ELECTRON_APP_PROTOCOLS.has(parsedOrigin.protocol)
+    ) {
       matchedExplicitAllowedOrigin = true;
       verifiedOriginOrReferer = true;
-    } else if (matchesHostHeader(parsedOrigin, hostHeader)) {
+    } else if (
+      matchesHostHeader(parsedOrigin, hostHeader) ||
+      matchesLoopbackHost(parsedOrigin, hostHeader) ||
+      matchesTrustedHosts(parsedOrigin, normalizedTrustedHosts)
+    ) {
       verifiedOriginOrReferer = true;
     } else {
       throw new HttpApiError(
@@ -493,7 +571,7 @@ export function assertSameOriginRequest(
     }
   } else if (refererHeader !== undefined) {
     const parsedReferer = parseRefererOrigin(refererHeader, {
-      allowCustomProtocol: hasAllowedOrigins,
+      allowCustomProtocol: hasAllowedOrigins || isBuiltInElectronOrigin(refererHeader),
     });
     if (!parsedReferer) {
       throw new HttpApiError(
@@ -502,10 +580,17 @@ export function assertSameOriginRequest(
         'Request Referer header is invalid or forbidden.',
       );
     }
-    if (normalizedAllowed.has(parsedReferer.origin)) {
+    if (
+      normalizedAllowed.has(parsedReferer.origin) ||
+      ELECTRON_APP_PROTOCOLS.has(parsedReferer.protocol)
+    ) {
       matchedExplicitAllowedOrigin = true;
       verifiedOriginOrReferer = true;
-    } else if (matchesHostHeader(parsedReferer, hostHeader)) {
+    } else if (
+      matchesHostHeader(parsedReferer, hostHeader) ||
+      matchesLoopbackHost(parsedReferer, hostHeader) ||
+      matchesTrustedHosts(parsedReferer, normalizedTrustedHosts)
+    ) {
       verifiedOriginOrReferer = true;
     } else {
       throw new HttpApiError(
@@ -681,7 +766,7 @@ function parseBodyObject(body: unknown, allowEmpty = false): Record<string, unkn
     try {
       parsed = JSON.parse(decoded) as unknown;
     } catch {
-      throw new HttpApiError(400, 'INVALID_REQUEST', 'Request body is not valid JSON.');
+      throw new HttpApiError(400, 'INVALID_JSON', 'Request body is not valid JSON.');
     }
   } else if (typeof parsed === 'string') {
     if (Buffer.byteLength(parsed, 'utf8') > MAX_BODY_BYTES) {
@@ -694,7 +779,7 @@ function parseBodyObject(body: unknown, allowEmpty = false): Record<string, unkn
     try {
       parsed = JSON.parse(parsed) as unknown;
     } catch {
-      throw new HttpApiError(400, 'INVALID_REQUEST', 'Request body is not valid JSON.');
+      throw new HttpApiError(400, 'INVALID_JSON', 'Request body is not valid JSON.');
     }
   }
 
@@ -1063,7 +1148,7 @@ function wrapRouteHandler(
 ): (req: DshHttpRequestLike) => Promise<DshHttpResponseLike> {
   return async (req: DshHttpRequestLike): Promise<DshHttpResponseLike> => {
     try {
-      assertSameOriginRequest(req, deps.allowedOrigins);
+      assertSameOriginRequest(req, deps.allowedOrigins, { trustedHosts: deps.trustedHosts });
       assertValidContentLength(req);
       return await handler(req);
     } catch (error) {
@@ -1534,29 +1619,377 @@ function disposeAll(disposables: unknown[]): void {
   }
 }
 
+function resolveHostConnection(
+  hostContext: DshHostContextLike | undefined,
+): DshConnectionLike | null {
+  if (!hostContext || typeof hostContext !== 'object') {
+    return null;
+  }
+  if (typeof hostContext.get === 'function') {
+    try {
+      const fromGet = hostContext.get('connection');
+      if (fromGet && typeof fromGet === 'object') {
+        return fromGet as DshConnectionLike;
+      }
+    } catch {
+      // Ignore hostContext.get lookup errors for optional service.
+    }
+  }
+  for (const key of ['connection', 'remote:connection', 'remote.connection'] as const) {
+    const candidate = hostContext[key];
+    if (candidate && typeof candidate === 'object') {
+      return candidate as DshConnectionLike;
+    }
+  }
+  return null;
+}
+
+async function evaluateConnectionRejection(
+  hostContext: DshHostContextLike | undefined,
+  nodeReq: DshNodeHttpRequestLike,
+  peer: unknown,
+): Promise<DshHttpResponseLike | null> {
+  const connection = resolveHostConnection(hostContext);
+  if (
+    !connection ||
+    connection.requestRejection === undefined ||
+    connection.requestRejection === null
+  ) {
+    return null;
+  }
+
+  let rejection: unknown = connection.requestRejection;
+  if (typeof rejection === 'function') {
+    rejection = await (
+      rejection as (req: DshNodeHttpRequestLike, peer?: unknown) => unknown | Promise<unknown>
+    )(nodeReq, peer);
+  }
+
+  if (rejection === null || rejection === undefined || rejection === false) {
+    return null;
+  }
+
+  if (typeof rejection === 'string') {
+    return jsonError(
+      403,
+      'CONNECTION_REJECTED',
+      sanitizeErrorMessage(rejection) || 'Request rejected by host connection policy.',
+    );
+  }
+
+  if (typeof rejection === 'object') {
+    const detail = rejection as DshConnectionRejectionLike;
+    const rawStatus =
+      typeof detail.status === 'number'
+        ? detail.status
+        : typeof detail.statusCode === 'number'
+          ? detail.statusCode
+          : 403;
+    const status =
+      Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus <= 599 ? rawStatus : 403;
+    const code =
+      typeof detail.code === 'string' && detail.code.trim().length > 0
+        ? detail.code.trim()
+        : 'CONNECTION_REJECTED';
+    const rawMsg =
+      typeof detail.message === 'string' && detail.message.trim().length > 0
+        ? detail.message
+        : typeof detail.reason === 'string' && detail.reason.trim().length > 0
+          ? detail.reason
+          : 'Request rejected by host connection policy.';
+    return jsonError(status, code, sanitizeErrorMessage(rawMsg));
+  }
+
+  return jsonError(403, 'CONNECTION_REJECTED', 'Request rejected by host connection policy.');
+}
+
+function parseQueryRecord(rawSearch: string): Record<string, string | string[]> {
+  const query: Record<string, string | string[]> = {};
+  if (!rawSearch) {
+    return query;
+  }
+  const params = new URLSearchParams(rawSearch);
+  for (const [key, value] of params.entries()) {
+    const existing = query[key];
+    if (existing === undefined) {
+      query[key] = value;
+    } else if (Array.isArray(existing)) {
+      existing.push(value);
+    } else {
+      query[key] = [existing, value];
+    }
+  }
+  return query;
+}
+
+function normalizeIncomingPathname(rawUrl: string | undefined): {
+  readonly path: string;
+  readonly url: string;
+  readonly query: Record<string, string | string[]>;
+} {
+  const safeRaw = typeof rawUrl === 'string' && rawUrl.length > 0 ? rawUrl : '/';
+  let pathnamePart: string;
+  let searchPart = '';
+
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(safeRaw)) {
+    try {
+      const parsed = new URL(safeRaw);
+      pathnamePart = parsed.pathname || '/';
+      searchPart = parsed.search.startsWith('?') ? parsed.search.slice(1) : parsed.search;
+    } catch {
+      const qIdx = safeRaw.indexOf('?');
+      pathnamePart = qIdx === -1 ? safeRaw : safeRaw.slice(0, qIdx);
+      searchPart = qIdx === -1 ? '' : safeRaw.slice(qIdx + 1);
+    }
+  } else {
+    const qIdx = safeRaw.indexOf('?');
+    pathnamePart = qIdx === -1 ? safeRaw : safeRaw.slice(0, qIdx);
+    searchPart = qIdx === -1 ? '' : safeRaw.slice(qIdx + 1);
+  }
+
+  let normalizedPath: string;
+  if (pathnamePart === API_BASE_PATH || pathnamePart.startsWith(`${API_BASE_PATH}/`)) {
+    normalizedPath = pathnamePart;
+  } else if (pathnamePart === '' || pathnamePart === '/') {
+    normalizedPath = API_BASE_PATH;
+  } else if (pathnamePart.startsWith('/')) {
+    normalizedPath = `${API_BASE_PATH}${pathnamePart}`;
+  } else {
+    normalizedPath = `${API_BASE_PATH}/${pathnamePart}`;
+  }
+
+  if (normalizedPath.length > API_BASE_PATH.length && normalizedPath.endsWith('/')) {
+    normalizedPath = normalizedPath.slice(0, -1);
+  }
+
+  return {
+    path: normalizedPath,
+    url: searchPart ? `${normalizedPath}?${searchPart}` : normalizedPath,
+    query: parseQueryRecord(searchPart),
+  };
+}
+
+function detachStreamListener(
+  req: DshNodeHttpRequestLike,
+  event: string,
+  listener: (...args: unknown[]) => void,
+): void {
+  if (typeof req.off === 'function') {
+    req.off(event, listener);
+  } else if (typeof req.removeListener === 'function') {
+    req.removeListener(event, listener);
+  }
+}
+
+function readNodeHttpBody(
+  req: DshNodeHttpRequestLike,
+  maxBytes: number,
+  timeoutMs: number,
+): Promise<Buffer | undefined> {
+  const method = (req.method || 'GET').toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || typeof req.on !== 'function') {
+    return Promise.resolve(undefined);
+  }
+
+  return new Promise<Buffer | undefined>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let settled = false;
+
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      detachStreamListener(req, 'data', onData);
+      detachStreamListener(req, 'end', onEnd);
+      detachStreamListener(req, 'error', onError);
+      detachStreamListener(req, 'aborted', onAborted);
+      detachStreamListener(req, 'close', onClose);
+    };
+
+    const fail = (error: HttpApiError): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+
+    const onData = (chunk: unknown): void => {
+      if (settled) {
+        return;
+      }
+      const buf = Buffer.isBuffer(chunk)
+        ? chunk
+        : chunk instanceof Uint8Array
+          ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+          : Buffer.from(String(chunk), 'utf8');
+
+      totalBytes += buf.byteLength;
+      if (totalBytes > maxBytes) {
+        fail(
+          new HttpApiError(
+            413,
+            'PAYLOAD_TOO_LARGE',
+            `Request body exceeds maximum size of ${maxBytes} bytes.`,
+          ),
+        );
+        return;
+      }
+      chunks.push(buf);
+    };
+
+    const onEnd = (): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      resolve(chunks.length === 0 ? undefined : Buffer.concat(chunks, totalBytes));
+    };
+
+    const onError = (): void => {
+      fail(new HttpApiError(400, 'INVALID_REQUEST', 'Failed to read request body stream.'));
+    };
+
+    const onAborted = (): void => {
+      fail(new HttpApiError(400, 'INVALID_REQUEST', 'Request body stream was aborted.'));
+    };
+
+    const onClose = (): void => {
+      if (!settled) {
+        fail(new HttpApiError(400, 'INVALID_REQUEST', 'Request connection closed prematurely.'));
+      }
+    };
+
+    const timer = setTimeout(() => {
+      fail(new HttpApiError(408, 'REQUEST_TIMEOUT', 'Request body read timed out.'));
+    }, timeoutMs);
+    timer.unref?.();
+
+    req.on?.('data', onData);
+    req.on?.('end', onEnd);
+    req.on?.('error', onError);
+    req.on?.('aborted', onAborted);
+    req.on?.('close', onClose);
+  });
+}
+
+function writeNodeHttpJsonResponse(
+  res: DshNodeHttpResponseLike,
+  response: DshHttpResponseLike,
+): void {
+  if (res.writableEnded || res.headersSent) {
+    return;
+  }
+  const status = response.status ?? 200;
+  const headers: Record<string, string> = {
+    ...JSON_SECURITY_HEADERS,
+    ...(response.headers ?? {}),
+  };
+  const serialized = response.body !== undefined ? JSON.stringify(response.body) : '';
+
+  if (typeof res.writeHead === 'function') {
+    res.writeHead(status, headers);
+  } else {
+    res.statusCode = status;
+    if (typeof res.setHeader === 'function') {
+      for (const [key, value] of Object.entries(headers)) {
+        res.setHeader(key, value);
+      }
+    }
+  }
+  res.end(serialized);
+}
+
 /**
- * Registers all 11 Host HTTP API routes on a DSH webserver service and returns a teardown handle.
- * Rolls back all already-registered routes if any route registration throws.
+ * Registers the Host HTTP API on a DSH `webServer` service and returns an idempotent teardown handle.
+ * - Prefers real DSH `webServer.register({ kind: 'prefix', path: '/dsh-update-helper/api', auth: 'required', handler })`
+ *   using standard Node HTTP `IncomingMessage`/`ServerResponse` streaming with strict size/timeout bounds.
+ * - Falls back to `registerRoute` / `addRoute` / `route` for legacy/test webserver stubs, rolling back
+ *   already-registered routes if any registration throws.
  */
 export function registerHostHttpApi(
   webserver: DshWebServerLike,
   deps: HostHttpApiDependencies,
 ): () => void {
+  const routes = createHostHttpRoutes(deps);
+
+  if (typeof webserver.register === 'function') {
+    const bodyTimeoutMs = deps.bodyReadTimeoutMs ?? DEFAULT_BODY_READ_TIMEOUT_MS;
+    const handle: unknown = webserver.register({
+      kind: 'prefix',
+      path: API_BASE_PATH,
+      auth: 'required',
+      handler: async (nodeReq, nodeRes, peer) => {
+        try {
+          const connectionRejection = await evaluateConnectionRejection(
+            deps.hostContext,
+            nodeReq,
+            peer,
+          );
+          if (connectionRejection) {
+            writeNodeHttpJsonResponse(nodeRes, connectionRejection);
+            return;
+          }
+
+          const method = (nodeReq.method || 'GET').toUpperCase();
+          const normalized = normalizeIncomingPathname(nodeReq.url);
+          const baseReq: DshHttpRequestLike = {
+            method,
+            path: normalized.path,
+            url: normalized.url,
+            headers: nodeReq.headers ?? {},
+            query: normalized.query,
+          };
+
+          assertSameOriginRequest(baseReq, deps.allowedOrigins, {
+            trustedHosts: deps.trustedHosts,
+          });
+          assertValidContentLength(baseReq);
+
+          const body = await readNodeHttpBody(nodeReq, MAX_BODY_BYTES, bodyTimeoutMs);
+          const response = await dispatchHostHttpRequest(
+            routes,
+            body !== undefined ? { ...baseReq, body } : baseReq,
+            {
+              allowedOrigins: deps.allowedOrigins,
+              trustedHosts: deps.trustedHosts,
+            },
+          );
+          writeNodeHttpJsonResponse(nodeRes, response);
+        } catch (error) {
+          writeNodeHttpJsonResponse(nodeRes, mapErrorToResponse(error, deps.logger));
+        }
+      },
+    });
+
+    const disposables: unknown[] = handle !== undefined && handle !== null ? [handle] : [];
+    let disposed = false;
+    return () => {
+      if (disposed) {
+        return;
+      }
+      disposed = true;
+      disposeAll(disposables);
+    };
+  }
+
   const registerFn =
     typeof webserver.registerRoute === 'function'
       ? webserver.registerRoute.bind(webserver)
       : typeof webserver.addRoute === 'function'
         ? webserver.addRoute.bind(webserver)
-        : null;
+        : typeof webserver.route === 'function'
+          ? webserver.route.bind(webserver)
+          : null;
 
   if (!registerFn) {
     deps.logger?.warn(
-      '[dsh-update-helper/httpApi] Webserver service exposes neither registerRoute nor addRoute.',
+      '[dsh-update-helper/httpApi] Webserver service exposes none of register, registerRoute, addRoute, or route.',
     );
     return () => undefined;
   }
 
-  const routes = createHostHttpRoutes(deps);
   const disposables: unknown[] = [];
 
   try {
@@ -1596,10 +2029,20 @@ function sanitizeRouteDisplay(rawPath: string): string {
 export async function dispatchHostHttpRequest(
   routes: readonly DshWebRouteDefinition[],
   req: DshHttpRequestLike,
-  options?: { readonly allowedOrigins?: readonly string[] },
+  options?: {
+    readonly allowedOrigins?: readonly string[];
+    readonly trustedHosts?: readonly string[];
+  },
 ): Promise<DshHttpResponseLike> {
   const normalizedMethod = (req.method || 'GET').toUpperCase();
-  const rawPath = req.path.split('?', 1)[0] ?? req.path;
+  let rawPath = req.path.split('?', 1)[0] ?? req.path;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(rawPath)) {
+    try {
+      rawPath = new URL(rawPath).pathname;
+    } catch {
+      // Keep rawPath for 404 reporting.
+    }
+  }
 
   const matched = routes.find(
     (route) => route.method === normalizedMethod && route.path === rawPath,
@@ -1609,7 +2052,9 @@ export async function dispatchHostHttpRequest(
   }
 
   try {
-    assertSameOriginRequest(req, options?.allowedOrigins);
+    assertSameOriginRequest(req, options?.allowedOrigins, {
+      trustedHosts: options?.trustedHosts,
+    });
   } catch (error) {
     return mapErrorToResponse(error);
   }
