@@ -22,6 +22,7 @@ import {
   type RollbackInput,
   type StatusResponseDto,
   type TransactionService,
+  safeGetOptionalService,
 } from '../core/contracts.js';
 import type {
   DshReleaseChannel,
@@ -64,6 +65,7 @@ const NOT_FOUND_ERROR_CODES = new Set([
 ]);
 const FORBIDDEN_ORIGIN_PROTOCOLS = new Set(['file:', 'javascript:', 'data:', 'blob:', 'about:']);
 const ELECTRON_APP_PROTOCOLS = new Set(['dsh-app:', 'app:']);
+const ELECTRON_VIRTUAL_HOST_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
 const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 const CUSTOM_ORIGIN_PROTOCOL_RE = /^[a-z][a-z0-9+.-]*:$/;
 
@@ -431,6 +433,22 @@ function isBuiltInElectronOrigin(rawValue: string): boolean {
   return lower.startsWith('dsh-app://') || lower.startsWith('app://');
 }
 
+function isElectronVirtualHostHeader(hostHeader: string | undefined): boolean {
+  if (!hostHeader) {
+    return false;
+  }
+  const trimmed = hostHeader.trim().toLowerCase();
+  return trimmed.length > 0 && ELECTRON_VIRTUAL_HOST_RE.test(trimmed);
+}
+
+function matchesElectronSameOrigin(parsed: ParsedOrigin, hostHeader: string | undefined): boolean {
+  if (parsed.isHttp || !ELECTRON_APP_PROTOCOLS.has(parsed.protocol) || !hostHeader) {
+    return false;
+  }
+  const trimmedHost = hostHeader.trim().toLowerCase();
+  return ELECTRON_VIRTUAL_HOST_RE.test(trimmedHost) && parsed.host === trimmedHost;
+}
+
 function isLoopbackHostHeader(hostHeader: string | undefined): boolean {
   if (!hostHeader) {
     return false;
@@ -557,6 +575,7 @@ export function assertSameOriginRequest(
   }
 
   const isLoopbackDeployment = isLoopbackHostHeader(hostHeader);
+  const isElectronVirtualHost = isElectronVirtualHostHeader(hostHeader);
 
   let matchedExplicitAllowedOrigin = false;
   let verifiedOriginOrReferer = false;
@@ -564,7 +583,8 @@ export function assertSameOriginRequest(
   if (originHeader !== undefined) {
     const parsedOrigin = parseOriginHeader(originHeader, {
       allowCustomProtocol:
-        hasAllowedOrigins || (isLoopbackDeployment && isBuiltInElectronOrigin(originHeader)),
+        hasAllowedOrigins ||
+        ((isLoopbackDeployment || isElectronVirtualHost) && isBuiltInElectronOrigin(originHeader)),
     });
     if (!parsedOrigin) {
       throw new HttpApiError(
@@ -582,6 +602,7 @@ export function assertSameOriginRequest(
     } else if (
       matchesHostHeader(parsedOrigin, hostHeader) ||
       matchesLoopbackHost(parsedOrigin, hostHeader) ||
+      matchesElectronSameOrigin(parsedOrigin, hostHeader) ||
       matchesTrustedHosts(parsedOrigin, normalizedTrustedHosts)
     ) {
       verifiedOriginOrReferer = true;
@@ -595,7 +616,8 @@ export function assertSameOriginRequest(
   } else if (refererHeader !== undefined) {
     const parsedReferer = parseRefererOrigin(refererHeader, {
       allowCustomProtocol:
-        hasAllowedOrigins || (isLoopbackDeployment && isBuiltInElectronOrigin(refererHeader)),
+        hasAllowedOrigins ||
+        ((isLoopbackDeployment || isElectronVirtualHost) && isBuiltInElectronOrigin(refererHeader)),
     });
     if (!parsedReferer) {
       throw new HttpApiError(
@@ -613,6 +635,7 @@ export function assertSameOriginRequest(
     } else if (
       matchesHostHeader(parsedReferer, hostHeader) ||
       matchesLoopbackHost(parsedReferer, hostHeader) ||
+      matchesElectronSameOrigin(parsedReferer, hostHeader) ||
       matchesTrustedHosts(parsedReferer, normalizedTrustedHosts)
     ) {
       verifiedOriginOrReferer = true;
@@ -1646,24 +1669,9 @@ function disposeAll(disposables: unknown[]): void {
 function resolveHostConnection(
   hostContext: DshHostContextLike | undefined,
 ): DshConnectionLike | null {
-  if (!hostContext || typeof hostContext !== 'object') {
-    return null;
-  }
-  if (typeof hostContext.get === 'function') {
-    try {
-      const fromGet = hostContext.get('connection');
-      if (fromGet && typeof fromGet === 'object') {
-        return fromGet as DshConnectionLike;
-      }
-    } catch {
-      // Ignore hostContext.get lookup errors for optional service.
-    }
-  }
-  for (const key of ['connection', 'remote:connection', 'remote.connection'] as const) {
-    const candidate = hostContext[key];
-    if (candidate && typeof candidate === 'object') {
-      return candidate as DshConnectionLike;
-    }
+  const candidate = safeGetOptionalService<DshConnectionLike>(hostContext, 'connection', true);
+  if (candidate && typeof candidate === 'object') {
+    return candidate;
   }
   return null;
 }

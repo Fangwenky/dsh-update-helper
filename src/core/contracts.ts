@@ -50,7 +50,9 @@ export const MODEL_TOOL_NAMES = {
 export const DSH_SLOT_IDS = {
   SETTINGS_SECTION_ID: 'dsh-update-helper',
   SETTINGS_SECTION_GROUP: 'plugins',
-  SETTINGS_SECTION_ORDER: 18,
+  SETTINGS_SECTION_ORDER: 120,
+  PLUGINS_TAB_ID: 'dsh-update-helper',
+  PLUGINS_TAB_ORDER: 5,
   REGISTRANT: 'dsh-update-helper',
   TOOLVIEW_KEY: MODEL_TOOL_NAMES.PREFLIGHT,
 } as const;
@@ -528,4 +530,59 @@ export interface DshHostContextLike {
   readonly tools?: DshToolsServiceLike;
   readonly slots?: DshSlotsLike;
   readonly [key: string]: unknown;
+}
+
+/**
+ * Cordis v4 strict-proxy-safe optional service lookup.
+ * - Prefers `ctx.get(key)` inside `try/catch` whenever `typeof ctx.get === 'function'`,
+ *   and NEVER falls through to `ctx[key]` on a Cordis v4 Proxy (where direct access to
+ *   uninjected services synchronously throws `cannot get property "<name>" without inject`).
+ * - Falls back to reading `ctx[key]` inside `try/catch` ONLY when `typeof ctx.get !== 'function'`
+ *   (e.g., lightweight unit-test stubs without `.get`).
+ */
+export function safeGetOptionalService<T>(
+  ctx: DshHostContextLike | undefined,
+  serviceKey: string,
+  includeRemoteAliases = false,
+): T | undefined {
+  if (!ctx || typeof ctx !== 'object') {
+    return undefined;
+  }
+
+  const candidates = includeRemoteAliases
+    ? [serviceKey, `remote:${serviceKey}`, `remote.${serviceKey}`]
+    : [serviceKey];
+
+  let getFn: unknown;
+  try {
+    getFn = ctx.get;
+  } catch {
+    getFn = undefined;
+  }
+
+  if (typeof getFn === 'function') {
+    for (const key of candidates) {
+      try {
+        const value = (getFn as (name: string) => unknown).call(ctx, key);
+        if (value !== undefined && value !== null) {
+          return value as T;
+        }
+      } catch {
+        // Ignore dynamic service lookup errors for absent optional services.
+      }
+    }
+    return undefined;
+  }
+
+  for (const key of candidates) {
+    try {
+      const value = (ctx as Record<string, unknown>)[key];
+      if (value !== undefined && value !== null) {
+        return value as T;
+      }
+    } catch {
+      // Ignore strict proxy property access errors for uninjected optional services.
+    }
+  }
+  return undefined;
 }

@@ -1431,21 +1431,69 @@ describe('Host HTTP API routes & auth contract', () => {
     const { preflight, tx } = createMockServices();
     const defaultRoutes = createHostHttpRoutes({ preflight, tx });
 
-    // 1. Loopback hosts -> auto-trusted
+    // 1. Loopback hosts -> auto-trusted (including real Desktop Origin: dsh-app://app)
     for (const host of ['127.0.0.1:3000', 'localhost:3000', '[::1]:3000', '::1']) {
-      const allowedRes = await dispatchHostHttpRequest(defaultRoutes, {
+      for (const origin of ['dsh-app://desktop', 'dsh-app://app']) {
+        const allowedRes = await dispatchHostHttpRequest(defaultRoutes, {
+          method: 'POST',
+          path: API_ROUTES.PREFLIGHT,
+          headers: {
+            host,
+            origin,
+            'sec-fetch-site': 'cross-site',
+            'content-type': 'application/json',
+          },
+          body: {},
+        });
+        expect(allowedRes.status).toBe(200);
+      }
+    }
+
+    // 1b. Same-origin Electron virtual host (`Origin: dsh-app://app` -> `Host: app`) -> allowed
+    for (const headers of [
+      {
+        host: 'app',
+        origin: 'dsh-app://app',
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+      },
+      {
+        host: 'app',
+        origin: 'dsh-app://app',
+        'content-type': 'application/json',
+      },
+      {
+        host: 'app',
+        referer: 'dsh-app://app/settings',
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+      },
+    ]) {
+      const sameOriginElectronRes = await dispatchHostHttpRequest(defaultRoutes, {
         method: 'POST',
         path: API_ROUTES.PREFLIGHT,
-        headers: {
-          host,
-          origin: 'dsh-app://desktop',
-          'sec-fetch-site': 'cross-site',
-          'content-type': 'application/json',
-        },
+        headers,
         body: {},
       });
-      expect(allowedRes.status).toBe(200);
+      expect(sameOriginElectronRes.status).toBe(200);
     }
+
+    // 1c. Mismatched Electron virtual host (`Origin: dsh-app://evil` -> `Host: app`) -> 403
+    const mismatchedVirtualHostRes = await dispatchHostHttpRequest(defaultRoutes, {
+      method: 'POST',
+      path: API_ROUTES.PREFLIGHT,
+      headers: {
+        host: 'app',
+        origin: 'dsh-app://evil',
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+      },
+      body: {},
+    });
+    expect(mismatchedVirtualHostRes.status).toBe(403);
+    expect((mismatchedVirtualHostRes.body as { error: { code: string } }).error.code).toBe(
+      'CROSS_ORIGIN_FORBIDDEN',
+    );
 
     // 2. Non-loopback host without allowedOrigins -> 403 CROSS_ORIGIN_FORBIDDEN
     for (const headers of [
@@ -1453,6 +1501,18 @@ describe('Host HTTP API routes & auth contract', () => {
         host: 'dsh.corp.example',
         origin: 'dsh-app://desktop',
         'sec-fetch-site': 'cross-site',
+        'content-type': 'application/json',
+      },
+      {
+        host: 'dsh.corp.example',
+        origin: 'dsh-app://app',
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+      },
+      {
+        host: 'dsh.corp.example',
+        origin: 'dsh-app://dsh.corp.example',
+        'sec-fetch-site': 'same-origin',
         'content-type': 'application/json',
       },
       {
