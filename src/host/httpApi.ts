@@ -1007,6 +1007,29 @@ function requireTx(tx: TransactionService | undefined): TransactionService {
   return tx;
 }
 
+function assertValidContentLength(req: DshHttpRequestLike): void {
+  const raw = getSingleSecurityHeader(req.headers, 'content-length', 400);
+  if (raw === undefined) {
+    return;
+  }
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new HttpApiError(
+      400,
+      'INVALID_REQUEST',
+      'Content-Length header must be a non-negative integer.',
+    );
+  }
+  const declaredBytes = Number(trimmed);
+  if (!Number.isSafeInteger(declaredBytes) || declaredBytes > MAX_BODY_BYTES) {
+    throw new HttpApiError(
+      413,
+      'PAYLOAD_TOO_LARGE',
+      `Declared Content-Length exceeds maximum size of ${MAX_BODY_BYTES} bytes.`,
+    );
+  }
+}
+
 function wrapRouteHandler(
   deps: HostHttpApiDependencies,
   handler: (req: DshHttpRequestLike) => Promise<DshHttpResponseLike>,
@@ -1014,6 +1037,7 @@ function wrapRouteHandler(
   return async (req: DshHttpRequestLike): Promise<DshHttpResponseLike> => {
     try {
       assertSameOriginRequest(req, deps.allowedOrigins);
+      assertValidContentLength(req);
       return await handler(req);
     } catch (error) {
       return mapErrorToResponse(error, deps.logger);

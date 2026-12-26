@@ -803,6 +803,48 @@ describe('Host HTTP API routes & auth contract', () => {
       sameOriginReq('POST', API_ROUTES.PREFLIGHT, manyNodes),
     );
     expect(nodesRes.status).toBe(413);
+
+    // Oversized Content-Length header -> 413 PAYLOAD_TOO_LARGE immediately
+    const oversizedHeaderRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq(
+        'POST',
+        API_ROUTES.PREFLIGHT,
+        {},
+        {
+          'content-length': String(MAX_BODY_BYTES + 1),
+        },
+      ),
+    );
+    expect(oversizedHeaderRes.status).toBe(413);
+    expect((oversizedHeaderRes.body as { error: { code: string } }).error.code).toBe(
+      'PAYLOAD_TOO_LARGE',
+    );
+
+    // Non-numeric / negative / duplicate / empty-array Content-Length headers -> 400 INVALID_REQUEST
+    for (const badHeaders of [
+      { 'content-length': 'abc' },
+      { 'content-length': '-10' },
+      { 'content-length': '12.5' },
+      { 'content-length': '' },
+      { 'Content-Length': '10', 'content-length': '10' },
+      { 'content-length': [] as unknown as string },
+    ]) {
+      const badClRes = await dispatchHostHttpRequest(routes, {
+        method: 'POST',
+        path: API_ROUTES.PREFLIGHT,
+        headers: {
+          host: '127.0.0.1:3000',
+          origin: 'http://127.0.0.1:3000',
+          'sec-fetch-site': 'same-origin',
+          'content-type': 'application/json',
+          ...badHeaders,
+        },
+        body: {},
+      });
+      expect(badClRes.status).toBe(400);
+      expect((badClRes.body as { error: { code: string } }).error.code).toBe('INVALID_REQUEST');
+    }
   });
 
   it('does not misclassify pnpm-lock.yaml or ENOENT as 409/404 and returns static safe messages (P1-6)', async () => {

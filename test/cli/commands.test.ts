@@ -617,6 +617,23 @@ describe('CLI commands & all 6 exit codes (0/1/2/3/4/5)', () => {
       }),
     ).toBe(CLI_EXIT_CODES.UPGRADE_FAILED_ROLLED_BACK);
     expect(tx.rollback).toHaveBeenCalledOnce();
+
+    // Error naming a plugin like `dsh-plugin-rollback` must NOT falsely trigger rollbackAlreadyFailed
+    vi.mocked(tx.applyPlan).mockResolvedValueOnce({
+      ...committedState,
+      phase: 'failed',
+      currentStepId: 'co-upgrade',
+      error: 'Failed to co-upgrade dsh-plugin-rollback: install failed',
+    });
+    const capRollbackPkgName = createCaptureStreams();
+    expect(
+      await runCli(['apply', '--plan', 'plan-cli-01', '--auto-rollback'], {
+        preflight,
+        tx,
+        streams: capRollbackPkgName.streams,
+      }),
+    ).toBe(CLI_EXIT_CODES.UPGRADE_FAILED_ROLLED_BACK);
+    expect(tx.rollback).toHaveBeenCalledTimes(2);
   });
 
   it('strips ANSI escapes in CLI output, aligns rollback exit-code guidance, marks JSON exit 5 manualRecoveryRequired, rejects flag-eating, and unifies -v/--version (P2-5, P2-6)', async () => {

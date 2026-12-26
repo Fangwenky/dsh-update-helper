@@ -727,7 +727,10 @@ async function handleApply(
       return CLI_EXIT_CODES.LOCK_OR_TIMEOUT;
     }
 
-    const rollbackAlreadyFailed = /\brollback\b.*\bfail/i.test(errMsg);
+    const rollbackAlreadyFailed =
+      /\b(?:auto-?)?rollback\s+(?:also\s+)?fail(?:ed|ure)\b|\brollback\s+did\s+not\s+succeed\b/i.test(
+        errMsg,
+      );
     if (rollbackAlreadyFailed) {
       if (jsonMode) {
         streams.stdout.write(
