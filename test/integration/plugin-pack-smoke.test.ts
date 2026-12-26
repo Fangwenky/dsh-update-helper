@@ -178,7 +178,7 @@ describe('Build, Runtime & Distribution Packaging Smoke', () => {
       inject: vi.fn(),
       slots: {
         inject(slotName, entry) {
-          injectedSlots.push({ slotName, entry });
+          injectedSlots.push({ slotName, entry: entry as Readonly<Record<string, unknown>> });
           return () => disposedSlots.push(slotName);
         },
       },

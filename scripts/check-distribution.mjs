@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 import { parseDocument } from 'yaml';
 
@@ -261,7 +261,55 @@ export function validateCordisPatchContent(raw) {
   return patchErrors;
 }
 
-function runAllChecks() {
+/**
+ * Validates Cordis v4 `inject` exports on built host and client bundles to ensure the plugin
+ * never regresses to unsupported `{ optional: [...] }` objects that stall Cordis on
+ * "Waiting for dependencies".
+ */
+export function validateCordisInjectContracts(hostModule, clientModule) {
+  const injectErrors = [];
+
+  if (!hostModule || typeof hostModule !== 'object') {
+    injectErrors.push('lib/host/index.js did not evaluate to a valid module object');
+  } else {
+    if (!Array.isArray(hostModule.inject) || hostModule.inject.length !== 0) {
+      injectErrors.push(
+        `lib/host/index.js export 'inject' MUST be an empty array [] (never { optional: [...] }), got: ${JSON.stringify(hostModule.inject)}`,
+      );
+    }
+    const defaultHostInject = hostModule.default?.inject;
+    if (!Array.isArray(defaultHostInject) || defaultHostInject.length !== 0) {
+      injectErrors.push(
+        `lib/host/index.js default.inject MUST be an empty array [], got: ${JSON.stringify(defaultHostInject)}`,
+      );
+    }
+  }
+
+  if (!clientModule || typeof clientModule !== 'object') {
+    injectErrors.push('lib/client.js did not evaluate to a valid module object');
+  } else {
+    const isValidClientInject = (value) =>
+      Array.isArray(value) &&
+      value.includes('slots') &&
+      value.every((entry) => typeof entry === 'string' && entry.length > 0);
+
+    if (!isValidClientInject(clientModule.inject)) {
+      injectErrors.push(
+        `lib/client.js export 'inject' MUST be a non-empty string array containing 'slots' (never { optional: [...] }), got: ${JSON.stringify(clientModule.inject)}`,
+      );
+    }
+    const defaultClientInject = clientModule.default?.inject;
+    if (!isValidClientInject(defaultClientInject)) {
+      injectErrors.push(
+        `lib/client.js default.inject MUST be a non-empty string array containing 'slots', got: ${JSON.stringify(defaultClientInject)}`,
+      );
+    }
+  }
+
+  return injectErrors;
+}
+
+async function runAllChecks() {
   const errors = [];
   const fail = (message) => {
     errors.push(message);
@@ -404,6 +452,63 @@ function runAllChecks() {
     }
   }
 
+  async function checkCordisInjectExports() {
+    const hostEntryPath = path.join(rootDir, 'lib', 'host', 'index.js');
+    const clientBundlePath = path.join(rootDir, 'lib', 'client.js');
+    if (!fs.existsSync(hostEntryPath) || !fs.existsSync(clientBundlePath)) {
+      return;
+    }
+
+    let hostModule;
+    try {
+      hostModule = await import(`${pathToFileURL(hostEntryPath).href}?dist-check=${Date.now()}`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      fail(`Failed to import built lib/host/index.js for inject verification: ${message}`);
+      return;
+    }
+
+    let clientModule;
+    try {
+      const clientCode = fs.readFileSync(clientBundlePath, 'utf8');
+      const reactStub = {
+        createElement: () => null,
+        Fragment: Symbol.for('react.fragment'),
+        useState: (initial) => [typeof initial === 'function' ? initial() : initial, () => {}],
+        useEffect: () => {},
+        useMemo: (factory) => factory(),
+        useCallback: (fn) => fn,
+        useRef: (initial) => ({ current: initial }),
+      };
+      const sandbox = {
+        URL,
+        URLSearchParams,
+        console,
+        window: {
+          __ModuleLoader__: {
+            load(entry) {
+              clientModule = entry.factory((depId) => {
+                if (depId === 'react') {
+                  return reactStub;
+                }
+                throw new Error(`Unexpected runtime require() in lib/client.js: ${depId}`);
+              });
+            },
+          },
+        },
+      };
+      vm.runInNewContext(clientCode, sandbox);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      fail(`Failed to evaluate built lib/client.js for inject verification: ${message}`);
+      return;
+    }
+
+    for (const injectError of validateCordisInjectContracts(hostModule, clientModule)) {
+      fail(injectError);
+    }
+  }
+
   checkPackageTargets();
   checkClientBundle();
   checkCliShebang();
@@ -411,6 +516,7 @@ function runAllChecks() {
   checkClientSourceSafety();
   checkCordisPatch();
   checkBreakingRulesFile();
+  await checkCordisInjectExports();
 
   if (errors.length > 0) {
     console.error('[check-distribution] FAILED with errors:');
@@ -442,5 +548,10 @@ function isDirectScriptExecution() {
 }
 
 if (isDirectScriptExecution()) {
-  runAllChecks();
+  runAllChecks().catch((error) => {
+    console.error(
+      `[check-distribution] FAILED unexpectedly: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    process.exit(1);
+  });
 }

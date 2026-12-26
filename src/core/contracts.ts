@@ -338,35 +338,169 @@ export interface DshWebRouteDefinition {
   readonly handler: (req: DshHttpRequestLike) => Promise<DshHttpResponseLike> | DshHttpResponseLike;
 }
 
+export interface DshNodeHttpRequestLike {
+  readonly method?: string;
+  readonly url?: string;
+  readonly headers: Readonly<Record<string, string | string[] | undefined>>;
+  readonly readableEnded?: boolean;
+  readonly complete?: boolean;
+  readonly readableLength?: number;
+  on?(event: string, listener: (...args: unknown[]) => void): unknown;
+  once?(event: string, listener: (...args: unknown[]) => void): unknown;
+  off?(event: string, listener: (...args: unknown[]) => void): unknown;
+  removeListener?(event: string, listener: (...args: unknown[]) => void): unknown;
+  pause?(): unknown;
+  resume?(): unknown;
+  destroy?(error?: Error): unknown;
+}
+
+export interface DshNodeHttpResponseLike {
+  readonly headersSent?: boolean;
+  readonly writableEnded?: boolean;
+  readonly destroyed?: boolean;
+  statusCode?: number;
+  setHeader?(name: string, value: string | number | readonly string[]): unknown;
+  writeHead?(statusCode: number, headers?: Readonly<Record<string, string | string[]>>): unknown;
+  end(chunk?: string | Uint8Array): unknown;
+}
+
+export interface DshWebServerPrefixRouteDefinition {
+  readonly kind: 'prefix' | 'exact';
+  readonly path: string;
+  readonly auth?: 'required' | 'anonymous' | 'deny';
+  readonly handler: (
+    req: DshNodeHttpRequestLike,
+    res: DshNodeHttpResponseLike,
+    peer?: unknown,
+  ) => void | Promise<void>;
+}
+
 export interface DshWebServerLike {
+  /** Real DSH v0.2/v0.3/v0.4 prefix/exact Node HTTP route registration. */
+  register?(route: DshWebServerPrefixRouteDefinition): unknown;
   /** Returns an optional `DshDisposable` teardown handle. */
   registerRoute?(route: DshWebRouteDefinition): unknown;
   /** Returns an optional `DshDisposable` teardown handle. */
   addRoute?(route: DshWebRouteDefinition): unknown;
+  /** Optional legacy route registration alias. */
+  route?(route: DshWebRouteDefinition): unknown;
 }
 
-export interface DshModelToolDefinition {
+export interface DshConnectionRejectionLike {
+  readonly status?: number;
+  readonly statusCode?: number;
+  readonly code?: string;
+  readonly message?: string;
+  readonly reason?: string;
+}
+
+export interface DshConnectionAdmitResultLike extends DshConnectionRejectionLike {
+  readonly ok?: boolean;
+  readonly admitted?: boolean;
+}
+
+export interface DshConnectionLike {
+  readonly requestRejection?:
+    | DshConnectionRejectionLike
+    | string
+    | boolean
+    | null
+    | ((
+        req: DshNodeHttpRequestLike,
+        peer?: unknown,
+      ) =>
+        | DshConnectionRejectionLike
+        | string
+        | boolean
+        | null
+        | undefined
+        | Promise<DshConnectionRejectionLike | string | boolean | null | undefined>);
+  readonly admit?: (
+    req: DshNodeHttpRequestLike,
+    peer?: unknown,
+  ) =>
+    | boolean
+    | DshConnectionAdmitResultLike
+    | null
+    | undefined
+    | Promise<boolean | DshConnectionAdmitResultLike | null | undefined>;
+}
+
+export interface DshToolParameterDefinition {
+  readonly type: string;
+  readonly required?: boolean;
+  readonly description?: string;
+  readonly enum?: readonly string[];
+}
+
+export interface DshToolRenderBlock {
+  readonly type: 'text';
+  readonly text: string;
+}
+
+export interface DshToolOutputDefinition {
+  readonly schema: Readonly<{ readonly type: 'json' }>;
+  readonly render: (args: unknown, value: unknown) => readonly DshToolRenderBlock[];
+}
+
+export interface DshToolExecutionContextLike {
+  readonly approved?: boolean;
+  readonly confirm?: (request: unknown) => unknown | Promise<unknown>;
+  readonly requestApproval?: (request: unknown) => unknown | Promise<unknown>;
+  readonly askApproval?: (request: unknown) => unknown | Promise<unknown>;
+  readonly [key: string]: unknown;
+}
+
+export interface DshDefineToolInput {
   readonly name: string;
   readonly description: string;
+  readonly parameters: Readonly<Record<string, DshToolParameterDefinition>>;
+  readonly output: DshToolOutputDefinition;
+  readonly execute: (
+    input: Record<string, unknown>,
+    context?: DshToolExecutionContextLike,
+  ) => Promise<unknown>;
+}
+
+export type DshDefineToolFn = (definition: DshDefineToolInput) => unknown;
+
+export interface DshModelToolDefinition extends DshDefineToolInput {
   readonly inputSchema: Readonly<Record<string, unknown>>;
   readonly readOnly?: boolean;
   readonly requiresApproval?: boolean;
-  readonly execute: (
-    input: Record<string, unknown>,
-    context?: { readonly approved?: boolean; readonly [key: string]: unknown },
-  ) => Promise<unknown>;
 }
 
 export interface DshToolsServiceLike {
   /** Returns an optional `DshDisposable` teardown handle. */
   registerTool?(tool: DshModelToolDefinition): unknown;
-  /** Returns an optional `DshDisposable` teardown handle. */
-  register?(tool: DshModelToolDefinition): unknown;
+  /** Real DSH tools registration method accepting `defineTool(...)` definitions. */
+  register?(tool: unknown): unknown;
+  /** Optional legacy tool registration alias. */
+  addTool?(tool: DshModelToolDefinition): unknown;
+}
+
+export interface DshSlotRegistrationOptions {
+  readonly name: string;
+  readonly id?: string;
+  readonly key?: string;
+  readonly group?: string;
+  readonly order?: number;
+  readonly label?: string | (() => string);
+  readonly registrant?: string;
+  readonly [key: string]: unknown;
 }
 
 export interface DshSlotsLike {
-  /** Returns an optional `DshDisposable` teardown handle. */
-  inject(slotName: string, entry: Readonly<Record<string, unknown>>): unknown;
+  /** Real DSH slot registration returning a disposer. */
+  register?(options: DshSlotRegistrationOptions, render: (props: never) => unknown): unknown;
+  /**
+   * Real DSH callback form (`slots.inject(name, () => slots.register(...))`)
+   * and legacy stub object form (`slots.inject(name, specObj)`).
+   */
+  inject(
+    slotName: string,
+    entryOrFactory: (() => unknown) | Readonly<Record<string, unknown>>,
+  ): unknown;
 }
 
 export interface DshHostContextLike {
@@ -380,11 +514,17 @@ export interface DshHostContextLike {
     listener: (...args: unknown[]) => unknown,
     options?: DshEventOptions,
   ): unknown;
+  /** Cordis v4 scoped effect cleanup registration. */
+  effect?(callback: () => (() => void) | undefined): unknown;
+  /** Cordis v4 dynamic service lookup. */
+  get?(name: string): unknown;
   logger?(name: string): DshLoggerLike;
   readonly loader?: DshLoaderLike;
   readonly pluginManager?: DshPluginManagerLike;
   readonly pluginInventory?: DshPluginInventoryLike;
+  readonly webServer?: DshWebServerLike;
   readonly webserver?: DshWebServerLike;
+  readonly connection?: DshConnectionLike;
   readonly tools?: DshToolsServiceLike;
   readonly slots?: DshSlotsLike;
   readonly [key: string]: unknown;

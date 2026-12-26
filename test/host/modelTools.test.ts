@@ -496,8 +496,9 @@ describe('Model Tools (6 update_helper_* tools & write approval gates)', () => {
     const dispose = registerModelTools(
       {
         register(tool) {
-          registered.push(tool.name);
-          return { dispose: () => disposed.push(tool.name) };
+          const named = tool as { readonly name: string };
+          registered.push(named.name);
+          return { dispose: () => disposed.push(named.name) };
         },
       },
       { preflight, tx },

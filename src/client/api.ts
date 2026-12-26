@@ -57,6 +57,7 @@ export interface UpdateHelperApiClient {
 export interface CreateApiClientOptions {
   readonly fetchImpl?: typeof fetch;
   readonly basePath?: string;
+  readonly baseUrl?: string;
 }
 
 export class UpdateHelperApiError extends Error {
@@ -111,11 +112,87 @@ function normalizeError(error: unknown, fallbackStatus = 0): UpdateHelperApiErro
   return new UpdateHelperApiError('UNKNOWN_ERROR', String(error), fallbackStatus);
 }
 
-function resolveRoute(route: string, basePath?: string): string {
-  if (!basePath || basePath === API_BASE_PATH) {
+const SUPPORTED_BASE_URI_PROTOCOLS = new Set(['http:', 'https:', 'dsh-app:', 'app:']);
+
+/**
+ * Resolves the default API base path for subpath-hosted DSH Web (when an explicit `<base href>`
+ * or `baseUri` argument is present) and custom-protocol Electron (`dsh-app://`, `app://`)
+ * deployments, while keeping root-relative `/dsh-update-helper/api` on SPA deep routes without
+ * `<base href>`, `about:blank`, non-hierarchical URIs, or missing DOM.
+ */
+export function resolveDefaultApiBasePath(baseUri?: string, locationOrigin?: string): string {
+  const hasExplicitBaseUri = baseUri !== undefined;
+  const hasDocumentBaseElement =
+    !hasExplicitBaseUri &&
+    typeof document !== 'undefined' &&
+    typeof document.querySelector === 'function' &&
+    document.querySelector('base[href]') !== null;
+
+  const rawBaseUri =
+    baseUri ??
+    (typeof document !== 'undefined' && typeof document.baseURI === 'string'
+      ? document.baseURI
+      : '');
+  if (!rawBaseUri || rawBaseUri.trim().length === 0) {
+    return API_BASE_PATH;
+  }
+
+  let baseParsed: URL;
+  try {
+    baseParsed = new URL(rawBaseUri);
+  } catch {
+    return API_BASE_PATH;
+  }
+
+  const protocol = baseParsed.protocol.toLowerCase();
+  if (!SUPPORTED_BASE_URI_PROTOCOLS.has(protocol) || !baseParsed.host) {
+    return API_BASE_PATH;
+  }
+
+  // Without an explicit caller `baseUri` or a DOM `<base href>` element, never inherit SPA deep
+  // route path segments (e.g. `/settings/dsh-update-helper` -> `/settings/dsh-update-helper/api`).
+  if (!hasExplicitBaseUri && !hasDocumentBaseElement) {
+    if (protocol === 'http:' || protocol === 'https:') {
+      return API_BASE_PATH;
+    }
+    try {
+      return new URL(API_BASE_PATH, baseParsed).toString().replace(/\/+$/, '');
+    } catch {
+      return API_BASE_PATH;
+    }
+  }
+
+  let resolved: URL;
+  try {
+    resolved = new URL('dsh-update-helper/api', baseParsed);
+  } catch {
+    return API_BASE_PATH;
+  }
+
+  const effectiveLocationOrigin =
+    locationOrigin ??
+    (typeof window !== 'undefined' && typeof window.location?.origin === 'string'
+      ? window.location.origin
+      : undefined);
+
+  if (
+    (protocol === 'http:' || protocol === 'https:') &&
+    resolved.pathname === API_BASE_PATH &&
+    effectiveLocationOrigin !== undefined &&
+    resolved.origin.toLowerCase() === effectiveLocationOrigin.toLowerCase()
+  ) {
+    return API_BASE_PATH;
+  }
+
+  return resolved.toString().replace(/\/+$/, '');
+}
+
+function resolveRoute(route: string, explicitBase?: string): string {
+  const effectiveBase = explicitBase ?? resolveDefaultApiBasePath();
+  if (!effectiveBase || effectiveBase === API_BASE_PATH) {
     return route;
   }
-  const trimmedBase = basePath.replace(/\/+$/, '');
+  const trimmedBase = effectiveBase.replace(/\/+$/, '');
   const suffix = route.startsWith(API_BASE_PATH) ? route.slice(API_BASE_PATH.length) : route;
   return `${trimmedBase}${suffix}`;
 }
@@ -173,7 +250,7 @@ function unwrapSnapshotsPayload(payload: unknown): readonly SnapshotManifest[] {
 
 export function createApiClient(options: CreateApiClientOptions = {}): UpdateHelperApiClient {
   const explicitFetch = options.fetchImpl;
-  const basePath = options.basePath;
+  const basePath = options.baseUrl ?? options.basePath;
 
   async function requestJson<T>(
     method: 'GET' | 'POST',

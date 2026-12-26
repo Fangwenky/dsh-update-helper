@@ -95,11 +95,13 @@ function createMinimalServices(pendingPlan: PendingDesktopPlan | null = null) {
 }
 
 describe('Cordis Host plugin (soft dependencies, cross-version compat & teardown)', () => {
-  it('exports canonical name, optional inject metadata, and default plugin object', () => {
+  it('exports canonical name, empty Cordis v4 inject array, and default plugin object', () => {
     expect(name).toBe('dsh-update-helper');
-    expect(inject.optional).toContain('webserver');
-    expect(inject.optional).toContain('tools');
+    expect(Array.isArray(inject)).toBe(true);
+    expect(inject).toEqual([]);
     expect(pluginDefault.name).toBe('dsh-update-helper');
+    expect(Array.isArray(pluginDefault.inject)).toBe(true);
+    expect(pluginDefault.inject).toEqual([]);
     expect(pluginDefault.apply).toBe(apply);
   });
 
@@ -289,5 +291,92 @@ describe('Cordis Host plugin (soft dependencies, cross-version compat & teardown
     }
     expect(disposedRoutes).toHaveLength(11);
     handle.dispose();
+  });
+
+  it('prefers real DSH ctx.inject(["webServer"]) with camelCase S, ctx.get(), and scopedCtx.effect without double-registering', () => {
+    const registeredPrefixRoutes: unknown[] = [];
+    const disposedPrefixRoutes: number[] = [];
+    const effectCleanups: Array<() => void> = [];
+
+    const webServer = {
+      register(route: unknown) {
+        const idx = registeredPrefixRoutes.push(route);
+        return () => disposedPrefixRoutes.push(idx);
+      },
+    };
+
+    const scopedCtx: DshHostContextLike = {
+      inject: vi.fn(),
+      get: (key: string) => (key === 'webServer' ? webServer : undefined),
+      effect: vi.fn((cb: () => (() => void) | undefined) => {
+        const cleanup = cb();
+        if (typeof cleanup === 'function') {
+          effectCleanups.push(cleanup);
+        }
+        return () => undefined;
+      }),
+    };
+
+    const rootCtx: DshHostContextLike = {
+      webServer,
+      webserver: webServer,
+      inject: vi.fn((deps: readonly string[], cb: (c: DshHostContextLike) => unknown) => {
+        if (deps.includes('webServer')) {
+          return cb(scopedCtx);
+        }
+        return () => undefined;
+      }),
+      on: vi.fn(),
+    };
+
+    const handle = apply(rootCtx, { services: { preflight: undefined, tx: undefined } });
+    // Registered ONCE via real webServer.register prefix route (zero double registration!)
+    expect(registeredPrefixRoutes).toHaveLength(1);
+    expect(scopedCtx.effect).toHaveBeenCalledTimes(1);
+
+    // Simulating scopedCtx effect cleanup tears down the prefix route cleanly
+    for (const cleanup of effectCleanups) {
+      cleanup();
+    }
+    expect(disposedPrefixRoutes).toEqual([1]);
+
+    handle.dispose();
+    // Idempotent: second dispose does not re-invoke already disposed route
+    expect(disposedPrefixRoutes).toEqual([1]);
+  });
+
+  it('falls back to root ctx.effect(() => dispose) when root ctx.on is absent (P2-4)', () => {
+    const disposedRoutes: string[] = [];
+    const disposedTools: string[] = [];
+    const rootEffectCleanups: Array<() => void> = [];
+
+    const rootCtx: DshHostContextLike = {
+      webserver: {
+        registerRoute(route: DshWebRouteDefinition) {
+          return () => disposedRoutes.push(`${route.method} ${route.path}`);
+        },
+      },
+      tools: {
+        registerTool(tool: DshModelToolDefinition) {
+          return () => disposedTools.push(tool.name);
+        },
+      },
+      inject: vi.fn(() => () => undefined),
+      effect: vi.fn((cb: () => (() => void) | undefined) => {
+        const cleanup = cb();
+        if (typeof cleanup === 'function') {
+          rootEffectCleanups.push(cleanup);
+        }
+        return () => undefined;
+      }),
+    };
+
+    apply(rootCtx, { services: { preflight: undefined, tx: undefined } });
+    expect(rootCtx.effect).toHaveBeenCalledTimes(1);
+    expect(rootEffectCleanups).toHaveLength(1);
+
+    rootEffectCleanups[0]?.();
+    expect(disposedRoutes).toHaveLength(11);
+    expect(disposedTools).toHaveLength(6);
   });
 });
