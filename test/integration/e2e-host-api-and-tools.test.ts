@@ -2,21 +2,30 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createApiClient } from '../../src/client/api.js';
 import { PreflightToolCard } from '../../src/client/components/PreflightToolCard.js';
+import { PreflightView } from '../../src/client/components/PreflightView.js';
 import {
   API_ROUTES,
+  type CreatePlanRequestDto,
   type DshHostContextLike,
   type DshModelToolDefinition,
   type DshWebRouteDefinition,
   MODEL_TOOL_NAMES,
 } from '../../src/core/contracts.js';
+import type { UpgradeExecutionState } from '../../src/core/types.js';
 import { resolveProfileControlFiles, resolveSnapshotDir } from '../../src/core/paths.js';
 import { CommunityCatalogClient, type FetchLike, RegistryClient } from '../../src/engine/index.js';
-import { apply, createDefaultHostServices, dispatchHostHttpRequest } from '../../src/host/index.js';
+import {
+  type PreflightToolCardPayload,
+  apply,
+  createDefaultHostServices,
+  createHostHttpRoutes,
+  dispatchHostHttpRequest,
+} from '../../src/host/index.js';
 import type { CommandRunner } from '../../src/tx/rollback.js';
 import { verifySnapshotIntegrity } from '../../src/tx/snapshotStore.js';
 
@@ -526,6 +535,356 @@ describe('E2E Host API, Model Tools & Client UI Integration (Lanes A+B+C+D)', ()
     expect((crossOriginRes.body as { error: { code: string } }).error.code).toBe(
       'CROSS_ORIGIN_FORBIDDEN',
     );
+
+    handle.dispose();
+  });
+
+  it('drives real unmocked PreflightView click -> POST /plan (201) -> POST /apply (200) without 500, and returns 409 HOST_BLOCKERS_NOT_ACKNOWLEDGED when hard host blocker is unacknowledged', async () => {
+    const { dshHomeDir, installDir } = createRealisticSandbox();
+    const { registryClient, communityCatalog } = createStubRegistryAndCatalog();
+
+    const commandRunner: CommandRunner = vi.fn(async () => ({
+      stdout: 'ok',
+      stderr: '',
+      exitCode: 0,
+    }));
+
+    const services = createDefaultHostServices({
+      dshHomeDir,
+      preflightOptions: {
+        registryClient,
+        communityCatalog,
+        hostDetectorDeps: {
+          platform: process.platform,
+          execPath: process.execPath,
+          versions: { node: '22.15.0' },
+          hostDshVersion: '0.3.2',
+          installDir,
+          resolveDshPackageJsonPath: () => path.join(installDir, 'package.json'),
+          env: { DSH_HOME: dshHomeDir },
+        },
+      },
+      txOptions: {
+        commandRunner,
+        platform: 'linux',
+        watchdogProbe: {
+          timeoutMs: 100,
+          pollIntervalMs: 10,
+        },
+      },
+    });
+
+    const routes = createHostHttpRoutes({
+      preflight: services.preflight,
+      tx: services.tx,
+    });
+
+    const observedHttp: Array<{ method: string; url: string; status: number }> = [];
+    const baseBridge = createHostBridge(routes);
+    const observingFetch: typeof fetch = async (input, init) => {
+      const response = await baseBridge(input, init);
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      observedHttp.push({
+        method: (init?.method ?? 'GET').toUpperCase(),
+        url,
+        status: response.status,
+      });
+      return response;
+    };
+
+    const api = createApiClient({ fetchImpl: observingFetch });
+
+    // 1. Real POST /api/preflight with zero hard host blockers
+    const report = await api.runPreflight({
+      targetDshVersion: '0.4.0-alpha.1',
+      profile: 'web',
+    });
+    expect(report.hasHardHostBlocker).toBe(false);
+
+    // 2. Render real PreflightView and click primary bottom button -> real POST /plan -> real POST /apply
+    let appliedState: UpgradeExecutionState | null = null;
+    let applyError: unknown = null;
+    let submissionPromise: Promise<void> | null = null;
+
+    const handleSubmitUpgrade = (planInput: CreatePlanRequestDto): void => {
+      submissionPromise = (async () => {
+        try {
+          const plan = await api.createPlan(planInput);
+          appliedState = await api.applyPlan({
+            planId: plan.planId,
+            autoRollback: plan.autoRollback,
+          });
+        } catch (error) {
+          applyError = error;
+        }
+      })();
+    };
+
+    render(
+      React.createElement(
+        'div',
+        { className: 'du-root' },
+        React.createElement(PreflightView, {
+          report,
+          onBack: vi.fn(),
+          onSubmitUpgrade: handleSubmitUpgrade,
+        }),
+      ),
+    );
+
+    const primaryBtn = screen.getByRole('button', { name: /^安全升级/ });
+    fireEvent.click(primaryBtn);
+
+    expect(submissionPromise).not.toBeNull();
+    await submissionPromise;
+    expect(applyError).toBeNull();
+    expect(appliedState).not.toBeNull();
+    expect(appliedState).toMatchObject({
+      profile: 'web',
+      targetDshVersion: '0.4.0-alpha.1',
+      phase: 'committed',
+      progressPercent: 100,
+    });
+    expect(observedHttp).toContainEqual({
+      method: 'POST',
+      url: API_ROUTES.PLAN,
+      status: 201,
+    });
+    expect(observedHttp).toContainEqual({
+      method: 'POST',
+      url: API_ROUTES.APPLY,
+      status: 200,
+    });
+
+    // 3. Negative E2E: hard host blocker + hostBlockersAcknowledged: false -> POST /apply returns 409 HOST_BLOCKERS_NOT_ACKNOWLEDGED
+    const blockedServices = createDefaultHostServices({
+      dshHomeDir,
+      preflightOptions: {
+        registryClient,
+        communityCatalog,
+        hostDetectorDeps: {
+          platform: process.platform,
+          execPath: process.execPath,
+          versions: { node: '18.20.4' },
+          hostDshVersion: '0.3.2',
+          installDir,
+          resolveDshPackageJsonPath: () => path.join(installDir, 'package.json'),
+          env: { DSH_HOME: dshHomeDir },
+        },
+      },
+      txOptions: {
+        commandRunner,
+        platform: 'linux',
+        watchdogProbe: {
+          timeoutMs: 100,
+          pollIntervalMs: 10,
+        },
+      },
+    });
+    const blockedRoutes = createHostHttpRoutes({
+      preflight: blockedServices.preflight,
+      tx: blockedServices.tx,
+    });
+
+    const blockedPreflightRes = await dispatchHostHttpRequest(blockedRoutes, {
+      method: 'POST',
+      path: API_ROUTES.PREFLIGHT,
+      headers: {
+        host: '127.0.0.1:3000',
+        origin: 'http://127.0.0.1:3000',
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+      },
+      body: { targetDshVersion: '0.4.0-alpha.1', profile: 'web' },
+    });
+    expect(blockedPreflightRes.status).toBe(200);
+    const blockedReport = blockedPreflightRes.body as {
+      reportId: string;
+      hasHardHostBlocker: boolean;
+    };
+    expect(blockedReport.hasHardHostBlocker).toBe(true);
+
+    const blockedPlanRes = await dispatchHostHttpRequest(blockedRoutes, {
+      method: 'POST',
+      path: API_ROUTES.PLAN,
+      headers: {
+        host: '127.0.0.1:3000',
+        origin: 'http://127.0.0.1:3000',
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+      },
+      body: {
+        reportId: blockedReport.reportId,
+        profile: 'web',
+        targetDshVersion: '0.4.0-alpha.1',
+        actions: [],
+        hostBlockersAcknowledged: false,
+      },
+    });
+    expect(blockedPlanRes.status).toBe(201);
+    const blockedPlan = blockedPlanRes.body as {
+      planId: string;
+      hostBlockersAcknowledged?: boolean;
+    };
+    expect(blockedPlan.hostBlockersAcknowledged).toBe(false);
+
+    const rejectedApplyRes = await dispatchHostHttpRequest(blockedRoutes, {
+      method: 'POST',
+      path: API_ROUTES.APPLY,
+      headers: {
+        host: '127.0.0.1:3000',
+        origin: 'http://127.0.0.1:3000',
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+      },
+      body: { planId: blockedPlan.planId },
+    });
+    expect(rejectedApplyRes.status).toBe(409);
+    expect((rejectedApplyRes.body as { error: { code: string } }).error.code).toBe(
+      'HOST_BLOCKERS_NOT_ACKNOWLEDGED',
+    );
+  });
+
+  it('keeps 1:1 consistency across PreflightReport, PreflightView, and PreflightToolCard when 1 already-quarantined blocking plugin and 1 active blocking plugin coexist', async () => {
+    const { dshHomeDir, profileDir, installDir } = createRealisticSandbox();
+    const { registryClient, communityCatalog } = createStubRegistryAndCatalog();
+
+    // Add a second blocking plugin that is ALREADY quarantined in update-helper/quarantine/web.json
+    const pkgPath = path.join(profileDir, 'package.json');
+    const pkgJson = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as {
+      dependencies: Record<string, string>;
+    };
+    pkgJson.dependencies['plugin-already-quarantined'] = '1.0.0';
+    fs.writeFileSync(pkgPath, JSON.stringify(pkgJson, null, 2), 'utf8');
+
+    writeFile(
+      profileDir,
+      'node_modules/plugin-already-quarantined/package.json',
+      JSON.stringify({
+        name: 'plugin-already-quarantined',
+        version: '1.0.0',
+        engines: { dsh: '^0.3.0' },
+      }),
+    );
+    writeFile(
+      dshHomeDir,
+      'update-helper/quarantine/web.json',
+      JSON.stringify({
+        version: 1,
+        records: [
+          {
+            id: 'plugin-already-quarantined',
+            packageName: 'plugin-already-quarantined',
+            displayName: 'Already Quarantined Blocking Plugin',
+            previousVersion: '1.0.0',
+            previousEnabled: true,
+            quarantinedAt: '2026-12-20T00:00:00.000Z',
+            reason: 'Quarantined during previous upgrade',
+            targetDshVersion: '0.4.0-alpha.1',
+          },
+        ],
+      }),
+    );
+
+    const routes: DshWebRouteDefinition[] = [];
+    const tools: DshModelToolDefinition[] = [];
+    const hostCtx: DshHostContextLike = {
+      webserver: {
+        registerRoute(route) {
+          routes.push(route);
+          return () => undefined;
+        },
+      },
+      tools: {
+        registerTool(tool) {
+          tools.push(tool);
+          return () => undefined;
+        },
+      },
+      inject(deps, cb) {
+        const ready = deps.every((dep) => dep in hostCtx && hostCtx[dep] !== undefined);
+        return ready ? cb(hostCtx) : () => undefined;
+      },
+      on: vi.fn(() => () => undefined),
+    };
+
+    const services = createDefaultHostServices({
+      dshHomeDir,
+      hostContext: hostCtx,
+      preflightOptions: {
+        registryClient,
+        communityCatalog,
+        hostDetectorDeps: {
+          platform: process.platform,
+          execPath: process.execPath,
+          versions: { node: '22.15.0' },
+          hostDshVersion: '0.3.2',
+          installDir,
+          resolveDshPackageJsonPath: () => path.join(installDir, 'package.json'),
+          env: { DSH_HOME: dshHomeDir },
+        },
+      },
+    });
+    const handle = apply(hostCtx, { services, autoResumeDesktopPlan: false });
+
+    const api = createApiClient({ fetchImpl: createHostBridge(routes) });
+    const report = await api.runPreflight({
+      targetDshVersion: '0.4.0-alpha.1',
+      profile: 'web',
+    });
+
+    // 1. Report counts exclude the already-quarantined blocking plugin from blocking count
+    expect(report.counts).toEqual({
+      total: 5,
+      blocking: 1,
+      coUpgradeAvailable: 1,
+      unknown: 1,
+      compatible: 1,
+      quarantined: 1,
+    });
+
+    // 2. PreflightView top badge, group header, and rendered cards all show exactly 1 active blocking plugin
+    const { unmount } = render(
+      React.createElement(
+        'div',
+        { className: 'du-root' },
+        React.createElement(PreflightView, {
+          report,
+          onBack: vi.fn(),
+          onSubmitUpgrade: vi.fn(),
+        }),
+      ),
+    );
+    const statStrip = screen.getByRole('region', { name: '风险分级统计' });
+    const statValues = Array.from(statStrip.querySelectorAll('.du-stat-value')).map(
+      (node) => node.textContent,
+    );
+    expect(statValues).toEqual(['1', '1', '1', '1']);
+    const blockingGroup = screen.getByRole('region', { name: '明确不兼容插件' });
+    expect(blockingGroup.textContent).toContain('明确不兼容（1）');
+    expect(blockingGroup.querySelectorAll('article')).toHaveLength(1);
+    expect(blockingGroup.textContent).toContain('plugin-conflicting');
+    expect(blockingGroup.textContent).not.toContain('plugin-already-quarantined');
+    unmount();
+
+    // 3. Main-chat model tool `update_helper_preflight` excludes the quarantined plugin from blockingPlugins
+    const preflightTool = tools.find((t) => t.name === MODEL_TOOL_NAMES.PREFLIGHT);
+    expect(preflightTool).toBeDefined();
+    const toolPayload = (await preflightTool?.execute({
+      targetDshVersion: '0.4.0-alpha.1',
+      profile: 'web',
+    })) as PreflightToolCardPayload;
+
+    expect(toolPayload.counts.blocking).toBe(1);
+    expect(toolPayload.counts.quarantined).toBe(1);
+    expect(toolPayload.blockingPlugins).toHaveLength(1);
+    expect(toolPayload.blockingPlugins[0]?.packageName).toBe('plugin-conflicting');
+
+    render(React.createElement(PreflightToolCard, { result: toolPayload }));
+    expect(screen.getByText('1 个不兼容')).toBeTruthy();
+    expect(screen.getByText(/plugin-conflicting/)).toBeTruthy();
+    expect(screen.queryByText(/plugin-already-quarantined/)).toBeNull();
 
     handle.dispose();
   });

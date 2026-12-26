@@ -960,4 +960,131 @@ describe('Host HTTP API routes & auth contract', () => {
     ).toThrow('Route registration boom');
     expect(rolledBack).toEqual([3, 2, 1]);
   });
+
+  it('maps HOST_BLOCKERS_NOT_ACKNOWLEDGED (409), USER_APPROVAL_REQUIRED (403), and DESKTOP_HOST_BINARY_FORBIDDEN (409) without leaking host paths', async () => {
+    const { preflight, tx } = createMockServices();
+    const routes = createHostHttpRoutes({ preflight, tx });
+
+    vi.mocked(tx.applyPlan).mockRejectedValueOnce(
+      Object.assign(
+        new Error('Upgrade plan has unacknowledged blockers at /Users/secret/.dsh/plans/p.json'),
+        { code: 'HOST_BLOCKERS_NOT_ACKNOWLEDGED' },
+      ),
+    );
+    const blockerRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.APPLY, { planId: 'plan-001' }),
+    );
+    expect(blockerRes.status).toBe(409);
+    expect((blockerRes.body as { error: { code: string } }).error.code).toBe(
+      'HOST_BLOCKERS_NOT_ACKNOWLEDGED',
+    );
+    expect(JSON.stringify(blockerRes.body)).not.toContain('/Users/secret');
+
+    vi.mocked(tx.applyPlan).mockRejectedValueOnce(
+      Object.assign(new Error('Explicit approval missing at /Users/secret/tx.ts'), {
+        code: 'USER_APPROVAL_REQUIRED',
+      }),
+    );
+    const approvalRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.APPLY, { planId: 'plan-001' }),
+    );
+    expect(approvalRes.status).toBe(403);
+    expect((approvalRes.body as { error: { code: string } }).error.code).toBe(
+      'USER_APPROVAL_REQUIRED',
+    );
+    expect(JSON.stringify(approvalRes.body)).not.toContain('/Users/secret');
+
+    vi.mocked(tx.rollback).mockRejectedValueOnce(
+      Object.assign(new Error('Refusing to mutate /Applications/DeepSeek Harness.app'), {
+        code: 'DESKTOP_HOST_BINARY_FORBIDDEN',
+      }),
+    );
+    const desktopRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.ROLLBACK, {
+        snapshotId: 'snap-001',
+        restoreHostBinary: true,
+      }),
+    );
+    expect(desktopRes.status).toBe(409);
+    expect((desktopRes.body as { error: { code: string } }).error.code).toBe(
+      'DESKTOP_HOST_BINARY_FORBIDDEN',
+    );
+    expect(JSON.stringify(desktopRes.body)).not.toContain('/Applications/');
+  });
+
+  it('omits hostBlockersAcknowledged: false on blocker-free cached reports while enforcing it on hard-blocker reports', async () => {
+    const { preflight, tx } = createMockServices();
+    const state = createHostRuntimeState();
+    const routes = createHostHttpRoutes({ preflight, tx, state });
+
+    // 1. Blocker-free report cached in state -> even if caller sends hostBlockersAcknowledged: false, omit it
+    const cleanReport = createMockReport('web');
+    state.recordReport(cleanReport);
+    const cleanPlanRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.PLAN, {
+        reportId: cleanReport.reportId,
+        profile: 'web',
+        targetDshVersion: '0.4.0-alpha.1',
+        actions: [],
+        hostBlockersAcknowledged: false,
+      }),
+    );
+    expect(cleanPlanRes.status).toBe(201);
+    const cleanCall = vi.mocked(tx.createPlan).mock.calls[0]?.[0];
+    expect(cleanCall).toBeDefined();
+    expect(cleanCall).not.toHaveProperty('hostBlockersAcknowledged');
+
+    // 2. Hard-blocker report cached in state -> omitting acknowledgement still records hostBlockersAcknowledged: false
+    const blockedReport: PreflightReport = {
+      ...cleanReport,
+      reportId: 'rep-blocked-01',
+      hasHardHostBlocker: true,
+      hostGates: [
+        {
+          code: 'NODE_VERSION_TOO_LOW',
+          severity: 'blocker',
+          title: 'Node too low',
+          detail: 'Node 18 < 20',
+          remediation: 'Upgrade Node',
+        },
+      ],
+    };
+    state.recordReport(blockedReport);
+
+    const unackPlanRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.PLAN, {
+        reportId: blockedReport.reportId,
+        profile: 'web',
+        targetDshVersion: '0.4.0-alpha.1',
+        actions: [],
+      }),
+    );
+    expect(unackPlanRes.status).toBe(201);
+    expect(vi.mocked(tx.createPlan).mock.calls[1]?.[0]).toMatchObject({
+      reportId: 'rep-blocked-01',
+      hostBlockersAcknowledged: false,
+    });
+
+    // 3. Hard-blocker report with explicit hostBlockersAcknowledged: true preserves true
+    const ackPlanRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.PLAN, {
+        reportId: blockedReport.reportId,
+        profile: 'web',
+        targetDshVersion: '0.4.0-alpha.1',
+        actions: [],
+        hostBlockersAcknowledged: true,
+      }),
+    );
+    expect(ackPlanRes.status).toBe(201);
+    expect(vi.mocked(tx.createPlan).mock.calls[2]?.[0]).toMatchObject({
+      reportId: 'rep-blocked-01',
+      hostBlockersAcknowledged: true,
+    });
+  });
 });

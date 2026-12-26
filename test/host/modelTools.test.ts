@@ -640,4 +640,57 @@ describe('Model Tools (6 update_helper_* tools & write approval gates)', () => {
     ).toThrow('Tool registration failure');
     expect(rolledBack).toHaveLength(2);
   });
+
+  it('excludes already-quarantined plugins from PreflightToolCardPayload blockingPlugins/coUpgradePlugins/unknownPlugins and active counts', async () => {
+    const { preflight, tx, report } = createFixture();
+    const activeBlocking = report.plugins[0];
+    if (!activeBlocking) {
+      throw new Error('Expected active blocking fixture');
+    }
+
+    vi.mocked(preflight.runPreflight).mockResolvedValueOnce({
+      ...report,
+      plugins: [
+        activeBlocking,
+        {
+          ...activeBlocking,
+          id: 'already-quarantined-plugin',
+          packageName: 'already-quarantined-plugin',
+          displayName: 'Already Quarantined Plugin',
+          enabled: false,
+          quarantined: true,
+          fiberState: 'disabled',
+          risk: 'blocking',
+        },
+      ],
+      counts: {
+        total: 2,
+        blocking: 1,
+        coUpgradeAvailable: 0,
+        unknown: 0,
+        compatible: 0,
+        quarantined: 1,
+      },
+    });
+
+    const tools = createModelTools({ preflight, tx });
+    const payload = (await getTool(tools, MODEL_TOOL_NAMES.PREFLIGHT).execute({
+      targetDshVersion: '0.4.0-alpha.1',
+      profile: 'desktop',
+    })) as PreflightToolCardPayload;
+
+    expect(payload.counts).toEqual({
+      total: 2,
+      blocking: 1,
+      coUpgradeAvailable: 0,
+      unknown: 0,
+      compatible: 0,
+      quarantined: 1,
+    });
+    expect(payload.blockingPlugins).toHaveLength(1);
+    expect(payload.blockingPlugins[0]?.packageName).toBe('legacy-plugin');
+    expect(
+      payload.blockingPlugins.some((p) => p.packageName === 'already-quarantined-plugin'),
+    ).toBe(false);
+  });
 });
