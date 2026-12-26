@@ -1,0 +1,362 @@
+import {
+  API_BASE_PATH,
+  API_ROUTES,
+  type ApiErrorResponse,
+  type ApplyPlanRequestDto,
+  type CreatePlanRequestDto,
+  type CreateSnapshotRequestDto,
+  type PluginPinRequestDto,
+  type PluginToggleRequestDto,
+  type PreflightRequestDto,
+  type QuarantineRestoreRequestDto,
+  type RestoreQuarantinedResult,
+  type RollbackRequestDto,
+  type StatusResponseDto,
+} from '../core/contracts.js';
+import type {
+  PreflightReport,
+  RollbackResult,
+  SnapshotManifest,
+  UpgradeExecutionState,
+  UpgradePlan,
+} from '../core/types.js';
+import { sanitizeHttpsUrl } from '../core/validators.js';
+
+export interface ApiCallOptions {
+  readonly signal?: AbortSignal;
+}
+
+export interface UpdateHelperApiClient {
+  getStatus(options?: ApiCallOptions & { readonly profile?: string }): Promise<StatusResponseDto>;
+  runPreflight(input?: PreflightRequestDto, options?: ApiCallOptions): Promise<PreflightReport>;
+  togglePlugin(
+    input: PluginToggleRequestDto,
+    options?: ApiCallOptions,
+  ): Promise<{ readonly packageName: string; readonly enabled: boolean }>;
+  setPluginPinned(
+    input: PluginPinRequestDto,
+    options?: ApiCallOptions,
+  ): Promise<{ readonly packageName: string; readonly pinned: boolean }>;
+  restoreQuarantined(
+    input: QuarantineRestoreRequestDto,
+    options?: ApiCallOptions,
+  ): Promise<RestoreQuarantinedResult>;
+  listSnapshots(
+    options?: ApiCallOptions & { readonly profile?: string },
+  ): Promise<readonly SnapshotManifest[]>;
+  createSnapshot(
+    input?: CreateSnapshotRequestDto,
+    options?: ApiCallOptions,
+  ): Promise<SnapshotManifest>;
+  rollback(input: RollbackRequestDto, options?: ApiCallOptions): Promise<RollbackResult>;
+  createPlan(input: CreatePlanRequestDto, options?: ApiCallOptions): Promise<UpgradePlan>;
+  applyPlan(input: ApplyPlanRequestDto, options?: ApiCallOptions): Promise<UpgradeExecutionState>;
+  getExecutionState(options?: ApiCallOptions): Promise<UpgradeExecutionState | null>;
+}
+
+export interface CreateApiClientOptions {
+  readonly fetchImpl?: typeof fetch;
+  readonly basePath?: string;
+}
+
+export class UpdateHelperApiError extends Error {
+  readonly code: string;
+  readonly status: number;
+  readonly details?: unknown;
+
+  constructor(code: string, message: string, status: number, details?: unknown) {
+    super(message);
+    this.name = 'UpdateHelperApiError';
+    this.code = code;
+    this.status = status;
+    this.details = details;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function isApiErrorResponse(value: unknown): value is ApiErrorResponse {
+  if (!isRecord(value) || value.ok !== false || !isRecord(value.error)) {
+    return false;
+  }
+  return typeof value.error.code === 'string' && typeof value.error.message === 'string';
+}
+
+function normalizeError(error: unknown, fallbackStatus = 0): UpdateHelperApiError {
+  if (error instanceof UpdateHelperApiError) {
+    return error;
+  }
+  if (error instanceof DOMException && error.name === 'AbortError') {
+    return new UpdateHelperApiError('ABORTED', '请求已取消', fallbackStatus);
+  }
+  if (error instanceof Error) {
+    if (error.name === 'AbortError') {
+      return new UpdateHelperApiError('ABORTED', '请求已取消', fallbackStatus);
+    }
+    return new UpdateHelperApiError(
+      'NETWORK_ERROR',
+      error.message || '网络请求失败',
+      fallbackStatus,
+    );
+  }
+  return new UpdateHelperApiError('UNKNOWN_ERROR', String(error), fallbackStatus);
+}
+
+function resolveRoute(route: string, basePath?: string): string {
+  if (!basePath || basePath === API_BASE_PATH) {
+    return route;
+  }
+  const trimmedBase = basePath.replace(/\/+$/, '');
+  const suffix = route.startsWith(API_BASE_PATH) ? route.slice(API_BASE_PATH.length) : route;
+  return `${trimmedBase}${suffix}`;
+}
+
+function appendQuery(url: string, params: Record<string, string | undefined>): string {
+  const entries = Object.entries(params).filter(
+    (entry): entry is [string, string] => typeof entry[1] === 'string' && entry[1].length > 0,
+  );
+  if (entries.length === 0) {
+    return url;
+  }
+  const search = new URLSearchParams(entries);
+  return `${url}?${search.toString()}`;
+}
+
+function unwrapPayload<T>(payload: unknown): T {
+  if (isRecord(payload) && payload.ok === true && 'data' in payload) {
+    return payload.data as T;
+  }
+  return payload as T;
+}
+
+export function createApiClient(options: CreateApiClientOptions = {}): UpdateHelperApiClient {
+  const fetchFn = options.fetchImpl ?? globalThis.fetch?.bind(globalThis);
+  const basePath = options.basePath;
+
+  async function requestJson<T>(
+    method: 'GET' | 'POST',
+    route: string,
+    body?: unknown,
+    callOptions?: ApiCallOptions,
+    query?: Record<string, string | undefined>,
+  ): Promise<T> {
+    if (typeof fetchFn !== 'function') {
+      throw new UpdateHelperApiError('FETCH_UNAVAILABLE', '当前环境不支持网络请求', 0);
+    }
+
+    const url = appendQuery(resolveRoute(route, basePath), query ?? {});
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+    };
+    const init: RequestInit = {
+      method,
+      credentials: 'same-origin',
+      headers,
+      signal: callOptions?.signal,
+    };
+
+    if (method === 'POST') {
+      headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(body ?? {});
+    }
+
+    let response: Response;
+    try {
+      response = await fetchFn(url, init);
+    } catch (error) {
+      throw normalizeError(error, 0);
+    }
+
+    if (response.status === 204) {
+      return null as T;
+    }
+
+    const rawText = await response.text();
+    let parsed: unknown = null;
+    if (rawText.trim().length > 0) {
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        if (!response.ok) {
+          throw new UpdateHelperApiError(
+            'HTTP_ERROR',
+            rawText.slice(0, 200) || `请求失败（HTTP ${response.status}）`,
+            response.status,
+          );
+        }
+        throw new UpdateHelperApiError(
+          'INVALID_JSON',
+          '服务端返回了无法解析的响应格式',
+          response.status,
+        );
+      }
+    }
+
+    if (isApiErrorResponse(parsed)) {
+      throw new UpdateHelperApiError(
+        parsed.error.code,
+        parsed.error.message,
+        response.status,
+        parsed.error.details,
+      );
+    }
+
+    if (!response.ok) {
+      const message =
+        isRecord(parsed) && typeof parsed.message === 'string'
+          ? parsed.message
+          : isRecord(parsed) && typeof parsed.error === 'string'
+            ? parsed.error
+            : `请求失败（HTTP ${response.status}）`;
+      throw new UpdateHelperApiError(`HTTP_${response.status}`, message, response.status, parsed);
+    }
+
+    return unwrapPayload<T>(parsed);
+  }
+
+  return {
+    getStatus(callOptions) {
+      return requestJson<StatusResponseDto>('GET', API_ROUTES.STATUS, undefined, callOptions, {
+        profile: callOptions?.profile,
+      });
+    },
+    runPreflight(input, callOptions) {
+      return requestJson<PreflightReport>('POST', API_ROUTES.PREFLIGHT, input ?? {}, callOptions);
+    },
+    togglePlugin(input, callOptions) {
+      return requestJson<{ readonly packageName: string; readonly enabled: boolean }>(
+        'POST',
+        API_ROUTES.PLUGIN_TOGGLE,
+        input,
+        callOptions,
+      );
+    },
+    setPluginPinned(input, callOptions) {
+      return requestJson<{ readonly packageName: string; readonly pinned: boolean }>(
+        'POST',
+        API_ROUTES.PLUGIN_PIN,
+        input,
+        callOptions,
+      );
+    },
+    restoreQuarantined(input, callOptions) {
+      return requestJson<RestoreQuarantinedResult>(
+        'POST',
+        API_ROUTES.QUARANTINE_RESTORE,
+        input,
+        callOptions,
+      );
+    },
+    listSnapshots(callOptions) {
+      return requestJson<readonly SnapshotManifest[]>(
+        'GET',
+        API_ROUTES.SNAPSHOTS,
+        undefined,
+        callOptions,
+        {
+          profile: callOptions?.profile,
+        },
+      );
+    },
+    createSnapshot(input, callOptions) {
+      return requestJson<SnapshotManifest>('POST', API_ROUTES.SNAPSHOTS, input ?? {}, callOptions);
+    },
+    rollback(input, callOptions) {
+      return requestJson<RollbackResult>('POST', API_ROUTES.ROLLBACK, input, callOptions);
+    },
+    createPlan(input, callOptions) {
+      return requestJson<UpgradePlan>('POST', API_ROUTES.PLAN, input, callOptions);
+    },
+    applyPlan(input, callOptions) {
+      return requestJson<UpgradeExecutionState>('POST', API_ROUTES.APPLY, input, callOptions);
+    },
+    getExecutionState(callOptions) {
+      return requestJson<UpgradeExecutionState | null>(
+        'GET',
+        API_ROUTES.EXECUTION_STATE,
+        undefined,
+        callOptions,
+      );
+    },
+  };
+}
+
+export const defaultApiClient: UpdateHelperApiClient = createApiClient();
+
+/**
+ * Safely validates an external URL via `sanitizeHttpsUrl`.
+ * Returns `null` for non-https, malformed, javascript:, or credentialed URLs.
+ */
+export function toSafeHttpsUrl(rawUrl: string | undefined | null): string | null {
+  if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0) {
+    return null;
+  }
+  try {
+    return sanitizeHttpsUrl(rawUrl);
+  } catch {
+    return null;
+  }
+}
+
+export const DU_NAVIGATE_EVENT = 'dsh-update-helper:navigate';
+
+export interface DuNavigationIntent {
+  readonly view: 'preflight' | 'dashboard' | 'progress';
+  readonly report?: PreflightReport;
+  readonly focusIncompatible?: boolean;
+}
+
+let pendingNavigationIntent: DuNavigationIntent | null = null;
+let hostSettingsOpener: (() => void) | null = null;
+
+export function registerHostSettingsOpener(opener: (() => void) | null): void {
+  hostSettingsOpener = opener;
+}
+
+export function dispatchOpenPreflightView(
+  report?: PreflightReport,
+  options?: { readonly focusIncompatible?: boolean },
+): void {
+  const intent: DuNavigationIntent = {
+    view: 'preflight',
+    report,
+    focusIncompatible: options?.focusIncompatible,
+  };
+  pendingNavigationIntent = intent;
+
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    window.dispatchEvent(
+      new CustomEvent<DuNavigationIntent>(DU_NAVIGATE_EVENT, { detail: intent }),
+    );
+  }
+
+  if (hostSettingsOpener) {
+    try {
+      hostSettingsOpener();
+    } catch {
+      // Host navigation hook errors must never break the chat toolview card.
+    }
+  }
+}
+
+export function consumePendingNavigationIntent(): DuNavigationIntent | null {
+  const current = pendingNavigationIntent;
+  pendingNavigationIntent = null;
+  return current;
+}
+
+export function clearPendingNavigationIntent(): void {
+  pendingNavigationIntent = null;
+}
+
+export function formatErrorMessage(error: unknown, fallback = '操作失败，请稍后重试'): string {
+  if (error instanceof UpdateHelperApiError) {
+    return error.message || fallback;
+  }
+  if (error instanceof Error && error.message.trim().length > 0) {
+    return error.message;
+  }
+  return fallback;
+}
