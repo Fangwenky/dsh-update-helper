@@ -403,6 +403,9 @@ function discoverAvailableProfiles(
 
   const profiles: string[] = [];
   for (const entry of entries) {
+    if (entry === 'node_modules' || entry.startsWith('.')) {
+      continue;
+    }
     try {
       const safeName = validateSafeIdentifier(entry, 'profile');
       const candidatePath = p.join(profilesRoot, safeName);
@@ -569,6 +572,38 @@ function readPackageJsonSafe(
   } catch {
     return null;
   }
+}
+
+function extractMacOsElectronAppRoot(
+  execPath: string,
+  platform: NodeJS.Platform,
+  versions: Readonly<Record<string, string | undefined>>,
+): string | null {
+  if (platform !== 'darwin' || !execPath || CONTROL_CHARS_RE.test(execPath)) {
+    return null;
+  }
+  if (!versions.electron && !isElectronBinaryPath(execPath)) {
+    return null;
+  }
+  const normalized = normalizeSlashes(execPath);
+  if (!normalized.startsWith('/')) {
+    return null;
+  }
+  const resolved = path.posix.resolve(normalized);
+  const segments = resolved.split('/');
+  for (let i = 1; i < segments.length - 1; i += 1) {
+    const segment = segments[i];
+    const nextSegment = segments[i + 1];
+    if (
+      segment &&
+      segment.length > 4 &&
+      segment.toLowerCase().endsWith('.app') &&
+      nextSegment?.toLowerCase() === 'contents'
+    ) {
+      return segments.slice(0, i + 1).join('/');
+    }
+  }
+  return null;
 }
 
 function detectInstallDirFromAnchor(
@@ -763,11 +798,12 @@ export async function detectHostEnvironment(
     ? deps.resolveDshPackageJsonPath()
     : defaultResolveDshPackageJsonPath(platform, env, cwd, fileSystem);
 
-  const installDir = detectInstallDirFromAnchor(
-    anchorPackageJson,
-    deps.installDir !== undefined ? deps.installDir : env.DSH_INSTALL_DIR?.trim() || undefined,
-    platform,
-  );
+  const installDir =
+    detectInstallDirFromAnchor(
+      anchorPackageJson,
+      deps.installDir !== undefined ? deps.installDir : env.DSH_INSTALL_DIR?.trim() || undefined,
+      platform,
+    ) ?? extractMacOsElectronAppRoot(execPath, platform, versions);
 
   const electronHint =
     Boolean(versions.electron) ||
@@ -811,6 +847,7 @@ export async function detectHostEnvironment(
   const rawVersion =
     deps.hostDshVersion?.trim() ||
     env.DSH_VERSION?.trim() ||
+    env.DSH_CLIENT_VERSION?.trim() ||
     (anchorPkg?.name === '@deepseek-ai/dsh' ? anchorPkg.version?.trim() : undefined) ||
     '0.0.0';
   const dshVersion = semver.valid(rawVersion) ?? '0.0.0';
