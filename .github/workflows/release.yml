@@ -1,0 +1,286 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional release tag to verify and publish (e.g. v0.1.0). Leave empty to use the current ref.'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Verify & Publish npm Package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Validate release ref input
+        id: validate_ref
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_TAG:-}" ]; then
+            if [[ "${INPUT_TAG}" == *$'\n'* || "${INPUT_TAG}" == *$'\r'* ]]; then
+              echo "Invalid tag input: newline characters are not allowed." >&2
+              exit 1
+            fi
+            if [[ ! "${INPUT_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "Invalid tag input '${INPUT_TAG}': expected semver tag matching ^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$." >&2
+              exit 1
+            fi
+            echo "checkout_ref=refs/tags/${INPUT_TAG}" >> "$GITHUB_OUTPUT"
+            echo "requested_tag=${INPUT_TAG}" >> "$GITHUB_OUTPUT"
+            echo "Validated workflow_dispatch tag input: ${INPUT_TAG}"
+          else
+            echo "checkout_ref=${GITHUB_REF}" >> "$GITHUB_OUTPUT"
+            echo "requested_tag=" >> "$GITHUB_OUTPUT"
+            echo "Using default ref: ${GITHUB_REF}"
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.validate_ref.outputs.checkout_ref }}
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: 'https://registry.npmjs.org'
+          cache: 'npm'
+
+      - name: Verify package version & release tag
+        id: pkg
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          REQUESTED_TAG: ${{ steps.validate_ref.outputs.requested_tag }}
+        run: |
+          set -euo pipefail
+          PKG_NAME="$(node -p 'JSON.parse(require("node:fs").readFileSync("./package.json", "utf8")).name ?? ""')"
+          PKG_VERSION="$(node -p 'JSON.parse(require("node:fs").readFileSync("./package.json", "utf8")).version ?? ""')"
+
+          if [ -z "${PKG_NAME}" ]; then
+            echo "package.json is missing a valid package name." >&2
+            exit 1
+          fi
+          if [[ ! "${PKG_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "package.json version '${PKG_VERSION}' is empty or not valid semver." >&2
+            exit 1
+          fi
+
+          EFFECTIVE_TAG=""
+          if [ "${EVENT_NAME}" = "push" ] && [ "${REF_TYPE}" = "tag" ]; then
+            EFFECTIVE_TAG="${REF_NAME}"
+          elif [ -n "${REQUESTED_TAG:-}" ]; then
+            EFFECTIVE_TAG="${REQUESTED_TAG}"
+          elif [ "${REF_TYPE}" = "tag" ]; then
+            EFFECTIVE_TAG="${REF_NAME}"
+          fi
+
+          if [ -n "${EFFECTIVE_TAG}" ]; then
+            EXPECTED_TAG="v${PKG_VERSION}"
+            if [ "${EFFECTIVE_TAG}" != "${EXPECTED_TAG}" ]; then
+              echo "Release tag '${EFFECTIVE_TAG}' does not match package.json version '${EXPECTED_TAG}'." >&2
+              exit 1
+            fi
+            echo "Verified release tag ${EFFECTIVE_TAG} matches ${PKG_NAME}@${PKG_VERSION}"
+          else
+            echo "Manual dispatch without tag ref; proceeding with ${PKG_NAME}@${PKG_VERSION}"
+          fi
+
+          DIST_TAG=""
+          if [[ "${PKG_VERSION}" == *-* ]]; then
+            DIST_TAG="next"
+          fi
+
+          {
+            echo "name=${PKG_NAME}"
+            echo "version=${PKG_VERSION}"
+            echo "dist_tag=${DIST_TAG}"
+            echo "effective_tag=${EFFECTIVE_TAG}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Format check
+        run: npm run format:check
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Build distribution
+        run: npm run build
+
+      - name: Check distribution gates
+        run: npm run check:dist
+
+      - name: Audit npm tarball & clean consumer install smoke test
+        env:
+          PKG_VERSION: ${{ steps.pkg.outputs.version }}
+        run: |
+          set -euo pipefail
+          PACK_DIR="$(mktemp -d)"
+          SMOKE_DIR="$(mktemp -d)"
+          TMP_DSH_HOME="$(mktemp -d)"
+          trap 'rm -rf "$PACK_DIR" "$SMOKE_DIR" "$TMP_DSH_HOME"' EXIT
+
+          npm pack --pack-destination "$PACK_DIR"
+          TARBALL="$(find "$PACK_DIR" -maxdepth 1 -name '*.tgz' | head -n 1)"
+          if [ -z "${TARBALL}" ] || [ ! -f "${TARBALL}" ]; then
+            echo "Failed to locate packed npm tarball in ${PACK_DIR}." >&2
+            exit 1
+          fi
+
+          TARBALL_FILES="$(tar -tzf "$TARBALL")"
+
+          REQUIRED_ENTRIES=(
+            'package/lib/host/index.js'
+            'package/lib/client.js'
+            'package/lib/cli/bin.js'
+            'package/data/breaking-rules.json'
+            'package/cordis.patch.yml'
+            'package/README.md'
+            'package/README_CN.md'
+            'package/LICENSE'
+          )
+          for entry in "${REQUIRED_ENTRIES[@]}"; do
+            if ! grep -Fxq "${entry}" <<< "${TARBALL_FILES}"; then
+              echo "Missing required tarball entry: ${entry}" >&2
+              exit 1
+            fi
+          done
+
+          FORBIDDEN_PATTERNS=(
+            '^package/docs/'
+            '^package/test/'
+            '^package/src/'
+            '(^|/)\.env(\.|$)'
+          )
+          for pattern in "${FORBIDDEN_PATTERNS[@]}"; do
+            if grep -Eq "${pattern}" <<< "${TARBALL_FILES}"; then
+              echo "Forbidden tarball entry matched pattern '${pattern}':" >&2
+              grep -E "${pattern}" <<< "${TARBALL_FILES}" >&2
+              exit 1
+            fi
+          done
+
+          cd "$SMOKE_DIR"
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund "$TARBALL"
+
+          VERSION_OUT="$(./node_modules/.bin/dsh-update-helper --version)"
+          echo "Smoke --version output: ${VERSION_OUT}"
+          if ! grep -Fq "${PKG_VERSION}" <<< "${VERSION_OUT}"; then
+            echo "Expected CLI --version output '${VERSION_OUT}' to contain '${PKG_VERSION}'." >&2
+            exit 1
+          fi
+
+          DOCTOR_JSON="$(DSH_HOME="$TMP_DSH_HOME" ./node_modules/.bin/dsh-update-helper doctor --json)"
+          node -e '
+            const raw = process.argv[1];
+            const parsed = JSON.parse(raw);
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+              throw new Error("doctor --json did not return a JSON object");
+            }
+            if (typeof parsed.healthy !== "boolean") {
+              throw new Error("doctor --json output missing boolean healthy field");
+            }
+            console.log(`Smoke doctor --json passed (healthy=${parsed.healthy}, profile=${parsed.profile ?? "unknown"})`);
+          ' "$DOCTOR_JSON"
+
+      - name: Check npm registry publication status
+        id: registry_check
+        env:
+          PKG_NAME: ${{ steps.pkg.outputs.name }}
+          PKG_VERSION: ${{ steps.pkg.outputs.version }}
+        run: |
+          set -euo pipefail
+          ALREADY_PUBLISHED="$(node -e '
+            (async () => {
+              const name = process.env.PKG_NAME;
+              const version = process.env.PKG_VERSION;
+              const isScoped = name.startsWith("@");
+              const url = isScoped
+                ? `https://registry.npmjs.org/${encodeURIComponent(name)}`
+                : `https://registry.npmjs.org/${encodeURIComponent(name)}/${encodeURIComponent(version)}`;
+              const res = await fetch(url, {
+                headers: { accept: "application/json" },
+                signal: AbortSignal.timeout(15000),
+              });
+              if (res.status === 404) {
+                process.stdout.write("false");
+                return;
+              }
+              if (res.status === 200) {
+                if (isScoped) {
+                  const data = await res.json();
+                  const exists = Boolean(data && data.versions && Object.hasOwn(data.versions, version));
+                  process.stdout.write(exists ? "true" : "false");
+                } else {
+                  process.stdout.write("true");
+                }
+                return;
+              }
+              console.error(`Unexpected npm registry HTTP status ${res.status} for ${url}`);
+              process.exit(1);
+            })().catch((err) => {
+              console.error(`Failed to query npm registry: ${err instanceof Error ? err.message : String(err)}`);
+              process.exit(1);
+            });
+          ')"
+
+          echo "already_published=${ALREADY_PUBLISHED}" >> "$GITHUB_OUTPUT"
+          if [ "${ALREADY_PUBLISHED}" = "true" ]; then
+            echo "::notice::${PKG_NAME}@${PKG_VERSION} is already published on npm; skipping publish."
+          else
+            echo "${PKG_NAME}@${PKG_VERSION} is not yet published on npm; proceeding to publish."
+          fi
+
+      - name: Publish to npm
+        if: steps.registry_check.outputs.already_published != 'true'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          DIST_TAG: ${{ steps.pkg.outputs.dist_tag }}
+        run: |
+          set -euo pipefail
+          PUBLISH_ARGS=(--provenance --access public --registry https://registry.npmjs.org)
+          if [ -n "${DIST_TAG:-}" ]; then
+            PUBLISH_ARGS+=(--tag "${DIST_TAG}")
+          fi
+
+          if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "Publishing package to npm using NPM_TOKEN with provenance."
+            npm publish "${PUBLISH_ARGS[@]}"
+          elif [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+            echo "No NPM_TOKEN secret set; attempting npm OIDC trusted publishing."
+            unset NPM_CONFIG_USERCONFIG NODE_AUTH_TOKEN
+            npm install -g npm@latest
+            npm --version
+            npm publish "${PUBLISH_ARGS[@]}"
+          else
+            echo "Error: Neither NPM_TOKEN secret nor GitHub OIDC (ACTIONS_ID_TOKEN_REQUEST_URL) is available; cannot publish to npm." >&2
+            exit 1
+          fi
