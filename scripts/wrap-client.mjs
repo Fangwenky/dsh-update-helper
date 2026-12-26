@@ -45,6 +45,7 @@ async function main() {
     '  window.__ModuleLoader__.load({',
     "    id: 'dsh-update-helper',",
     '    factory: (require) => {',
+    "      'use strict';",
     '      const module = { exports: {} };',
     '      const exports = module.exports;',
     cjsBody,
