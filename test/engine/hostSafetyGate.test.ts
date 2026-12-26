@@ -1,6 +1,11 @@
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { HostEnvironmentInfo } from '../../src/core/types.js';
 import { evaluateHostSafetyGates, hasHardHostBlocker } from '../../src/engine/hostSafetyGate.js';
+
+const FAKE_DSH_HOME = path.join(os.tmpdir(), 'dsh-host-safety-gate-test', '.dsh');
+const FAKE_PROFILE_DIR = path.join(FAKE_DSH_HOME, 'profiles', 'web');
 
 function makeBaseEnv(overrides: Partial<HostEnvironmentInfo> = {}): HostEnvironmentInfo {
   return {
@@ -10,9 +15,9 @@ function makeBaseEnv(overrides: Partial<HostEnvironmentInfo> = {}): HostEnvironm
     dshVersion: '0.3.0',
     dshChannel: 'latest',
     installDir: '/usr/local/lib/node_modules/@deepseek-ai/dsh',
-    dshHomeDir: '/home/dev/.dsh',
+    dshHomeDir: FAKE_DSH_HOME,
     activeProfile: 'web',
-    profileDir: '/home/dev/.dsh/profiles/web',
+    profileDir: FAKE_PROFILE_DIR,
     availableProfiles: ['web'],
     nodeRuntime: {
       executablePath: '/usr/bin/node',
