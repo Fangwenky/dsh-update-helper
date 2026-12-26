@@ -195,6 +195,13 @@ describe('semverCompat (official evaluatePluginCompatibility replica)', () => {
         dependencySpec: 'https://github.com/owner/repo',
       }),
     ).toBe('github');
+    // Non-GitHub git+ URL must NOT bypass GitHub hostname validation
+    expect(
+      classifyPluginSource({
+        packageName: 'pkg',
+        dependencySpec: 'git+https://gitlab.com/org/repo.git',
+      }),
+    ).not.toBe('github');
     expect(
       classifyPluginSource({
         packageName: 'pkg',

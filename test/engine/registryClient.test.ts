@@ -376,4 +376,41 @@ describe('RegistryClient', () => {
       await client.findNpmCoUpgradeCandidate('pkg-bundle-mask', '1.0.0', '0.4.0-alpha.1'),
     ).toBeNull();
   });
+
+  it('[P1-2] normalizes loose currentVersion (v1.0.0 / 1.0.0+build.1) for comparison so same/older versions are never recommended', async () => {
+    const client = new RegistryClient({
+      fetchImpl: async (url) => {
+        const href = String(url);
+        if (href.endsWith('/pkg-same-or-older')) {
+          return jsonResponse({
+            versions: {
+              '0.9.0': { version: '0.9.0', engines: { dsh: '>=0.4.0-alpha.1' } },
+              '1.0.0': { version: '1.0.0', engines: { dsh: '>=0.4.0-alpha.1' } },
+            },
+          });
+        }
+        if (href.includes('/repos/alice/same-ver/releases/latest')) {
+          return jsonResponse({ tag_name: 'v1.0.0' });
+        }
+        if (href.includes('/alice/same-ver/v1.0.0/package.json')) {
+          return jsonResponse({
+            name: 'same-ver',
+            version: '1.0.0',
+            engines: { dsh: '>=0.4.0-alpha.1' },
+          });
+        }
+        return jsonResponse({}, 404);
+      },
+    });
+
+    expect(
+      await client.findNpmCoUpgradeCandidate('pkg-same-or-older', 'v1.0.0', '0.4.0-alpha.1'),
+    ).toBeNull();
+    expect(
+      await client.findNpmCoUpgradeCandidate('pkg-same-or-older', '1.0.0+build.1', '0.4.0-alpha.1'),
+    ).toBeNull();
+    expect(
+      await client.findGitHubCoUpgradeCandidate('github:alice/same-ver', 'v1.0.0', '0.4.0-alpha.1'),
+    ).toBeNull();
+  });
 });

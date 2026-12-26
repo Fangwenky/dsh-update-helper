@@ -480,7 +480,7 @@ function isPnpmGlobalPath(targetPath: string): boolean {
 
 function isExplicitNpmGlobalPath(targetPath: string, env: NodeJS.ProcessEnv): boolean {
   const normalized = normalizeSlashes(targetPath).toLowerCase();
-  if (!normalized.includes('/node_modules/@deepseek-ai/dsh')) {
+  if (!/\/node_modules\/@deepseek-ai\/dsh(?:\/|$)/.test(normalized)) {
     return false;
   }
 
@@ -644,10 +644,6 @@ function classifyDistribution(input: {
   }
 
   // 2. Inspect INSTALL_ANCHOR (@deepseek-ai/dsh/package.json or installDir)
-  if (anchorPkgName !== undefined && anchorPkgName !== '@deepseek-ai/dsh') {
-    return 'unknown';
-  }
-
   const anchorDir = anchorPackageJson
     ? getPathModule(platform).dirname(anchorPackageJson)
     : installDir;
@@ -671,6 +667,11 @@ function classifyDistribution(input: {
 
   if (hasGitAncestor(resolvedAnchor, platform, fileSystem)) {
     return 'git-source';
+  }
+
+  // For non-Electron/npx/git anchors, require verified package.json name === '@deepseek-ai/dsh'
+  if (anchorPackageJson !== null && anchorPkgName !== '@deepseek-ai/dsh') {
+    return 'unknown';
   }
 
   if (isPnpmGlobalPath(anchorDir) || isPnpmGlobalPath(resolvedAnchor)) {
@@ -810,9 +811,7 @@ export async function detectHostEnvironment(
   const rawVersion =
     deps.hostDshVersion?.trim() ||
     env.DSH_VERSION?.trim() ||
-    (anchorPkg?.name === '@deepseek-ai/dsh' || anchorPkg?.name === undefined
-      ? anchorPkg?.version?.trim()
-      : undefined) ||
+    (anchorPkg?.name === '@deepseek-ai/dsh' ? anchorPkg.version?.trim() : undefined) ||
     '0.0.0';
   const dshVersion = semver.valid(rawVersion) ?? '0.0.0';
   const dshChannel = inferDshChannel(dshVersion, env.DSH_CHANNEL);

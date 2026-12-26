@@ -446,6 +446,18 @@ function normalizeStrictSemver(raw: unknown): string | null {
   return normalized && normalized === raw ? normalized : null;
 }
 
+function normalizeVersionForComparison(raw: string): string | null {
+  if (
+    typeof raw !== 'string' ||
+    raw.length === 0 ||
+    raw.length > 128 ||
+    CONTROL_CHARS_RE.test(raw)
+  ) {
+    return null;
+  }
+  return semver.valid(raw.trim());
+}
+
 function sanitizeDisplayText(raw: unknown, maxLen: number): string | undefined {
   if (typeof raw !== 'string') {
     return undefined;
@@ -808,7 +820,7 @@ export class RegistryClient {
       return null;
     }
 
-    const currentValid = normalizeStrictSemver(currentVersion);
+    const currentValid = normalizeVersionForComparison(currentVersion);
     const versionEntries: Array<readonly [string, NpmPackumentVersion]> = [];
     for (const [verKey, meta] of Object.entries(packument.versions)) {
       if (isForbiddenRecordKey(verKey)) {
@@ -933,7 +945,7 @@ export class RegistryClient {
     if (!candidateVersion) {
       return null;
     }
-    const currentValid = normalizeStrictSemver(currentVersion);
+    const currentValid = normalizeVersionForComparison(currentVersion);
     if (currentValid && semver.lte(candidateVersion, currentValid)) {
       return null;
     }

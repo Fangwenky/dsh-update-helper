@@ -318,9 +318,16 @@ describe('hostDetector', () => {
     expect(dlxEnv.distribution).toBe('npx-ephemeral');
     expect(dlxEnv.canSelfUpgradeHostBinary).toBe(false);
 
-    // 3. Unrecognized anchor path or mismatched pkg.name falls back to unknown (NOT npm-global)
+    // 3. Unrecognized anchor path, missing pkg.name, or @deepseek-ai/dsh-plugin-foo boundary falls back to unknown
     const mysteryFs = createMemoryFs({
       '/tmp/random-dir/package.json': JSON.stringify({ name: 'not-dsh', version: '1.0.0' }),
+      '/usr/local/lib/node_modules/@deepseek-ai/dsh/package.json': JSON.stringify({
+        version: '0.3.0',
+      }),
+      '/usr/local/lib/node_modules/@deepseek-ai/dsh-plugin-foo/package.json': JSON.stringify({
+        name: '@deepseek-ai/dsh',
+        version: '0.3.0',
+      }),
     });
     const mysteryEnv = await detectHostEnvironment(
       { profile: 'web' },
@@ -336,6 +343,41 @@ describe('hostDetector', () => {
     );
     expect(mysteryEnv.distribution).toBe('unknown');
     expect(mysteryEnv.canSelfUpgradeHostBinary).toBe(false);
+
+    // Missing `name` in global anchor package.json must return unknown and NOT adopt its version
+    const missingNameEnv = await detectHostEnvironment(
+      { profile: 'web' },
+      {
+        platform: 'linux',
+        homeDir: '/home/dev',
+        env: {},
+        execPath: '/usr/bin/node',
+        versions: { node: '22.14.0' },
+        fs: mysteryFs,
+        resolveDshPackageJsonPath: () =>
+          '/usr/local/lib/node_modules/@deepseek-ai/dsh/package.json',
+      },
+    );
+    expect(missingNameEnv.distribution).toBe('unknown');
+    expect(missingNameEnv.canSelfUpgradeHostBinary).toBe(false);
+    expect(missingNameEnv.dshVersion).toBe('0.0.0');
+
+    // Sibling prefix @deepseek-ai/dsh-plugin-foo must NOT match /node_modules/@deepseek-ai/dsh boundary
+    const pluginPrefixEnv = await detectHostEnvironment(
+      { profile: 'web' },
+      {
+        platform: 'linux',
+        homeDir: '/home/dev',
+        env: {},
+        execPath: '/usr/bin/node',
+        versions: { node: '22.14.0' },
+        fs: mysteryFs,
+        resolveDshPackageJsonPath: () =>
+          '/usr/local/lib/node_modules/@deepseek-ai/dsh-plugin-foo/package.json',
+      },
+    );
+    expect(pluginPrefixEnv.distribution).toBe('unknown');
+    expect(pluginPrefixEnv.canSelfUpgradeHostBinary).toBe(false);
 
     // 4. Escaping profile symlink skipped safely via realpathSync check
     const baseMemFs = createMemoryFs({}, [

@@ -472,7 +472,7 @@ export function classifyPluginSource(input: ClassifyPluginSourceInput): PluginSo
   }
 
   // GitHub repos (validated hostname, excluding /releases/download/)
-  if (isGitHubUrlOrSpec(spec) || specLower.startsWith('git+') || isGitHubUrlOrSpec(resolved)) {
+  if (isGitHubUrlOrSpec(spec) || isGitHubUrlOrSpec(resolved)) {
     return 'github';
   }
 
