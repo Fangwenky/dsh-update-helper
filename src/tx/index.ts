@@ -454,6 +454,12 @@ export function createTransactionService(
             await removeQuarantineOverridesFile(dshHomeDir, controlFiles.cordisPatch, [
               { packageName: safePkg, id: quarantinedRec.id, previousEnabled: true },
             ]);
+            // [P2-2]: If the plugin was originally disabled before quarantine, explicitly flip it enabled now.
+            if (!quarantinedRec.previousEnabled) {
+              await patchCordisPatchFile(dshHomeDir, controlFiles.cordisPatch, [
+                { packageName: safePkg, id: quarantinedRec.id, enabled: true },
+              ]);
+            }
             await removeQuarantineRecord(dshHomeDir, profile, safePkg, { now });
           } else {
             await patchCordisPatchFile(dshHomeDir, controlFiles.cordisPatch, [

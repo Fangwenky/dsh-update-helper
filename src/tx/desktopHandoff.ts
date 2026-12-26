@@ -6,6 +6,7 @@ import {
   type PendingDesktopPlan,
   type UpgradeExecutionState,
   type UpgradePlan,
+  type UpgradePlanPluginAction,
   type UpgradeStepState,
   assertPathWithinRoot,
   atomicWriteFile,
@@ -21,6 +22,7 @@ import {
   loadUpgradePlan,
   runTransactionalPluginCoUpgrades,
   updateStepInList,
+  validatePlanAction,
   writeExecutionState,
 } from './cliSupervisor.js';
 import { type LockfileDeps, safeReadRegularFileUtf8, withLock } from './lockfile.js';
@@ -100,9 +102,8 @@ function isValidPendingDesktopPlan(value: unknown): value is PendingDesktopPlan 
     }
     for (const action of obj.coUpgradePlugins) {
       if (!action || typeof action !== 'object' || Array.isArray(action)) return false;
-      const pkg = (action as { packageName?: unknown }).packageName;
-      if (typeof pkg !== 'string') return false;
-      validateNpmPackageName(pkg);
+      const validated = validatePlanAction(action as UpgradePlanPluginAction);
+      if (validated.action !== 'co-upgrade') return false;
     }
   } catch {
     return false;

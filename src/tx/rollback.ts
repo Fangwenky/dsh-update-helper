@@ -162,13 +162,19 @@ export function resolvePackageManagerInvocation(
     const nodeDir = path.dirname(nodeExec);
 
     if (kind === 'pnpm') {
-      // [P0-10]: Prefer official standalone native Windows PE `pnpm.exe` (works with shell: false!).
+      // [P0-10][P2-1]: Prefer official standalone native Windows PE `pnpm.exe` (works with shell: false!),
+      // including Winget/Scoop/Chocolatey directories in PATH/Path.
+      const pathEntries = (env.PATH ?? env.Path ?? '')
+        .split(';')
+        .map((segment) => segment.trim())
+        .filter((segment) => segment.length > 0);
       const exeCandidates: string[] = [
         ...(env.PNPM_HOME ? [path.join(env.PNPM_HOME, 'pnpm.exe')] : []),
         ...(env.LOCALAPPDATA ? [path.join(env.LOCALAPPDATA, 'pnpm', 'pnpm.exe')] : []),
         ...(env.USERPROFILE
           ? [path.join(env.USERPROFILE, 'AppData', 'Local', 'pnpm', 'pnpm.exe')]
           : []),
+        ...pathEntries.map((dir) => path.join(dir, 'pnpm.exe')),
       ];
       for (const exe of exeCandidates) {
         if (fs.existsSync(exe)) {

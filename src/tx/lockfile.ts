@@ -441,6 +441,9 @@ async function reclaimStaleLockSafely(params: {
   readonly expectedRaw: string;
   readonly expectedToken?: string;
   readonly currentPid: number;
+  readonly currentHostname: string;
+  readonly staleTtlMs?: number;
+  readonly enforcePartialGrace?: boolean;
   readonly now: () => Date;
   readonly checkAlive: PidAliveChecker;
 }): Promise<boolean> {
@@ -451,6 +454,9 @@ async function reclaimStaleLockSafely(params: {
     expectedRaw,
     expectedToken,
     currentPid,
+    currentHostname,
+    staleTtlMs,
+    enforcePartialGrace = true,
     now,
     checkAlive,
   } = params;
@@ -538,13 +544,31 @@ async function reclaimStaleLockSafely(params: {
       return true;
     }
 
+    const currentParsed = parseLockRecord(currentRaw);
     if (expectedToken !== undefined) {
-      const currentParsed = parseLockRecord(currentRaw);
       if (!currentParsed || currentParsed.token !== expectedToken) {
         return false;
       }
     } else if (currentRaw !== expectedRaw) {
       return false;
+    }
+
+    // [P0-1]: Re-verify staleness / partial-write grace INSIDE lock.reclaim before unlinking.
+    if (currentParsed !== null) {
+      const recheck = evaluateRecordStaleness(currentParsed, {
+        checkAlive,
+        nowMs: now().getTime(),
+        currentHostname,
+        staleTtlMs,
+      });
+      if (!recheck.isStale) {
+        return false;
+      }
+    } else if (enforcePartialGrace) {
+      const fileAgeMs = Math.max(0, Date.now() - currentStat.mtimeMs);
+      if (fileAgeMs < PARTIAL_FILE_GRACE_MS) {
+        return false;
+      }
     }
 
     await fs.promises.unlink(lockPath).catch((err) => {
@@ -734,6 +758,9 @@ export async function acquireLock(options: AcquireLockOptions): Promise<LockHand
         expectedStat: existingStat,
         expectedRaw: existingRaw,
         currentPid,
+        currentHostname,
+        staleTtlMs: options.staleTtlMs,
+        enforcePartialGrace: false,
         now,
         checkAlive,
       });
@@ -758,6 +785,8 @@ export async function acquireLock(options: AcquireLockOptions): Promise<LockHand
         expectedRaw: existingRaw,
         expectedToken: existing.token,
         currentPid,
+        currentHostname,
+        staleTtlMs: options.staleTtlMs,
         now,
         checkAlive,
       });
@@ -805,6 +834,7 @@ export async function cleanStaleLockfile(
   const checkAlive = deps.isPidAlive ?? defaultIsPidAlive;
   const now = deps.now ?? (() => new Date());
   const currentPid = deps.currentPid ?? process.pid;
+  const currentHostname = deps.hostname ?? os.hostname();
 
   let stat: fs.Stats;
   let raw: string | null;
@@ -820,7 +850,26 @@ export async function cleanStaleLockfile(
   if (raw === null) {
     return false;
   }
+
+  // [P0-1]: Re-evaluate staleness & partial-write grace on the freshly read lock before reclaiming.
   const parsed = parseLockRecord(raw);
+  if (parsed !== null) {
+    const staleness = evaluateRecordStaleness(parsed, {
+      checkAlive,
+      nowMs: now().getTime(),
+      currentHostname,
+      staleTtlMs: deps.staleTtlMs,
+    });
+    if (!staleness.isStale) {
+      return false;
+    }
+  } else {
+    const fileAgeMs = Math.max(0, Date.now() - stat.mtimeMs);
+    if (fileAgeMs < PARTIAL_FILE_GRACE_MS) {
+      return false;
+    }
+  }
+
   return reclaimStaleLockSafely({
     lockPath: inspection.lockPath,
     reclaimPath,
@@ -828,6 +877,9 @@ export async function cleanStaleLockfile(
     expectedRaw: raw,
     expectedToken: parsed?.token,
     currentPid,
+    currentHostname,
+    staleTtlMs: deps.staleTtlMs,
+    enforcePartialGrace: true,
     now,
     checkAlive,
   });

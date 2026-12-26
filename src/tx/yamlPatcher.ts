@@ -365,13 +365,44 @@ function buildQuarantineMarker(packageName: string): string {
   return `${QUARANTINE_MARKER_PREFIX}${packageName}`;
 }
 
+function commentContainsExactMarker(comment: string | null | undefined, marker: string): boolean {
+  if (!comment) {
+    return false;
+  }
+  return comment.split(/\r?\n/).some((line) => line.trim() === marker);
+}
+
+function stripExactMarkerFromComment(
+  comment: string | null | undefined,
+  marker: string,
+): string | null {
+  if (!comment) {
+    return null;
+  }
+  const kept = comment.split(/\r?\n/).filter((line) => line.trim() !== marker);
+  return kept.length > 0 ? kept.join('\n') : null;
+}
+
 function hasQuarantineMarker(
   node: { commentBefore?: string | null; comment?: string | null },
   marker: string,
 ): boolean {
-  const before = node.commentBefore ?? '';
-  const inline = node.comment ?? '';
-  return before.includes(marker) || inline.includes(marker);
+  return (
+    commentContainsExactMarker(node.commentBefore, marker) ||
+    commentContainsExactMarker(node.comment, marker)
+  );
+}
+
+function stripQuarantineMarker(
+  node: { commentBefore?: string | null; comment?: string | null },
+  marker: string,
+): void {
+  if (node.commentBefore !== undefined) {
+    node.commentBefore = stripExactMarkerFromComment(node.commentBefore, marker);
+  }
+  if (node.comment !== undefined) {
+    node.comment = stripExactMarkerFromComment(node.comment, marker);
+  }
 }
 
 function parseOrCreateDocument(rawYaml: string): Document {
@@ -608,7 +639,11 @@ export function applyQuarantineOverridesYaml(
           if (!disabledPair || !isJsTaggedScalar(disabledPair.value)) {
             setMapDisabledFlag(existingPair.value, false);
           }
-          if (isScalar(existingPair.key) && !hasQuarantineMarker(existingPair.key, marker)) {
+          const hasExistingMarker =
+            (isScalar(existingPair.key) && hasQuarantineMarker(existingPair.key, marker)) ||
+            (pluginsPair.value.items[0] === existingPair &&
+              hasQuarantineMarker(pluginsPair.value, marker));
+          if (isScalar(existingPair.key) && !hasExistingMarker) {
             existingPair.key.commentBefore = existingPair.key.commentBefore
               ? `${existingPair.key.commentBefore}\n ${marker}`
               : ` ${marker}`;
@@ -617,8 +652,14 @@ export function applyQuarantineOverridesYaml(
           const entryMap = new YAMLMap();
           entryMap.add(new Pair(new Scalar('disabled'), new Scalar(true)));
           existingPair.value = entryMap;
-          if (isScalar(existingPair.key)) {
-            existingPair.key.commentBefore = ` ${marker}`;
+          const hasExistingMarker =
+            (isScalar(existingPair.key) && hasQuarantineMarker(existingPair.key, marker)) ||
+            (pluginsPair.value.items[0] === existingPair &&
+              hasQuarantineMarker(pluginsPair.value, marker));
+          if (isScalar(existingPair.key) && !hasExistingMarker) {
+            existingPair.key.commentBefore = existingPair.key.commentBefore
+              ? `${existingPair.key.commentBefore}\n ${marker}`
+              : ` ${marker}`;
           }
         }
         updatedPackages.push(entry.packageName);
@@ -685,12 +726,9 @@ export function removeQuarantineOverridesYaml(
       for (let i = rootInfo.seq.items.length - 1; i >= 0; i -= 1) {
         const item = rootInfo.seq.items[i];
         if (isMap(item) && hasQuarantineMarker(item, marker)) {
-          if (entry.previousEnabled) {
-            rootInfo.seq.items.splice(i, 1);
-          } else {
-            // Preserve disabled state if plugin was already disabled prior to quarantine, stripping quarantine marker.
-            item.commentBefore = null;
-          }
+          // Always remove the synthetic `- update:` override appended by dsh-update-helper
+          // so no unmarked `disabled: true` entry lingers in cordis.patch.yml.
+          rootInfo.seq.items.splice(i, 1);
           removedAny = true;
         }
       }
@@ -726,11 +764,7 @@ export function removeQuarantineOverridesYaml(
       for (let i = pluginsPair.value.items.length - 1; i >= 0; i -= 1) {
         const item = pluginsPair.value.items[i];
         if (isMap(item) && hasQuarantineMarker(item, marker)) {
-          if (entry.previousEnabled) {
-            pluginsPair.value.items.splice(i, 1);
-          } else {
-            item.commentBefore = null;
-          }
+          pluginsPair.value.items.splice(i, 1);
           removedAny = true;
         }
       }
@@ -743,19 +777,34 @@ export function removeQuarantineOverridesYaml(
       );
       if (pairIdx >= 0) {
         const pair = pluginsPair.value.items[pairIdx];
-        if (isPair(pair) && isScalar(pair.key) && hasQuarantineMarker(pair.key, marker)) {
+        const hasMarkerOnEntry =
+          isPair(pair) &&
+          isScalar(pair.key) &&
+          (hasQuarantineMarker(pair.key, marker) ||
+            (pairIdx === 0 && hasQuarantineMarker(pluginsPair.value, marker)));
+        if (isPair(pair) && isScalar(pair.key) && hasMarkerOnEntry) {
+          stripQuarantineMarker(pair.key, marker);
+          if (pairIdx === 0) {
+            stripQuarantineMarker(pluginsPair.value, marker);
+          }
           if (entry.previousEnabled && isMap(pair.value)) {
-            const nonDisabledKeys = pair.value.items.filter(
-              (k) => !(isPair(k) && isScalar(k.key) && k.key.value === 'disabled'),
-            );
-            if (nonDisabledKeys.length === 0) {
-              pluginsPair.value.items.splice(pairIdx, 1);
-            } else {
-              pair.value.delete('disabled');
-              pair.key.commentBefore = null;
+            const disabledPair = getPairByKey(pair.value, 'disabled');
+            const hasJsGuard = Boolean(disabledPair && isJsTaggedScalar(disabledPair.value));
+            if (!hasJsGuard) {
+              const nonDisabledKeys = pair.value.items.filter(
+                (k) => !(isPair(k) && isScalar(k.key) && k.key.value === 'disabled'),
+              );
+              const hasUserComments = Boolean(
+                pair.key.commentBefore ||
+                  pair.key.comment ||
+                  (pairIdx === 0 && pluginsPair.value.commentBefore),
+              );
+              if (nonDisabledKeys.length === 0 && !hasUserComments) {
+                pluginsPair.value.items.splice(pairIdx, 1);
+              } else {
+                pair.value.delete('disabled');
+              }
             }
-          } else if (isScalar(pair.key)) {
-            pair.key.commentBefore = null;
           }
           removedPackages.push(entry.packageName);
         }

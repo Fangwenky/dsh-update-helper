@@ -232,10 +232,19 @@ export async function waitForPidExit(
   return { waitedMs, settledMs: settleDelayMs };
 }
 
-function validatePlanAction(action: UpgradePlanPluginAction): UpgradePlanPluginAction {
+export function validatePlanAction(action: UpgradePlanPluginAction): UpgradePlanPluginAction {
   const pkg = validateNpmPackageName(action.packageName);
+  if (typeof action.id !== 'string' || action.id.length === 0) {
+    throw new Error(`Invalid plugin plan action id for ${pkg}.`);
+  }
+  if (typeof action.currentVersion !== 'string' || action.currentVersion.length === 0) {
+    throw new Error(`Invalid plugin plan currentVersion for ${pkg}.`);
+  }
   if (!VALID_DECISIONS.has(action.action)) {
     throw new Error(`Invalid plugin plan action "${String(action.action)}" for ${pkg}.`);
+  }
+  if (action.source !== undefined && action.source !== 'npm' && action.source !== 'github') {
+    throw new Error(`Invalid plugin plan source "${String(action.source)}" for ${pkg}.`);
   }
   let targetVersion = action.targetVersion;
   if (action.action === 'co-upgrade') {
@@ -376,6 +385,36 @@ export async function loadUpgradePlan(
   }
 }
 
+const VALID_STEP_IDS = new Set<UpgradeStepId>([
+  'snapshot',
+  'quarantine',
+  'co-upgrade',
+  'host-upgrade',
+  'watchdog',
+]);
+const VALID_STEP_STATUSES = new Set<UpgradeStepState['status']>([
+  'pending',
+  'running',
+  'completed',
+  'failed',
+  'skipped',
+  'waiting-user',
+]);
+
+function isValidStepState(value: unknown): value is UpgradeStepState {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return false;
+  }
+  const step = value as Record<string, unknown>;
+  return (
+    typeof step.id === 'string' &&
+    VALID_STEP_IDS.has(step.id as UpgradeStepId) &&
+    typeof step.title === 'string' &&
+    typeof step.status === 'string' &&
+    VALID_STEP_STATUSES.has(step.status as UpgradeStepState['status'])
+  );
+}
+
 function isValidExecutionState(value: unknown): value is UpgradeExecutionState {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     return false;
@@ -392,16 +431,25 @@ function isValidExecutionState(value: unknown): value is UpgradeExecutionState {
     typeof obj.phase !== 'string' ||
     !VALID_PHASES.has(obj.phase as UpgradeExecutionPhase) ||
     typeof obj.progressPercent !== 'number' ||
+    !Number.isFinite(obj.progressPercent) ||
     !Array.isArray(obj.steps) ||
+    !obj.steps.every(isValidStepState) ||
     typeof obj.startedAt !== 'string' ||
     typeof obj.updatedAt !== 'string'
   ) {
+    return false;
+  }
+  if (obj.snapshotId !== undefined && typeof obj.snapshotId !== 'string') {
     return false;
   }
   try {
     validateSafeIdentifier(obj.executionId, 'executionId');
     validateSafeIdentifier(obj.planId, 'planId');
     validateSafeIdentifier(obj.profile, 'profile');
+    validateSemverVersion(obj.targetDshVersion);
+    if (obj.snapshotId !== undefined) {
+      validateSafeIdentifier(obj.snapshotId, 'snapshotId');
+    }
   } catch {
     return false;
   }

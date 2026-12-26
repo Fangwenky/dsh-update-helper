@@ -28,6 +28,7 @@ import {
   LockConflictError,
   SafeReadFileError,
   acquireLock,
+  cleanStaleLockfile,
   inspectLockfile,
 } from '../../src/tx/lockfile.js';
 import {
@@ -53,9 +54,11 @@ import {
 import { isAllowedHealthUrl, runWatchdog } from '../../src/tx/watchdog.js';
 import {
   YamlPatchError,
+  applyQuarantineOverridesYaml,
   listCordisPatchEntries,
   mergeFatalRecoveryBackupYaml,
   patchCordisYaml,
+  removeQuarantineOverridesYaml,
 } from '../../src/tx/yamlPatcher.js';
 
 function makeEnv(
@@ -762,5 +765,240 @@ describe('tx Round 2 security & reliability hardening (P0/P1/P2 regressions)', (
     expect(partialRestore.restored).toEqual(['valid-pkg']);
     expect(partialRestore.failed).toHaveLength(1);
     expect(partialRestore.failed[0]?.packageName).toBe('INVALID_UPPERCASE_PKG');
+  });
+
+  it('[Round2-P0-1] cleanStaleLockfile eliminates TOCTOU race and refuses to unlink a newly acquired live lock or fresh partial write', async () => {
+    const lockPath = resolveUpdateHelperPaths(tmpDir).lockFile;
+    await fs.promises.mkdir(path.dirname(lockPath), { recursive: true });
+
+    // 1. Seed a stale zombie lock (PID 9001 dead).
+    await fs.promises.writeFile(
+      lockPath,
+      JSON.stringify({
+        pid: 9001,
+        startedAt: '2026-04-01T00:00:00.000Z',
+        operation: 'old-op',
+        profile: 'web',
+        hostname: 'test-box',
+        token: 'dead-token',
+      }),
+      'utf8',
+    );
+
+    // Simulate a concurrent process acquiring a fresh LIVE lock (PID 9002) right between
+    // inspectLockfile() and cleanStaleLockfile()'s re-read!
+    let injectedRace = false;
+    const cleaned = await cleanStaleLockfile(tmpDir, {
+      hostname: 'test-box',
+      isPidAlive: (pid) => {
+        if (pid === 9001 && !injectedRace) {
+          injectedRace = true;
+          fs.writeFileSync(
+            lockPath,
+            JSON.stringify({
+              pid: 9002,
+              startedAt: '2026-04-01T00:01:00.000Z',
+              operation: 'new-live-op',
+              profile: 'web',
+              hostname: 'test-box',
+              token: 'live-token',
+            }),
+            'utf8',
+          );
+          return false;
+        }
+        return pid === 9002;
+      },
+    });
+
+    expect(cleaned).toBe(false);
+    expect(fs.existsSync(lockPath)).toBe(true);
+    const surviving = JSON.parse(await fs.promises.readFile(lockPath, 'utf8'));
+    expect(surviving.pid).toBe(9002);
+    expect(surviving.token).toBe('live-token');
+
+    // 2. Freshly written partial/incomplete JSON (< PARTIAL_FILE_GRACE_MS) must NOT be deleted immediately.
+    await fs.promises.writeFile(lockPath, '{"pid": 123', 'utf8');
+    const cleanedPartial = await cleanStaleLockfile(tmpDir, { hostname: 'test-box' });
+    expect(cleanedPartial).toBe(false);
+    expect(fs.existsSync(lockPath)).toBe(true);
+  });
+
+  it('[Round2-P1-1] quarantine markers prevent foo/foo-bar prefix collision, protect plugins YAMLMap !!js guards/comments, and clean synthetic seq overrides', () => {
+    // 1. Coexisting `foo` and `foo-bar` in YAMLSeq: quarantining both and removing `foo` MUST keep `foo-bar` quarantined!
+    const qBoth = applyQuarantineOverridesYaml('', [
+      { packageName: 'foo-bar' },
+      { packageName: 'foo' },
+    ]);
+    const afterRemoveFoo = removeQuarantineOverridesYaml(qBoth.yaml, [
+      { packageName: 'foo', previousEnabled: true },
+    ]);
+    expect(afterRemoveFoo.removedPackages).toEqual(['foo']);
+    expect(afterRemoveFoo.yaml).toContain('dsh-update-helper:quarantine:foo-bar');
+    expect(afterRemoveFoo.yaml).not.toContain('dsh-update-helper:quarantine:foo\n');
+
+    // Removing synthetic seq entry when `previousEnabled: false` MUST also remove the synthetic `- update:` item (not leave unmarked `disabled: true`).
+    const afterRemoveFooBar = removeQuarantineOverridesYaml(afterRemoveFoo.yaml, [
+      { packageName: 'foo-bar', previousEnabled: false },
+    ]);
+    expect(afterRemoveFooBar.yaml).not.toContain('foo-bar');
+    expect(afterRemoveFooBar.yaml).not.toContain('disabled: true');
+
+    // 2. Root `plugins: YAMLMap` with `!!js` guard AND user comment: quarantine + restore MUST preserve BOTH!
+    const mapWithJsAndComment = `plugins:
+  # user custom note for helper
+  dsh-update-helper:
+    disabled: !!js "[...ctx.loader.entries()].some((e) => e.options.id !== 'dsh-update-helper' && !e.disabled)"
+  # user custom note for foo
+  foo:
+    config:
+      retries: 2
+`;
+    const quarantinedMap = applyQuarantineOverridesYaml(mapWithJsAndComment, [
+      { packageName: 'dsh-update-helper' },
+      { packageName: 'foo' },
+    ]);
+    expect(quarantinedMap.preservedJsTags).toBe(1);
+    expect(quarantinedMap.yaml).toContain('# user custom note for helper');
+    expect(quarantinedMap.yaml).toContain('# user custom note for foo');
+
+    const restoredMap = removeQuarantineOverridesYaml(quarantinedMap.yaml, [
+      { packageName: 'dsh-update-helper', previousEnabled: true },
+      { packageName: 'foo', previousEnabled: true },
+    ]);
+    expect(restoredMap.preservedJsTags).toBe(1);
+    expect(restoredMap.yaml).toContain('disabled: !!js');
+    expect(restoredMap.yaml).toContain('# user custom note for helper');
+    expect(restoredMap.yaml).toContain('# user custom note for foo');
+    expect(restoredMap.yaml).not.toContain('dsh-update-helper:quarantine:');
+    expect(restoredMap.yaml).toContain('retries: 2');
+  });
+
+  it('[Round2-P1-2] rejects malicious sub-items in pending-plan.json and execution-state.json', async () => {
+    const helperPaths = resolveUpdateHelperPaths(tmpDir);
+    await fs.promises.mkdir(helperPaths.rootDir, { recursive: true });
+
+    // Malicious `coUpgradePlugins` item with shell injection in targetVersion.
+    await fs.promises.writeFile(
+      helperPaths.pendingPlanFile,
+      JSON.stringify({
+        planId: 'plan-mal-1',
+        snapshotId: 'snap-mal-1',
+        createdAt: '2026-04-01T00:00:00.000Z',
+        updatedAt: '2026-04-01T00:00:00.000Z',
+        profile: 'desktop',
+        fromDshVersion: '0.3.2',
+        targetDshVersion: '0.4.0',
+        quarantinedPlugins: [],
+        status: 'awaiting-desktop-restart',
+        coUpgradePlugins: [
+          {
+            id: 'evil',
+            packageName: 'valid-pkg',
+            action: 'co-upgrade',
+            currentVersion: '1.0.0',
+            source: 'github',
+            targetVersion: 'github:owner/repo#main;rm -rf /',
+          },
+        ],
+      }),
+      'utf8',
+    );
+    expect(await checkPendingDesktopPlan(tmpDir)).toBeNull();
+
+    // Malicious `execution-state.json` with path-traversal snapshotId and malformed steps entry.
+    await fs.promises.writeFile(
+      helperPaths.executionStateFile,
+      JSON.stringify({
+        executionId: 'exec-mal-1',
+        planId: 'plan-mal-1',
+        track: 'cli-detached',
+        profile: 'web',
+        fromDshVersion: '0.3.2',
+        targetDshVersion: '0.4.0',
+        phase: 'running',
+        progressPercent: 50,
+        snapshotId: '../escape',
+        steps: [{ id: 'snapshot', title: 'ok', status: 'running' }],
+        startedAt: '2026-04-01T00:00:00.000Z',
+        updatedAt: '2026-04-01T00:00:00.000Z',
+      }),
+      'utf8',
+    );
+    expect(await readExecutionState(tmpDir)).toBeNull();
+
+    // Malformed `steps[]` item (invalid step id / status).
+    await fs.promises.writeFile(
+      helperPaths.executionStateFile,
+      JSON.stringify({
+        executionId: 'exec-mal-2',
+        planId: 'plan-mal-1',
+        track: 'cli-detached',
+        profile: 'web',
+        fromDshVersion: '0.3.2',
+        targetDshVersion: '0.4.0',
+        phase: 'running',
+        progressPercent: 50,
+        steps: [{ id: 'bogus-step', title: 'bad', status: 'invalid-status' }],
+        startedAt: '2026-04-01T00:00:00.000Z',
+        updatedAt: '2026-04-01T00:00:00.000Z',
+      }),
+      'utf8',
+    );
+    expect(await readExecutionState(tmpDir)).toBeNull();
+  });
+
+  it('[Round2-P2-1][Round2-P2-2] discovers Windows pnpm.exe via PATH/Path and force-enables previously disabled quarantined plugin via togglePlugin', async () => {
+    // [P2-1]: Winget/Scoop/Chocolatey pnpm.exe on Windows env.Path!
+    const scoopDir = path.join(tmpDir, 'scoop-shims');
+    const scoopPnpmExe = path.join(scoopDir, 'pnpm.exe');
+    await fs.promises.mkdir(scoopDir, { recursive: true });
+    await fs.promises.writeFile(scoopPnpmExe, 'MZ', 'utf8');
+
+    const pathInv = resolvePackageManagerInvocation('pnpm', {
+      platform: 'win32',
+      env: { Path: `C:\\nonexistent;${scoopDir}` },
+    });
+    expect(pathInv.bin).toBe(scoopPnpmExe);
+    expect(pathInv.prefixArgs).toEqual([]);
+
+    // [P2-2]: Plugin was originally disabled (`disabled: true`) before quarantine (`previousEnabled: false`).
+    const control = resolveProfileControlFiles(tmpDir, 'desktop');
+    await fs.promises.mkdir(control.profileDir, { recursive: true });
+    await fs.promises.writeFile(
+      control.cordisPatch,
+      '- insert:\n    - id: dormant-plugin\n      name: dormant-plugin\n      disabled: true\n',
+      'utf8',
+    );
+    await quarantinePlugins(tmpDir, 'desktop', [
+      {
+        id: 'dormant-plugin',
+        packageName: 'dormant-plugin',
+        previousVersion: '1.0.0',
+        previousEnabled: false,
+        reason: 'Incompatible',
+        targetDshVersion: '0.4.0',
+      },
+    ]);
+
+    const service = createTransactionService({
+      dshHomeDir: tmpDir,
+      defaultProfile: 'desktop',
+      getEnvironment: () =>
+        makeEnv(tmpDir, { distribution: 'electron-desktop', activeProfile: 'desktop' }),
+    });
+    const res = await service.togglePlugin({
+      profile: 'desktop',
+      packageName: 'dormant-plugin',
+      enabled: true,
+      forceEnableQuarantined: true,
+    });
+    expect(res).toEqual({ packageName: 'dormant-plugin', enabled: true });
+    expect(await service.listQuarantined({ profile: 'desktop' })).toEqual([]);
+
+    // Verify `dormant-plugin` is now genuinely enabled (`disabled: false`) in cordis.patch.yml!
+    const finalYaml = await fs.promises.readFile(control.cordisPatch, 'utf8');
+    const entries = listCordisPatchEntries(finalYaml).filter((e) => e.name === 'dormant-plugin');
+    expect(entries[entries.length - 1]?.disabled).toBe(false);
   });
 });
