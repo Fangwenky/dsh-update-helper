@@ -16,12 +16,14 @@ import {
   type DshNodeHttpResponseLike,
   type DshWebRouteDefinition,
   type DshWebServerLike,
+  type PluginUpdateItemDto,
   type PreflightOptions,
   type PreflightService,
   type RestoreQuarantinedInput,
   type RollbackInput,
   type StatusResponseDto,
   type TransactionService,
+  type UpdatePluginsInput,
   safeGetOptionalService,
 } from '../core/contracts.js';
 import type {
@@ -78,6 +80,7 @@ export const DEFAULT_BODY_READ_TIMEOUT_MS = 15_000;
 const MAX_NOTE_LENGTH = 500;
 const MAX_REASON_LENGTH = 500;
 const MAX_BATCH_ITEMS = 200;
+const MAX_PLUGIN_UPDATE_ITEMS = 50;
 const MAX_PLAN_ACTIONS = 500;
 const MAX_ROUTE_DISPLAY_LENGTH = 120;
 
@@ -1132,6 +1135,20 @@ function mapErrorToResponse(error: unknown, logger?: DshLoggerLike): DshHttpResp
     );
   }
 
+  if (rawCode === 'INCOMPATIBLE_PLUGIN_UPDATE') {
+    logger?.warn('[dsh-update-helper/httpApi] Incompatible plugin update:', rawMessage);
+    return jsonError(
+      409,
+      'INCOMPATIBLE_PLUGIN_UPDATE',
+      'Requested plugin update is incompatible with the current DeepSeek Harness version.',
+    );
+  }
+
+  if (rawCode === 'INVALID_PLUGIN_UPDATE_REQUEST') {
+    logger?.warn('[dsh-update-helper/httpApi] Invalid plugin update request:', rawMessage);
+    return jsonError(400, 'INVALID_REQUEST', 'Invalid plugin update request parameters.');
+  }
+
   if (LOCK_ERROR_CODES.has(rawCode) || numericStatus === 409) {
     logger?.warn('[dsh-update-helper/httpApi] Lock conflict:', rawCode || '409', rawMessage);
     return jsonError(
@@ -1230,7 +1247,7 @@ function wrapRouteHandler(
 }
 
 /**
- * Builds all 11 canonical Host HTTP API route definitions mounted under `/dsh-update-helper/api/*`.
+ * Builds all 12 canonical Host HTTP API route definitions mounted under `/dsh-update-helper/api/*`.
  * Every route strictly declares `auth: 'required'` and enforces same-origin / CSRF protection.
  */
 export function createHostHttpRoutes(
@@ -1248,6 +1265,8 @@ export function createHostHttpRoutes(
         const preflight = requirePreflight(deps.preflight);
         const tx = requireTx(deps.tx);
         const profile = parseOptionalProfile(getQueryParam(req, 'profile'));
+        const forceRefreshParam = getQueryParam(req, 'forceRefresh');
+        const forceRefresh = forceRefreshParam === 'true' || forceRefreshParam === '1';
 
         const [env, preferences, quarantined, snapshots, executionState, pendingDesktopPlan] =
           await Promise.all([
@@ -1261,16 +1280,21 @@ export function createHostHttpRoutes(
 
         const releaseInfo = await preflight.getLatestReleaseInfo({
           channel: preferences.preferredChannel ?? env.dshChannel,
+          ...(forceRefresh ? { forceRefresh: true } : {}),
         });
 
-        let latestReport = state.getLatestReport(env.activeProfile);
+        let latestReport = forceRefresh ? null : state.getLatestReport(env.activeProfile);
         if (!latestReport) {
           try {
             latestReport = await preflight.runPreflight({
               profile: env.activeProfile,
               targetDshVersion: releaseInfo.version,
-              offline: true,
+              offline: releaseInfo.offlineDegraded,
+              ...(forceRefresh ? { forceRefresh: true } : {}),
             });
+            if (releaseInfo.offlineDegraded && latestReport.offlineDegraded === undefined) {
+              latestReport = { ...latestReport, offlineDegraded: true };
+            }
             state.recordReport(latestReport);
           } catch {
             latestReport = null;
@@ -1325,7 +1349,10 @@ export function createHostHttpRoutes(
           ...(offline !== undefined ? { offline } : {}),
         };
 
-        const report = await preflight.runPreflight(options);
+        let report = await preflight.runPreflight(options);
+        if (options.offline === true && report.offlineDegraded === undefined) {
+          report = { ...report, offlineDegraded: true };
+        }
         state.recordReport(report);
         return jsonOk(200, report);
       }),
@@ -1380,6 +1407,244 @@ export function createHostHttpRoutes(
 
         const result = await tx.setPluginPinned({ packageName, pinned });
         state.invalidateReports(profile);
+        return jsonOk(200, result);
+      }),
+    },
+
+    // 5. POST /dsh-update-helper/api/plugins/update
+    {
+      method: 'POST',
+      path: API_ROUTES.PLUGIN_UPDATE,
+      auth: 'required',
+      handler: wrapRouteHandler(deps, async (req) => {
+        const tx = requireTx(deps.tx);
+        if (typeof tx.updatePlugins !== 'function') {
+          throw new HttpApiError(
+            503,
+            'SERVICE_UNAVAILABLE',
+            'Standalone plugin updates are not available on the current TransactionService.',
+          );
+        }
+
+        const body = parseBodyObject(req.body, false);
+        const profile = parseOptionalProfile(body.profile);
+        const createSnapshot = parseOptionalBoolean(body.createSnapshot, 'createSnapshot');
+        const autoRollback = parseOptionalBoolean(body.autoRollback, 'autoRollback');
+        const respectPinned = parseOptionalBoolean(body.respectPinned, 'respectPinned');
+
+        if (!Array.isArray(body.plugins) || body.plugins.length === 0) {
+          throw new HttpApiError(
+            400,
+            'INVALID_REQUEST',
+            'plugins must be a non-empty array of plugin update descriptors.',
+          );
+        }
+        if (body.plugins.length > MAX_PLUGIN_UPDATE_ITEMS) {
+          throw new HttpApiError(
+            400,
+            'INVALID_REQUEST',
+            `plugins exceeds maximum batch size of ${MAX_PLUGIN_UPDATE_ITEMS}.`,
+          );
+        }
+
+        const seen = new Set<string>();
+        const parsedPlugins: PluginUpdateItemDto[] = [];
+        for (let idx = 0; idx < body.plugins.length; idx += 1) {
+          const entry = body.plugins[idx];
+          if (!isPlainObject(entry)) {
+            throw new HttpApiError(400, 'INVALID_REQUEST', `plugins[${idx}] must be an object.`);
+          }
+          if (typeof entry.packageName !== 'string') {
+            throw new HttpApiError(
+              400,
+              'INVALID_NPM_PACKAGE_NAME',
+              `plugins[${idx}].packageName must be a string.`,
+            );
+          }
+          const packageName = validateNpmPackageName(entry.packageName);
+          let targetVersion: string | undefined;
+          if (entry.targetVersion !== undefined) {
+            if (typeof entry.targetVersion !== 'string') {
+              throw new HttpApiError(
+                400,
+                'INVALID_SEMVER_VERSION',
+                `plugins[${idx}].targetVersion must be a SemVer string.`,
+              );
+            }
+            targetVersion = validateSemverVersion(entry.targetVersion);
+          }
+          let source: 'npm' | 'github' | undefined;
+          if (entry.source !== undefined) {
+            if (
+              typeof entry.source !== 'string' ||
+              !VALID_CO_UPGRADE_SOURCES.has(entry.source as 'npm' | 'github')
+            ) {
+              throw new HttpApiError(
+                400,
+                'INVALID_REQUEST',
+                `plugins[${idx}].source must be 'npm' or 'github'.`,
+              );
+            }
+            source = entry.source as 'npm' | 'github';
+          }
+          if (seen.has(packageName)) {
+            continue;
+          }
+          seen.add(packageName);
+          parsedPlugins.push({
+            packageName,
+            ...(targetVersion !== undefined ? { targetVersion } : {}),
+            ...(source !== undefined ? { source } : {}),
+          });
+        }
+
+        let resolvedProfile = profile;
+        let resolvedPlugins: PluginUpdateItemDto[] = parsedPlugins;
+
+        if (deps.preflight) {
+          const preflight = deps.preflight;
+          resolvedProfile = profile ?? (await preflight.detectEnvironment()).activeProfile;
+
+          let report = state.getLatestReport(resolvedProfile);
+          let refreshedOnline = false;
+
+          const runOnlineCompatibilityPreflight = async (
+            targetProfile: string,
+          ): Promise<PreflightReport> => {
+            let freshReport: PreflightReport;
+            try {
+              freshReport = await preflight.runPreflight({
+                profile: targetProfile,
+                offline: false,
+              });
+              state.recordReport(freshReport);
+            } catch (error) {
+              deps.logger?.warn(
+                '[dsh-update-helper/httpApi] Online compatibility verification failed for plugin update:',
+                error instanceof Error ? error.message : String(error),
+              );
+              throw new HttpApiError(
+                503,
+                'COMPATIBILITY_CHECK_UNAVAILABLE',
+                'Unable to verify upstream plugin compatibility online; refusing unverified plugin update.',
+              );
+            }
+            if (freshReport.offlineDegraded === true) {
+              throw new HttpApiError(
+                503,
+                'COMPATIBILITY_CHECK_UNAVAILABLE',
+                'Upstream plugin compatibility could not be verified online (offline degraded); refusing unverified plugin update.',
+              );
+            }
+            refreshedOnline = true;
+            return freshReport;
+          };
+
+          if (!report || report.offlineDegraded === true) {
+            report = await runOnlineCompatibilityPreflight(resolvedProfile);
+          }
+
+          let pluginByName = new Map(
+            report.plugins.map((assessment) => [assessment.packageName, assessment]),
+          );
+
+          // If any requested plugin is missing from a cached report, refresh online once to
+          // prevent stale-cache bypasses for newly installed plugins.
+          if (
+            !refreshedOnline &&
+            parsedPlugins.some((item) => !pluginByName.has(item.packageName))
+          ) {
+            report = await runOnlineCompatibilityPreflight(resolvedProfile);
+            pluginByName = new Map(
+              report.plugins.map((assessment) => [assessment.packageName, assessment]),
+            );
+          }
+
+          resolvedPlugins = parsedPlugins.map((item) => {
+            const assessment = pluginByName.get(item.packageName);
+            if (!assessment) {
+              // Unknown/uninstalled plugin after verified preflight: NEVER allow an unpinned update.
+              // When targetVersion is supplied, tx.updatePlugins strictly checks profile package.json
+              // membership and safely skips uninstalled packages.
+              if (item.targetVersion === undefined) {
+                throw new HttpApiError(
+                  409,
+                  'INCOMPATIBLE_PLUGIN_UPDATE',
+                  `Plugin ${item.packageName} is not installed in profile '${resolvedProfile}' and cannot be updated without an approved version.`,
+                );
+              }
+              return item;
+            }
+
+            const currentVersion =
+              semver.valid(assessment.currentVersion) ?? assessment.currentVersion;
+            const available = assessment.availableUpdate;
+
+            if (available) {
+              if (!available.compatibleWithCurrentDsh || !available.latestCompatibleVersion) {
+                throw new HttpApiError(
+                  409,
+                  'INCOMPATIBLE_PLUGIN_UPDATE',
+                  available.incompatibilityReason ??
+                    `Plugin ${item.packageName} has no update compatible with the current DSH version.`,
+                );
+              }
+              if (item.targetVersion !== undefined) {
+                const isAllowedTarget =
+                  item.targetVersion === available.latestCompatibleVersion ||
+                  item.targetVersion === currentVersion;
+                if (!isAllowedTarget) {
+                  throw new HttpApiError(
+                    409,
+                    'INCOMPATIBLE_PLUGIN_UPDATE',
+                    `Version ${item.targetVersion} of ${item.packageName} is not an approved compatible update (allowed: ${available.latestCompatibleVersion}).`,
+                  );
+                }
+                return {
+                  packageName: item.packageName,
+                  targetVersion: item.targetVersion,
+                  source: item.source ?? available.source,
+                };
+              }
+              return {
+                packageName: item.packageName,
+                targetVersion: available.latestCompatibleVersion,
+                source: item.source ?? available.source,
+              };
+            }
+
+            // No availableUpdate for this installed plugin: strict allowlist allows only currentVersion
+            // (which tx.updatePlugins safely skips as already up-to-date); NEVER forward targetVersion: undefined.
+            if (item.targetVersion !== undefined) {
+              if (item.targetVersion !== currentVersion) {
+                throw new HttpApiError(
+                  409,
+                  'INCOMPATIBLE_PLUGIN_UPDATE',
+                  `Version ${item.targetVersion} of ${item.packageName} is not an approved compatible update (no compatible update available above ${currentVersion}).`,
+                );
+              }
+              return item;
+            }
+
+            return {
+              packageName: item.packageName,
+              targetVersion: currentVersion,
+              ...(item.source !== undefined ? { source: item.source } : {}),
+            };
+          });
+        }
+
+        const input: UpdatePluginsInput = {
+          ...(resolvedProfile !== undefined ? { profile: resolvedProfile } : {}),
+          plugins: resolvedPlugins,
+          ...(createSnapshot !== undefined ? { createSnapshot } : {}),
+          ...(autoRollback !== undefined ? { autoRollback } : {}),
+          ...(respectPinned !== undefined ? { respectPinned } : {}),
+          approvedByUser: true,
+        };
+
+        const result = await tx.updatePlugins(input);
+        state.invalidateReports(result.profile || resolvedProfile);
         return jsonOk(200, result);
       }),
     },

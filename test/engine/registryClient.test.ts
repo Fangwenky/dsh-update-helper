@@ -413,4 +413,262 @@ describe('RegistryClient', () => {
       await client.findGitHubCoUpgradeCandidate('github:alice/same-ver', 'v1.0.0', '0.4.0-alpha.1'),
     ).toBeNull();
   });
+
+  it('findCurrentDshPluginUpdates detects compatible updates, blocks incompatible latest versions, filters prereleases/core-shadowing, handles GitHub, and degrades offline', async () => {
+    const client = new RegistryClient({
+      fetchImpl: async (url) => {
+        const href = String(url);
+        if (href.endsWith('/pkg-compat')) {
+          return jsonResponse({
+            time: {
+              '1.0.0': '2026-01-01T00:00:00.000Z',
+              '1.2.0': '2026-05-01T00:00:00.000Z',
+              '2.0.0-alpha.1': '2026-06-01T00:00:00.000Z',
+            },
+            versions: {
+              '1.0.0': { version: '1.0.0', engines: { dsh: '>=0.3.0 <0.5.0' } },
+              '1.2.0': {
+                version: '1.2.0',
+                engines: { dsh: '>=0.3.0 <0.5.0' },
+                scripts: { postinstall: 'node build.js' },
+              },
+              '2.0.0-alpha.1': { version: '2.0.0-alpha.1', engines: { dsh: '>=0.3.0 <0.5.0' } },
+            },
+          });
+        }
+        if (href.endsWith('/pkg-split-compat')) {
+          return jsonResponse({
+            time: {
+              '1.1.0': '2026-03-01T00:00:00.000Z',
+              '2.0.0': '2026-06-01T00:00:00.000Z',
+            },
+            versions: {
+              '1.0.0': { version: '1.0.0', engines: { dsh: '>=0.3.0 <0.4.0' } },
+              '1.1.0': { version: '1.1.0', engines: { dsh: '>=0.3.0 <0.4.0' } },
+              '2.0.0': { version: '2.0.0', engines: { dsh: '>=0.4.0 <0.5.0' } },
+            },
+          });
+        }
+        if (href.endsWith('/pkg-incompat-only')) {
+          return jsonResponse({
+            time: { '2.0.0': '2026-06-10T00:00:00.000Z' },
+            versions: {
+              '1.0.0': { version: '1.0.0', engines: { dsh: '>=0.3.0 <0.4.0' } },
+              '2.0.0': { version: '2.0.0', engines: { dsh: '>=0.5.0' } },
+            },
+          });
+        }
+        if (href.endsWith('/pkg-prerelease-only')) {
+          return jsonResponse({
+            versions: {
+              '1.0.0': { version: '1.0.0', engines: { dsh: '>=0.3.0' } },
+              '1.1.0-beta.1': { version: '1.1.0-beta.1', engines: { dsh: '>=0.3.0' } },
+            },
+          });
+        }
+        if (href.endsWith('/pkg-prerelease-current')) {
+          return jsonResponse({
+            versions: {
+              '1.0.0-rc.1': { version: '1.0.0-rc.1' },
+              '1.0.0-rc.2': { version: '1.0.0-rc.2' },
+            },
+          });
+        }
+        if (href.endsWith('/pkg-shadow-only')) {
+          return jsonResponse({
+            versions: {
+              '1.0.0': { version: '1.0.0' },
+              '1.1.0': {
+                version: '1.1.0',
+                engines: { dsh: '>=0.3.0' },
+                dependencies: { '@deepseek-ai/dsh-storage-domain': '^0.3.0' },
+              },
+            },
+          });
+        }
+        if (href.includes('/repos/alice/gh-compat/releases/latest')) {
+          return jsonResponse({
+            tag_name: 'v1.4.0',
+            published_at: '2026-06-15T00:00:00.000Z',
+            name: 'Release 1.4.0',
+          });
+        }
+        if (href.includes('/alice/gh-compat/v1.4.0/package.json')) {
+          return jsonResponse({
+            name: 'gh-compat',
+            version: '1.4.0',
+            engines: { dsh: '>=0.3.0 <0.5.0' },
+          });
+        }
+        if (href.includes('/repos/alice/gh-incompat/releases/latest')) {
+          return jsonResponse({ tag_name: 'v3.0.0' });
+        }
+        if (href.includes('/alice/gh-incompat/v3.0.0/package.json')) {
+          return jsonResponse({
+            name: 'gh-incompat',
+            version: '3.0.0',
+            engines: { dsh: '>=0.5.0' },
+          });
+        }
+        return jsonResponse({}, 404);
+      },
+    });
+
+    const updates = await client.findCurrentDshPluginUpdates(
+      [
+        { packageName: 'pkg-compat', currentVersion: '1.0.0', source: 'npm' },
+        { packageName: 'pkg-split-compat', currentVersion: '1.0.0', source: 'npm' },
+        { packageName: 'pkg-incompat-only', currentVersion: '1.0.0', source: 'npm' },
+        { packageName: 'pkg-prerelease-only', currentVersion: '1.0.0', source: 'npm' },
+        { packageName: 'pkg-prerelease-current', currentVersion: '1.0.0-rc.1', source: 'npm' },
+        { packageName: 'pkg-shadow-only', currentVersion: '1.0.0', source: 'npm' },
+        {
+          packageName: 'gh-compat',
+          currentVersion: '1.0.0',
+          source: 'github',
+          githubSpec: 'github:alice/gh-compat#v1.0.0',
+        },
+        {
+          packageName: 'gh-incompat',
+          currentVersion: '1.0.0',
+          source: 'github',
+          githubSpec: 'github:alice/gh-incompat#v1.0.0',
+        },
+        { packageName: 'local-plugin', currentVersion: '1.0.0', source: 'local-link' },
+        { packageName: 'tarball-plugin', currentVersion: '1.0.0', source: 'tarball' },
+        { packageName: 'readonly-plugin', currentVersion: '1.0.0', source: 'home-readonly' },
+      ],
+      '0.3.2',
+    );
+
+    // 1. Compatible npm update skips 2.0.0-alpha.1 because stable 1.2.0 exists
+    expect(updates.get('pkg-compat')).toEqual({
+      latestCompatibleVersion: '1.2.0',
+      latestVersion: '1.2.0',
+      source: 'npm',
+      compatibleWithCurrentDsh: true,
+      publishedAt: '2026-05-01T00:00:00.000Z',
+      requiresBuildScript: true,
+    });
+
+    // 2. Split compat: latest is 2.0.0 (needs >=0.4.0), latestCompatibleVersion is 1.1.0, incompatibilityReason explains why 2.0.0 was skipped
+    const split = updates.get('pkg-split-compat');
+    expect(split?.latestCompatibleVersion).toBe('1.1.0');
+    expect(split?.latestVersion).toBe('2.0.0');
+    expect(split?.compatibleWithCurrentDsh).toBe(true);
+    expect(split?.incompatibilityReason).toContain('>=0.4.0 <0.5.0');
+    expect(split?.incompatibilityReason).toContain('0.3.2');
+
+    // 3. Incompatible-only update MUST NOT populate latestCompatibleVersion
+    const incompat = updates.get('pkg-incompat-only');
+    expect(incompat?.latestCompatibleVersion).toBeUndefined();
+    expect(incompat?.latestVersion).toBe('2.0.0');
+    expect(incompat?.compatibleWithCurrentDsh).toBe(false);
+    expect(incompat?.incompatibilityReason).toContain('>=0.5.0');
+    expect(incompat?.incompatibilityReason).toContain('0.3.2');
+
+    // 4. [P1-1] Stable user MUST NOT be recommended prereleases even when only newer prereleases exist
+    expect(updates.has('pkg-prerelease-only')).toBe(false);
+
+    // 5. Prerelease currentVersion allows prereleases (undeclared engines.dsh is installable)
+    expect(updates.get('pkg-prerelease-current')?.latestCompatibleVersion).toBe('1.0.0-rc.2');
+
+    // 6. Core-package-shadowing version filtered out completely
+    expect(updates.has('pkg-shadow-only')).toBe(false);
+
+    // 7. GitHub compatible & incompatible updates
+    expect(updates.get('gh-compat')).toMatchObject({
+      latestCompatibleVersion: '1.4.0',
+      latestVersion: '1.4.0',
+      source: 'github',
+      compatibleWithCurrentDsh: true,
+      changelogSummary: 'Release 1.4.0',
+    });
+    expect(updates.get('gh-incompat')).toMatchObject({
+      latestVersion: '3.0.0',
+      source: 'github',
+      compatibleWithCurrentDsh: false,
+    });
+    expect(updates.get('gh-incompat')?.latestCompatibleVersion).toBeUndefined();
+
+    // 8. local-link / tarball / home-readonly ignored
+    expect(updates.has('local-plugin')).toBe(false);
+    expect(updates.has('tarball-plugin')).toBe(false);
+    expect(updates.has('readonly-plugin')).toBe(false);
+
+    // 9. Offline & network error degrade gracefully without throwing
+    const offlineUpdates = await client.findCurrentDshPluginUpdates(
+      [{ packageName: 'pkg-compat', currentVersion: '1.0.0', source: 'npm' }],
+      '0.3.2',
+      { offline: true },
+    );
+    expect(offlineUpdates.size).toBe(0);
+
+    const failingClient = new RegistryClient({
+      fetchImpl: async () => {
+        throw new Error('ECONNRESET');
+      },
+    });
+    const degraded = await failingClient.findCurrentDshPluginUpdates(
+      [{ packageName: 'pkg-compat', currentVersion: '1.0.0', source: 'npm' }],
+      '0.3.2',
+    );
+    expect(degraded.size).toBe(0);
+  });
+
+  it('[P1-1] never recommends prereleases to stable users when only prereleases are newer, while prerelease users still receive newer prereleases and stables', async () => {
+    const client = new RegistryClient({
+      fetchImpl: async (url) => {
+        const href = String(url);
+        if (href.endsWith('/pkg-stable-only-pre')) {
+          return jsonResponse({
+            versions: {
+              '1.0.0': { version: '1.0.0', engines: { dsh: '>=0.3.0' } },
+              '1.1.0-alpha.1': { version: '1.1.0-alpha.1', engines: { dsh: '>=0.3.0' } },
+              '2.0.0-rc.1': { version: '2.0.0-rc.1', engines: { dsh: '>=0.3.0' } },
+            },
+          });
+        }
+        if (href.endsWith('/pkg-beta-user')) {
+          return jsonResponse({
+            versions: {
+              '1.0.0-beta.1': { version: '1.0.0-beta.1', engines: { dsh: '>=0.3.0' } },
+              '1.0.0-rc.1': { version: '1.0.0-rc.1', engines: { dsh: '>=0.3.0' } },
+              '1.1.0-alpha.1': { version: '1.1.0-alpha.1', engines: { dsh: '>=0.3.0' } },
+            },
+          });
+        }
+        if (href.endsWith('/pkg-beta-to-stable')) {
+          return jsonResponse({
+            versions: {
+              '1.0.0-beta.1': { version: '1.0.0-beta.1', engines: { dsh: '>=0.3.0' } },
+              '1.0.0': { version: '1.0.0', engines: { dsh: '>=0.3.0' } },
+            },
+          });
+        }
+        return jsonResponse({}, 404);
+      },
+    });
+
+    const updates = await client.findCurrentDshPluginUpdates(
+      [
+        { packageName: 'pkg-stable-only-pre', currentVersion: '1.0.0', source: 'npm' },
+        { packageName: 'pkg-beta-user', currentVersion: '1.0.0-beta.1', source: 'npm' },
+        { packageName: 'pkg-beta-to-stable', currentVersion: '1.0.0-beta.1', source: 'npm' },
+      ],
+      '0.3.2',
+    );
+
+    expect(updates.has('pkg-stable-only-pre')).toBe(false);
+    expect(updates.get('pkg-beta-user')).toMatchObject({
+      latestCompatibleVersion: '1.1.0-alpha.1',
+      latestVersion: '1.1.0-alpha.1',
+      compatibleWithCurrentDsh: true,
+    });
+    expect(updates.get('pkg-beta-to-stable')).toMatchObject({
+      latestCompatibleVersion: '1.0.0',
+      latestVersion: '1.0.0',
+      compatibleWithCurrentDsh: true,
+    });
+  });
 });

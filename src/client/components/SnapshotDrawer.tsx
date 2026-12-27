@@ -7,6 +7,7 @@ export interface SnapshotDrawerProps {
   readonly snapshots: readonly SnapshotManifest[];
   readonly quarantined: readonly QuarantineRecord[];
   readonly activeSnapshotId?: string;
+  readonly anyWriteInFlight?: boolean;
   readonly isCreatingSnapshot?: boolean;
   readonly busySnapshotId?: string | null;
   readonly busyQuarantinePackage?: string | null;
@@ -59,6 +60,7 @@ export function SnapshotDrawer({
   snapshots,
   quarantined,
   activeSnapshotId,
+  anyWriteInFlight = false,
   isCreatingSnapshot = false,
   busySnapshotId = null,
   busyQuarantinePackage = null,
@@ -90,7 +92,8 @@ export function SnapshotDrawer({
     return next;
   }, [busyQuarantinePackage, busyQuarantinePackages]);
 
-  const isMutating = isCreatingSnapshot || busySnapshotId !== null || busyQuarantineSet.size > 0;
+  const isMutating =
+    anyWriteInFlight || isCreatingSnapshot || busySnapshotId !== null || busyQuarantineSet.size > 0;
 
   // Clear rollback confirmation once an active rollback settles back to idle.
   React.useEffect(() => {

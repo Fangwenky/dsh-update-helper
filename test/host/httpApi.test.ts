@@ -286,11 +286,11 @@ function sameOriginReq(
 }
 
 describe('Host HTTP API routes & auth contract', () => {
-  it('registers all 11 canonical routes with auth: required on every route', () => {
+  it('registers all 12 canonical routes with auth: required on every route', () => {
     const { preflight, tx } = createMockServices();
     const routes = createHostHttpRoutes({ preflight, tx });
 
-    expect(routes).toHaveLength(11);
+    expect(routes).toHaveLength(12);
     for (const route of routes) {
       expect(route.auth).toBe('required');
       expect(route.path.startsWith('/dsh-update-helper/api/')).toBe(true);
@@ -302,6 +302,7 @@ describe('Host HTTP API routes & auth contract', () => {
       `POST ${API_ROUTES.PREFLIGHT}`,
       `POST ${API_ROUTES.PLUGIN_TOGGLE}`,
       `POST ${API_ROUTES.PLUGIN_PIN}`,
+      `POST ${API_ROUTES.PLUGIN_UPDATE}`,
       `POST ${API_ROUTES.QUARANTINE_RESTORE}`,
       `GET ${API_ROUTES.SNAPSHOTS}`,
       `POST ${API_ROUTES.SNAPSHOTS}`,
@@ -652,10 +653,10 @@ describe('Host HTTP API routes & auth contract', () => {
       { preflight, tx },
     );
 
-    expect(registered).toHaveLength(11);
+    expect(registered).toHaveLength(12);
     teardown();
     teardown(); // idempotent
-    expect(disposeCalls).toHaveLength(11);
+    expect(disposeCalls).toHaveLength(12);
   });
 
   it('supports explicit allowedOrigins (including Electron custom protocols) over Sec-Fetch-Site while rejecting file://, trailing slashes, and no-cors (P1-1, P2-2)', async () => {
@@ -2082,5 +2083,344 @@ describe('Host HTTP API routes & auth contract', () => {
     }
 
     teardown();
+  });
+
+  it('POST /dsh-update-helper/api/plugins/update enforces auth/validation, 409 INCOMPATIBLE_PLUGIN_UPDATE, auto-fills targetVersion, and invalidates cached reports', async () => {
+    const { preflight, tx } = createMockServices();
+    const updatePluginsSpy = vi.fn(async (input) => ({
+      success: true,
+      profile: input.profile ?? 'web',
+      snapshotId: 'snap-plugin-upd-1',
+      updated: input.plugins.map((p: { packageName: string; targetVersion?: string }) => ({
+        packageName: p.packageName,
+        fromVersion: '1.0.0',
+        toVersion: p.targetVersion ?? '1.2.0',
+        source: 'npm' as const,
+      })),
+      skipped: [],
+      failed: [],
+      rolledBack: false,
+      restartRecommended: true,
+    }));
+    tx.updatePlugins = updatePluginsSpy;
+
+    const state = createHostRuntimeState();
+    const baseReport = createMockReport('web');
+    const reportWithDailyUpdates: PreflightReport = {
+      ...baseReport,
+      targetDshVersion: '0.3.2',
+      plugins: [
+        {
+          id: 'pkg-compat',
+          packageName: 'pkg-compat',
+          displayName: 'Compat Plugin',
+          source: 'npm',
+          currentVersion: '1.0.0',
+          enabled: true,
+          pinned: false,
+          quarantined: false,
+          fiberState: 'active',
+          risk: 'compatible',
+          reasons: ['compatible'],
+          evidenceBadges: [],
+          declaredDshRange: '>=0.3.0 <0.5.0',
+          availableUpdate: {
+            latestCompatibleVersion: '1.2.0',
+            latestVersion: '2.0.0',
+            source: 'npm',
+            compatibleWithCurrentDsh: true,
+            incompatibilityReason: 'v2.0.0 requires DSH >=0.5.0 (current DSH: 0.3.2).',
+          },
+          staticHits: [],
+          warnings: {
+            hasNativeAddon: false,
+            hasDoubleMount: false,
+            shadowsCorePackages: [],
+            overridesPresetOrProjection: false,
+          },
+          recommendedAction: 'keep',
+        },
+        {
+          id: 'pkg-future',
+          packageName: 'pkg-future',
+          displayName: 'Future Plugin',
+          source: 'npm',
+          currentVersion: '1.0.0',
+          enabled: true,
+          pinned: false,
+          quarantined: false,
+          fiberState: 'active',
+          risk: 'compatible',
+          reasons: ['compatible'],
+          evidenceBadges: [],
+          declaredDshRange: '>=0.3.0 <0.4.0',
+          availableUpdate: {
+            latestVersion: '3.0.0',
+            source: 'npm',
+            compatibleWithCurrentDsh: false,
+            incompatibilityReason: 'v3.0.0 requires DSH >=0.5.0 (current DSH: 0.3.2).',
+          },
+          staticHits: [],
+          warnings: {
+            hasNativeAddon: false,
+            hasDoubleMount: false,
+            shadowsCorePackages: [],
+            overridesPresetOrProjection: false,
+          },
+          recommendedAction: 'keep',
+        },
+      ],
+    };
+    state.recordReport(reportWithDailyUpdates);
+
+    const routes = createHostHttpRoutes({ preflight, tx, state });
+
+    // 1. Cross-origin rejected with 403
+    const crossOrigin = await dispatchHostHttpRequest(routes, {
+      method: 'POST',
+      path: API_ROUTES.PLUGIN_UPDATE,
+      headers: {
+        host: '127.0.0.1:3000',
+        origin: 'https://evil.example',
+        'content-type': 'application/json',
+      },
+      body: { plugins: [{ packageName: 'pkg-compat' }] },
+    });
+    expect(crossOrigin.status).toBe(403);
+
+    // 2. Empty plugins / invalid semver rejected with 400
+    const emptyRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.PLUGIN_UPDATE, { plugins: [] }),
+    );
+    expect(emptyRes.status).toBe(400);
+
+    const badVerRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.PLUGIN_UPDATE, {
+        plugins: [{ packageName: 'pkg-compat', targetVersion: 'not-semver' }],
+      }),
+    );
+    expect(badVerRes.status).toBe(400);
+
+    // 3. Incompatible-only plugin -> 409 INCOMPATIBLE_PLUGIN_UPDATE
+    const incompatOnlyRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.PLUGIN_UPDATE, {
+        profile: 'web',
+        plugins: [{ packageName: 'pkg-future' }],
+      }),
+    );
+    expect(incompatOnlyRes.status).toBe(409);
+    expect((incompatOnlyRes.body as { error: { code: string } }).error.code).toBe(
+      'INCOMPATIBLE_PLUGIN_UPDATE',
+    );
+
+    // 4. Explicitly requesting incompatible latestVersion (2.0.0 != latestCompatibleVersion 1.2.0) -> 409
+    const incompatExplicitRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.PLUGIN_UPDATE, {
+        profile: 'web',
+        plugins: [{ packageName: 'pkg-compat', targetVersion: '2.0.0' }],
+      }),
+    );
+    expect(incompatExplicitRes.status).toBe(409);
+    expect((incompatExplicitRes.body as { error: { code: string } }).error.code).toBe(
+      'INCOMPATIBLE_PLUGIN_UPDATE',
+    );
+    expect(updatePluginsSpy).not.toHaveBeenCalled();
+
+    // 5. Omitting targetVersion auto-fills from availableUpdate.latestCompatibleVersion (1.2.0) & invalidates cache
+    const okRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.PLUGIN_UPDATE, {
+        profile: 'web',
+        plugins: [{ packageName: 'pkg-compat' }],
+        createSnapshot: true,
+        autoRollback: true,
+        respectPinned: true,
+      }),
+    );
+    expect(okRes.status).toBe(200);
+    expect(updatePluginsSpy).toHaveBeenCalledWith({
+      profile: 'web',
+      plugins: [{ packageName: 'pkg-compat', targetVersion: '1.2.0', source: 'npm' }],
+      createSnapshot: true,
+      autoRollback: true,
+      respectPinned: true,
+      approvedByUser: true,
+    });
+    expect(state.getLatestReport('web')).toBeNull();
+  });
+
+  it('[P0-2] POST /dsh-update-helper/api/plugins/update enforces strict allowlist, rejects intermediate incompatible versions, fails closed on offline/failed preflight, isolates profiles, and backfills currentVersion when no update exists', async () => {
+    const { preflight, tx } = createMockServices();
+    const updatePluginsSpy = vi.fn(async (input) => ({
+      success: true,
+      profile: input.profile ?? 'web',
+      snapshotId: 'snap-strict-1',
+      updated: [],
+      skipped: input.plugins.map((p: { packageName: string }) => ({
+        packageName: p.packageName,
+        reason: 'already up-to-date',
+      })),
+      failed: [],
+      rolledBack: false,
+      restartRecommended: false,
+    }));
+    tx.updatePlugins = updatePluginsSpy;
+
+    const baseReport = createMockReport('web');
+    const strictReport: PreflightReport = {
+      ...baseReport,
+      targetDshVersion: '0.3.2',
+      offlineDegraded: false,
+      plugins: [
+        {
+          id: 'pkg-compat',
+          packageName: 'pkg-compat',
+          displayName: 'Compat Plugin',
+          source: 'npm',
+          currentVersion: '1.0.0',
+          enabled: true,
+          pinned: false,
+          quarantined: false,
+          fiberState: 'active',
+          risk: 'compatible',
+          reasons: ['compatible'],
+          evidenceBadges: [],
+          declaredDshRange: '>=0.3.0 <0.4.0',
+          availableUpdate: {
+            latestCompatibleVersion: '1.2.0',
+            latestVersion: '2.0.0',
+            source: 'npm',
+            compatibleWithCurrentDsh: true,
+            incompatibilityReason: 'v2.0.0 requires DSH >=0.5.0 (current DSH: 0.3.2).',
+          },
+          staticHits: [],
+          warnings: {
+            hasNativeAddon: false,
+            hasDoubleMount: false,
+            shadowsCorePackages: [],
+            overridesPresetOrProjection: false,
+          },
+          recommendedAction: 'keep',
+        },
+        {
+          id: 'pkg-uptodate',
+          packageName: 'pkg-uptodate',
+          displayName: 'Up-To-Date Plugin',
+          source: 'npm',
+          currentVersion: '1.0.0',
+          enabled: true,
+          pinned: false,
+          quarantined: false,
+          fiberState: 'active',
+          risk: 'compatible',
+          reasons: ['compatible'],
+          evidenceBadges: [],
+          declaredDshRange: '>=0.3.0 <0.5.0',
+          staticHits: [],
+          warnings: {
+            hasNativeAddon: false,
+            hasDoubleMount: false,
+            shadowsCorePackages: [],
+            overridesPresetOrProjection: false,
+          },
+          recommendedAction: 'keep',
+        },
+      ],
+    };
+
+    const state = createHostRuntimeState();
+    state.recordReport(strictReport);
+    const routes = createHostHttpRoutes({ preflight, tx, state });
+
+    // Bypass test 1: Intermediate incompatible targetVersion (1.5.0 when current=1.0.0, latestCompatible=1.2.0, latest=2.0.0) -> 409
+    const intermediateRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.PLUGIN_UPDATE, {
+        profile: 'web',
+        plugins: [{ packageName: 'pkg-compat', targetVersion: '1.5.0' }],
+      }),
+    );
+    expect(intermediateRes.status).toBe(409);
+    expect((intermediateRes.body as { error: { code: string } }).error.code).toBe(
+      'INCOMPATIBLE_PLUGIN_UPDATE',
+    );
+
+    // Also reject unapproved arbitrary targetVersion when no availableUpdate exists
+    const arbitraryNoUpdateRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.PLUGIN_UPDATE, {
+        profile: 'web',
+        plugins: [{ packageName: 'pkg-uptodate', targetVersion: '1.9.0' }],
+      }),
+    );
+    expect(arbitraryNoUpdateRes.status).toBe(409);
+    expect((arbitraryNoUpdateRes.body as { error: { code: string } }).error.code).toBe(
+      'INCOMPATIBLE_PLUGIN_UPDATE',
+    );
+    expect(updatePluginsSpy).not.toHaveBeenCalled();
+
+    // Bypass test 2a: Offline-degraded cached report triggers online preflight; if online preflight throws -> fail closed (503)
+    const offlineState = createHostRuntimeState();
+    offlineState.recordReport({ ...strictReport, offlineDegraded: true });
+    vi.mocked(preflight.runPreflight).mockRejectedValueOnce(new Error('registry unreachable'));
+    const offlineRoutes = createHostHttpRoutes({ preflight, tx, state: offlineState });
+
+    const throwPreflightRes = await dispatchHostHttpRequest(
+      offlineRoutes,
+      sameOriginReq('POST', API_ROUTES.PLUGIN_UPDATE, {
+        profile: 'web',
+        plugins: [{ packageName: 'pkg-compat', targetVersion: '1.2.0' }],
+      }),
+    );
+    expect(throwPreflightRes.status).toBe(503);
+    expect((throwPreflightRes.body as { error: { code: string } }).error.code).toBe(
+      'COMPATIBILITY_CHECK_UNAVAILABLE',
+    );
+    expect(preflight.runPreflight).toHaveBeenCalledWith({ profile: 'web', offline: false });
+    expect(updatePluginsSpy).not.toHaveBeenCalled();
+
+    // Bypass test 2b: If forced online preflight still returns offlineDegraded: true -> fail closed (503)
+    vi.mocked(preflight.runPreflight).mockResolvedValueOnce({
+      ...strictReport,
+      offlineDegraded: true,
+    });
+    const stillOfflineRes = await dispatchHostHttpRequest(
+      offlineRoutes,
+      sameOriginReq('POST', API_ROUTES.PLUGIN_UPDATE, {
+        profile: 'web',
+        plugins: [{ packageName: 'pkg-compat', targetVersion: '1.2.0' }],
+      }),
+    );
+    expect(stillOfflineRes.status).toBe(503);
+    expect((stillOfflineRes.body as { error: { code: string } }).error.code).toBe(
+      'COMPATIBILITY_CHECK_UNAVAILABLE',
+    );
+    expect(updatePluginsSpy).not.toHaveBeenCalled();
+
+    // Cross-profile isolation: cached 'desktop' report MUST NOT be reused when profile is omitted & activeProfile is 'web'
+    const crossProfileState = createHostRuntimeState();
+    crossProfileState.recordReport(createMockReport('desktop'));
+    vi.mocked(preflight.runPreflight).mockResolvedValueOnce(strictReport);
+    const crossProfileRoutes = createHostHttpRoutes({ preflight, tx, state: crossProfileState });
+
+    // Bypass test 3: Omitting targetVersion on plugin with NO availableUpdate explicitly backfills currentVersion (NEVER undefined!)
+    const backfillRes = await dispatchHostHttpRequest(
+      crossProfileRoutes,
+      sameOriginReq('POST', API_ROUTES.PLUGIN_UPDATE, {
+        plugins: [{ packageName: 'pkg-uptodate' }],
+      }),
+    );
+    expect(backfillRes.status).toBe(200);
+    expect(preflight.runPreflight).toHaveBeenLastCalledWith({ profile: 'web', offline: false });
+    expect(updatePluginsSpy).toHaveBeenCalledTimes(1);
+    expect(updatePluginsSpy).toHaveBeenCalledWith({
+      profile: 'web',
+      plugins: [{ packageName: 'pkg-uptodate', targetVersion: '1.0.0' }],
+      approvedByUser: true,
+    });
   });
 });

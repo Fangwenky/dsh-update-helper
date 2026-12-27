@@ -14,7 +14,10 @@ export interface DashboardViewProps {
   readonly status: StatusResponseDto;
   readonly isRefreshing?: boolean;
   readonly isRunningPreflight?: boolean;
+  readonly isUpdatingPlugins?: boolean;
+  readonly anyWriteInFlight?: boolean;
   readonly busyPackages?: ReadonlySet<string>;
+  readonly updatingPackages?: ReadonlySet<string>;
   readonly busyQuarantinePackages?: ReadonlySet<string>;
   readonly errorMessage?: string | null;
   readonly onRefresh: () => void;
@@ -28,6 +31,8 @@ export interface DashboardViewProps {
   ) => void;
   readonly onTogglePin: (plugin: PluginCompatibilityAssessment) => void;
   readonly onUpdatePlugin: (plugin: PluginCompatibilityAssessment) => void;
+  readonly onSafeUpdatePlugin?: (plugin: PluginCompatibilityAssessment) => void;
+  readonly onBatchUpdatePlugins?: (plugins: readonly PluginCompatibilityAssessment[]) => void;
   readonly onCheckQuarantinedPlugin: (
     plugin: PluginCompatibilityAssessment,
     record?: QuarantineRecord,
@@ -88,12 +93,25 @@ function getRiskOrder(plugin: PluginCompatibilityAssessment): number {
   }
 }
 
+function hasCompatibleStandaloneUpdate(plugin: PluginCompatibilityAssessment): boolean {
+  return Boolean(
+    !plugin.quarantined &&
+      plugin.source !== 'home-readonly' &&
+      plugin.source !== 'local-link' &&
+      plugin.source !== 'tarball' &&
+      plugin.availableUpdate?.latestCompatibleVersion,
+  );
+}
+
 function matchesFilter(plugin: PluginCompatibilityAssessment, filter: DashboardFilter): boolean {
   switch (filter) {
     case 'all':
       return true;
     case 'updatable':
-      return !plugin.quarantined && Boolean(plugin.coUpgradeCandidate);
+      return (
+        !plugin.quarantined &&
+        Boolean(plugin.availableUpdate?.latestCompatibleVersion || plugin.coUpgradeCandidate)
+      );
     case 'incompatible':
       return !plugin.quarantined && plugin.risk === 'blocking';
     case 'disabled':
@@ -257,7 +275,10 @@ export function DashboardView({
   status,
   isRefreshing = false,
   isRunningPreflight = false,
+  isUpdatingPlugins = false,
+  anyWriteInFlight = false,
   busyPackages,
+  updatingPackages,
   busyQuarantinePackages,
   errorMessage,
   onRefresh,
@@ -267,6 +288,8 @@ export function DashboardView({
   onTogglePlugin,
   onTogglePin,
   onUpdatePlugin,
+  onSafeUpdatePlugin,
+  onBatchUpdatePlugins,
   onCheckQuarantinedPlugin,
 }: DashboardViewProps): React.ReactElement {
   const [filter, setFilter] = React.useState<DashboardFilter>('all');
@@ -290,7 +313,7 @@ export function DashboardView({
       if (plugin.quarantined) {
         quarantined += 1;
       } else {
-        if (plugin.coUpgradeCandidate) {
+        if (plugin.availableUpdate?.latestCompatibleVersion || plugin.coUpgradeCandidate) {
           updatable += 1;
         }
         if (plugin.risk === 'blocking') {
@@ -309,6 +332,28 @@ export function DashboardView({
       quarantined,
     };
   }, [status.plugins]);
+
+  const batchUpdatablePlugins = React.useMemo(
+    () =>
+      status.plugins.filter((plugin) => !plugin.pinned && hasCompatibleStandaloneUpdate(plugin)),
+    [status.plugins],
+  );
+  const hasAnyStandaloneUpdate = React.useMemo(
+    () =>
+      status.plugins.some(
+        (plugin) =>
+          !plugin.quarantined &&
+          plugin.source !== 'home-readonly' &&
+          Boolean(plugin.availableUpdate?.latestCompatibleVersion),
+      ),
+    [status.plugins],
+  );
+  const anyPluginUpdating = isUpdatingPlugins || (updatingPackages?.size ?? 0) > 0;
+  const isAnyWriteBusy =
+    anyWriteInFlight ||
+    anyPluginUpdating ||
+    (busyPackages?.size ?? 0) > 0 ||
+    (busyQuarantinePackages?.size ?? 0) > 0;
 
   const filteredPlugins = React.useMemo(() => {
     return [...status.plugins]
@@ -343,7 +388,9 @@ export function DashboardView({
     summaryDetails.push(`${counts.incompatible} 不兼容`);
   }
   if (counts.updatable > 0) {
-    summaryDetails.push(`${counts.updatable} 可协同升`);
+    summaryDetails.push(
+      hasAnyStandaloneUpdate ? `${counts.updatable} 可更新` : `${counts.updatable} 可协同升`,
+    );
   }
   if (counts.quarantined > 0) {
     summaryDetails.push(`${counts.quarantined} 已隔离`);
@@ -486,6 +533,18 @@ export function DashboardView({
           </div>
 
           <div className="du-status-acts">
+            {batchUpdatablePlugins.length > 0 && onBatchUpdatePlugins && (
+              <button
+                type="button"
+                className="du-btn du-btn--primary"
+                disabled={isAnyWriteBusy}
+                onClick={() => onBatchUpdatePlugins(batchUpdatablePlugins)}
+              >
+                {isUpdatingPlugins
+                  ? '更新插件中…'
+                  : `安全更新插件 (${batchUpdatablePlugins.length})`}
+              </button>
+            )}
             <button type="button" className="du-btn" onClick={onOpenSnapshots}>
               <HistoryIcon />
               <span>历史快照 ({status.snapshots.length})</span>
@@ -565,11 +624,24 @@ export function DashboardView({
           <ul className="du-plist" aria-label="插件健康清单">
             {filteredPlugins.map((plugin, idx) => {
               const isBusy = busyPackages?.has(plugin.packageName) ?? false;
+              const isUpdatingThis = updatingPackages?.has(plugin.packageName) ?? false;
               const isQuarantineBusy = busyQuarantinePackages?.has(plugin.packageName) ?? false;
               const isReadonly = plugin.source === 'home-readonly';
               const quarantineRecord = quarantineByPkg.get(plugin.packageName);
               const availableQuarantineUpgrade =
                 quarantineRecord?.availableUpgradeVersion ?? plugin.coUpgradeCandidate?.version;
+              const standaloneTargetVersion = hasCompatibleStandaloneUpdate(plugin)
+                ? plugin.availableUpdate?.latestCompatibleVersion
+                : undefined;
+              const incompatibleLatestVersion =
+                !plugin.quarantined &&
+                plugin.availableUpdate &&
+                !plugin.availableUpdate.compatibleWithCurrentDsh &&
+                plugin.availableUpdate.latestVersion
+                  ? plugin.availableUpdate.latestVersion
+                  : undefined;
+              const displayNextVersion =
+                standaloneTargetVersion ?? plugin.coUpgradeCandidate?.version;
               const safeCommunityUrl = toSafeHttpsUrl(plugin.communityMeta?.dshPluginAppUrl);
               const isIncompatibleRow = !plugin.quarantined && plugin.risk === 'blocking';
               const isDimRow = plugin.quarantined || !plugin.enabled;
@@ -600,16 +672,31 @@ export function DashboardView({
                         </span>
                         <span className="du-pver">
                           {formatVersion(plugin.currentVersion)}
-                          {plugin.coUpgradeCandidate ? (
+                          {displayNextVersion ? (
                             <>
                               {' → '}
                               <strong className="du-pver-next">
-                                {formatVersion(plugin.coUpgradeCandidate.version)}
+                                {formatVersion(displayNextVersion)}
                               </strong>
                             </>
                           ) : null}
                         </span>
                         {renderStatusChip(plugin, target.targetVersion)}
+                        {standaloneTargetVersion && plugin.risk !== 'co-upgrade-available' && (
+                          <span className="du-chip du-chip--info">
+                            <span className="du-chip-dot" aria-hidden="true" />
+                            有新版可升
+                          </span>
+                        )}
+                        {incompatibleLatestVersion && (
+                          <span
+                            className="du-chip du-chip--warn"
+                            title={plugin.availableUpdate?.incompatibilityReason}
+                          >
+                            <span className="du-chip-dot" aria-hidden="true" />
+                            新版 {formatVersion(incompatibleLatestVersion)} 需更高 DSH
+                          </span>
+                        )}
                         {plugin.pinned && (
                           <span className="du-chip du-chip--neutral">已锁定（Pin）</span>
                         )}
@@ -633,16 +720,27 @@ export function DashboardView({
                     </div>
 
                     <div className="du-pacts">
-                      {!plugin.quarantined && plugin.coUpgradeCandidate && !isReadonly && (
+                      {standaloneTargetVersion ? (
+                        <button
+                          type="button"
+                          className="du-btn du-btn--sm du-btn--primary"
+                          disabled={isBusy || isAnyWriteBusy}
+                          onClick={() =>
+                            onSafeUpdatePlugin ? onSafeUpdatePlugin(plugin) : onUpdatePlugin(plugin)
+                          }
+                        >
+                          {isUpdatingThis ? '更新中…' : '安全更新'}
+                        </button>
+                      ) : !plugin.quarantined && plugin.coUpgradeCandidate && !isReadonly ? (
                         <button
                           type="button"
                           className="du-btn du-btn--sm"
-                          disabled={isBusy || isRunningPreflight}
+                          disabled={isBusy || isRunningPreflight || isAnyWriteBusy}
                           onClick={() => onUpdatePlugin(plugin)}
                         >
                           更新
                         </button>
-                      )}
+                      ) : null}
 
                       {plugin.quarantined && !isReadonly && (
                         <button
@@ -652,7 +750,7 @@ export function DashboardView({
                               ? 'du-btn du-btn--sm du-btn--primary'
                               : 'du-btn du-btn--sm du-btn--ghost'
                           }
-                          disabled={isBusy || isQuarantineBusy || isRefreshing}
+                          disabled={isBusy || isQuarantineBusy || isRefreshing || isAnyWriteBusy}
                           onClick={() => onCheckQuarantinedPlugin(plugin, quarantineRecord)}
                         >
                           {availableQuarantineUpgrade ? '升级并恢复' : '检查新版'}
@@ -680,7 +778,7 @@ export function DashboardView({
                                 ? '已锁定当前版本，自动升级将跳过此插件'
                                 : '锁定当前版本（Pin）'
                             }
-                            disabled={isBusy}
+                            disabled={isBusy || isAnyWriteBusy}
                             onClick={() => onTogglePin(plugin)}
                           >
                             <PinIcon />
@@ -692,7 +790,7 @@ export function DashboardView({
                             aria-checked={plugin.enabled}
                             aria-label={`切换 ${plugin.packageName} 启用状态`}
                             className={plugin.enabled ? 'du-switch du-switch--on' : 'du-switch'}
-                            disabled={isBusy}
+                            disabled={isBusy || isAnyWriteBusy}
                             onClick={() => {
                               if (plugin.quarantined && !plugin.enabled) {
                                 setConfirmForceEnablePkg(plugin.packageName);
@@ -720,7 +818,7 @@ export function DashboardView({
                         <button
                           type="button"
                           className="du-btn du-btn--sm du-btn--danger"
-                          disabled={isBusy}
+                          disabled={isBusy || isAnyWriteBusy}
                           onClick={() => {
                             setConfirmForceEnablePkg(null);
                             onTogglePlugin(plugin, true, true);

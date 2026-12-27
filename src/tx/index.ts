@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import semver from 'semver';
 import {
   type ApplyPlanInput,
   type CreatePlanInput,
@@ -5,6 +8,7 @@ import {
   type DoctorReport,
   type DshPluginInventoryLike,
   type DshReleaseChannel,
+  type FailedPluginOutcome,
   type HostEnvironmentInfo,
   type PendingDesktopPlan,
   type QuarantineRecord,
@@ -13,11 +17,16 @@ import {
   type RollbackInput,
   type RollbackResult,
   type SetPluginPinnedInput,
+  type SkippedPluginOutcome,
   type SnapshotManifest,
   type TogglePluginInput,
   type TransactionService,
+  type UpdatePluginsInput,
+  type UpdatePluginsResult,
+  type UpdatedPluginOutcome,
   type UpgradeExecutionState,
   type UpgradePlan,
+  type UpgradePlanPluginAction,
   type UserPreferences,
   assertPathWithinRoot,
   atomicWriteFile,
@@ -25,8 +34,10 @@ import {
   resolveProfileControlFiles,
   resolveProfileDir,
   resolveUpdateHelperPaths,
+  validateGitHubPluginSpec,
   validateNpmPackageName,
   validateSafeIdentifier,
+  validateSemverVersion,
 } from '../core/index.js';
 import {
   type SpawnDetachedFn,
@@ -54,7 +65,12 @@ import {
   executeRollback,
   runDoctor,
 } from './rollback.js';
-import { createSnapshot, getSnapshot, listSnapshots } from './snapshotStore.js';
+import {
+  MAX_SNAPSHOT_FILE_BYTES,
+  createSnapshot,
+  getSnapshot,
+  listSnapshots,
+} from './snapshotStore.js';
 import type { WatchdogProbeOptions } from './watchdog.js';
 import { patchCordisPatchFile, removeQuarantineOverridesFile } from './yamlPatcher.js';
 
@@ -98,10 +114,194 @@ export interface TransactionServiceOptions extends LockfileDeps {
 }
 
 const MAX_PREFERENCES_BYTES = 128 * 1024;
+const MAX_STANDALONE_UPDATE_PLUGINS = 50;
 const VALID_CHANNELS = new Set<DshReleaseChannel>(['latest', 'next', 'alpha', 'nightly', 'custom']);
 const DEFAULT_PREFERENCES: UserPreferences = {
   pinnedPlugins: [],
 };
+
+type ProfileDepSourceClass = 'npm' | 'github' | 'local-link' | 'tarball';
+
+function stripQueryAndHash(raw: string): string {
+  const idx = raw.search(/[?#]/);
+  return idx >= 0 ? raw.slice(0, idx) : raw;
+}
+
+function isTarballDepSpec(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return false;
+  }
+  const lowerNoQuery = stripQueryAndHash(trimmed).toLowerCase();
+  if (lowerNoQuery.endsWith('.tgz') || lowerNoQuery.endsWith('.tar.gz')) {
+    return true;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    const pathname = parsed.pathname.toLowerCase();
+    if (host === 'github.com' && pathname.includes('/releases/download/')) {
+      return true;
+    }
+  } catch {
+    // Not a URL
+  }
+  return false;
+}
+
+function isGitHubDepSpec(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return false;
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith('github:') || lower.startsWith('git@github.com:')) {
+    return true;
+  }
+  const candidateUrl = lower.startsWith('git+') ? trimmed.slice(4) : trimmed;
+  try {
+    const parsed = new URL(candidateUrl);
+    const host = parsed.hostname.toLowerCase();
+    const pathname = parsed.pathname.toLowerCase();
+    return (
+      (host === 'github.com' || host === 'codeload.github.com') &&
+      !pathname.includes('/releases/download/')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isSymlinkOutsideNodeModules(nodeModulesDir: string, packageName: string): boolean {
+  const candidateDir = path.join(nodeModulesDir, ...packageName.split('/'));
+  try {
+    const lstat = fs.lstatSync(candidateDir);
+    if (!lstat.isSymbolicLink()) {
+      return false;
+    }
+    assertPathWithinRoot(nodeModulesDir, candidateDir);
+    return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
+      return false;
+    }
+    return true;
+  }
+}
+
+function classifyProfileDepSpec(
+  depSpec: string,
+  nodeModulesDir: string,
+  packageName: string,
+): ProfileDepSourceClass {
+  const trimmed = depSpec.trim();
+  const lower = trimmed.toLowerCase();
+  if (
+    lower.startsWith('file:') ||
+    lower.startsWith('link:') ||
+    lower.startsWith('workspace:') ||
+    isSymlinkOutsideNodeModules(nodeModulesDir, packageName)
+  ) {
+    return 'local-link';
+  }
+  if (isTarballDepSpec(trimmed)) {
+    return 'tarball';
+  }
+  if (isGitHubDepSpec(trimmed)) {
+    return 'github';
+  }
+  if (lower.startsWith('https://') || lower.startsWith('http://')) {
+    return 'tarball';
+  }
+  return 'npm';
+}
+
+function deriveGitHubUpdateSpec(depSpec: string, targetVersion?: string): string | null {
+  const trimmed = depSpec.trim();
+  let ownerRepo: string | null = null;
+  let existingRef: string | undefined;
+
+  if (trimmed.toLowerCase().startsWith('github:')) {
+    const body = trimmed.slice('github:'.length);
+    const hashIdx = body.indexOf('#');
+    ownerRepo = hashIdx >= 0 ? body.slice(0, hashIdx) : body;
+    existingRef = hashIdx >= 0 ? body.slice(hashIdx + 1) : undefined;
+  } else if (trimmed.toLowerCase().startsWith('git@github.com:')) {
+    const body = trimmed.slice('git@github.com:'.length).replace(/\.git(?=#|$)/i, '');
+    const hashIdx = body.indexOf('#');
+    ownerRepo = hashIdx >= 0 ? body.slice(0, hashIdx) : body;
+    existingRef = hashIdx >= 0 ? body.slice(hashIdx + 1) : undefined;
+  } else {
+    const candidateUrl = trimmed.toLowerCase().startsWith('git+') ? trimmed.slice(4) : trimmed;
+    try {
+      const parsed = new URL(candidateUrl);
+      const host = parsed.hostname.toLowerCase();
+      if (host === 'github.com' || host === 'codeload.github.com') {
+        const parts = parsed.pathname
+          .replace(/^\/+|\/+$/g, '')
+          .replace(/\.git$/i, '')
+          .split('/');
+        if (parts.length >= 2 && parts[0] && parts[1]) {
+          ownerRepo = `${parts[0]}/${parts[1]}`;
+          if (host === 'codeload.github.com') {
+            const trailingRef = parts.length >= 4 ? parts[parts.length - 1] : undefined;
+            existingRef = (parsed.hash ? parsed.hash.slice(1) : undefined) ?? trailingRef;
+          } else {
+            existingRef = parsed.hash ? parsed.hash.slice(1) : undefined;
+          }
+        }
+      }
+    } catch {
+      ownerRepo = null;
+    }
+  }
+
+  if (!ownerRepo) {
+    return null;
+  }
+
+  let candidateSpec: string;
+  if (targetVersion !== undefined) {
+    const useVPrefix = existingRef === undefined || existingRef.startsWith('v');
+    const nextRef = useVPrefix ? `v${targetVersion}` : targetVersion;
+    candidateSpec = `github:${ownerRepo}#${nextRef}`;
+  } else {
+    candidateSpec = `github:${ownerRepo}`;
+  }
+
+  try {
+    return validateGitHubPluginSpec(candidateSpec);
+  } catch {
+    return null;
+  }
+}
+
+async function readInstalledPluginVersion(
+  nodeModulesDir: string,
+  packageName: string,
+  depSpec: string,
+  fallbackVersion?: string,
+): Promise<string> {
+  try {
+    const pkgJsonPath = assertPathWithinRoot(
+      nodeModulesDir,
+      path.join(nodeModulesDir, ...packageName.split('/'), 'package.json'),
+    );
+    const raw = await safeReadRegularFileUtf8(pkgJsonPath, {
+      maxBytes: MAX_SNAPSHOT_FILE_BYTES,
+      allowMissing: true,
+    });
+    if (raw !== null) {
+      const parsed = JSON.parse(raw) as { readonly version?: unknown };
+      if (typeof parsed.version === 'string' && semver.valid(parsed.version)) {
+        return parsed.version;
+      }
+    }
+  } catch {
+    // Fallback to requested target version or dependency spec coercion below.
+  }
+  return fallbackVersion ?? semver.coerce(depSpec)?.version ?? '0.0.0';
+}
 
 function buildFallbackEnvironment(
   dshHomeDir: string,
@@ -496,6 +696,379 @@ export function createTransactionService(
             pinnedPlugins: [...set].sort(),
           });
           return { packageName: safePkg, pinned: input.pinned };
+        },
+      );
+    },
+
+    async updatePlugins(input: UpdatePluginsInput): Promise<UpdatePluginsResult> {
+      if (input.approvedByUser === false) {
+        throw new TransactionServiceError(
+          'USER_APPROVAL_REQUIRED',
+          'Standalone plugin updates cannot be executed without explicit user approval.',
+        );
+      }
+
+      if (
+        !Array.isArray(input.plugins) ||
+        input.plugins.length === 0 ||
+        input.plugins.length > MAX_STANDALONE_UPDATE_PLUGINS
+      ) {
+        throw new TransactionServiceError(
+          'INVALID_PLUGIN_UPDATE_REQUEST',
+          `plugins must be a non-empty array with 1 to ${MAX_STANDALONE_UPDATE_PLUGINS} entries.`,
+        );
+      }
+
+      const env = await resolveEnv(input.profile);
+      const profile = validateSafeIdentifier(input.profile ?? env.activeProfile, 'profile');
+
+      const seen = new Set<string>();
+      const normalizedItems: Array<{
+        readonly packageName: string;
+        readonly targetVersion?: string;
+        readonly source?: 'npm' | 'github';
+      }> = [];
+
+      for (const rawItem of input.plugins) {
+        if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+          throw new TransactionServiceError(
+            'INVALID_PLUGIN_UPDATE_REQUEST',
+            'Each plugin update entry must be an object.',
+          );
+        }
+        const safePkg = validateNpmPackageName(rawItem.packageName);
+        const safeTargetVersion =
+          rawItem.targetVersion !== undefined
+            ? validateSemverVersion(rawItem.targetVersion)
+            : undefined;
+        if (
+          rawItem.source !== undefined &&
+          rawItem.source !== 'npm' &&
+          rawItem.source !== 'github'
+        ) {
+          throw new TransactionServiceError(
+            'INVALID_PLUGIN_UPDATE_REQUEST',
+            `Invalid plugin source "${String(rawItem.source)}" for ${safePkg}.`,
+          );
+        }
+        if (seen.has(safePkg)) {
+          continue;
+        }
+        seen.add(safePkg);
+        normalizedItems.push({
+          packageName: safePkg,
+          ...(safeTargetVersion !== undefined ? { targetVersion: safeTargetVersion } : {}),
+          ...(rawItem.source !== undefined ? { source: rawItem.source } : {}),
+        });
+      }
+
+      const respectPinned = input.respectPinned === true;
+      const shouldCreateSnapshot = input.createSnapshot !== false;
+      const shouldAutoRollback = input.autoRollback !== false;
+
+      return withLock(
+        {
+          dshHomeDir,
+          operation: 'plugin-update',
+          profile,
+          ...lockDeps,
+        },
+        async () => {
+          const controlFiles = resolveProfileControlFiles(dshHomeDir, profile);
+          const profilePkgRaw = await safeReadRegularFileUtf8(controlFiles.packageJson, {
+            maxBytes: MAX_SNAPSHOT_FILE_BYTES,
+            allowMissing: true,
+          });
+          const profileDeps = new Map<string, string>();
+          if (profilePkgRaw !== null) {
+            try {
+              const parsed = JSON.parse(profilePkgRaw) as {
+                readonly dependencies?: Record<string, unknown>;
+                readonly optionalDependencies?: Record<string, unknown>;
+              };
+              for (const section of [parsed.dependencies, parsed.optionalDependencies]) {
+                if (section && typeof section === 'object' && !Array.isArray(section)) {
+                  for (const [depName, depSpec] of Object.entries(section)) {
+                    if (typeof depSpec === 'string') {
+                      profileDeps.set(depName, depSpec);
+                    }
+                  }
+                }
+              }
+            } catch {
+              // Treat malformed package.json as empty dependencies map.
+            }
+          }
+
+          const [prefs, quarantined] = await Promise.all([
+            readPreferencesFile(dshHomeDir),
+            listQuarantined(dshHomeDir, profile),
+          ]);
+          const pinnedSet = new Set(prefs.pinnedPlugins);
+          const quarantinedSet = new Set(quarantined.map((record) => record.packageName));
+
+          const skipped: SkippedPluginOutcome[] = [];
+          const actionable: Array<{
+            readonly packageName: string;
+            readonly fromVersion: string;
+            readonly requestedTargetVersion?: string;
+            readonly outcomeSource: 'npm' | 'github';
+            readonly action: UpgradePlanPluginAction;
+          }> = [];
+
+          for (const item of normalizedItems) {
+            const depSpec = profileDeps.get(item.packageName);
+            if (depSpec === undefined) {
+              skipped.push({
+                packageName: item.packageName,
+                reason: '该插件未安装在当前 profile 中，已跳过',
+              });
+              continue;
+            }
+
+            const depSource = classifyProfileDepSpec(
+              depSpec,
+              controlFiles.nodeModulesDir,
+              item.packageName,
+            );
+            if (depSource === 'local-link') {
+              skipped.push({
+                packageName: item.packageName,
+                reason: '本地链接插件（file:/link:）不支持自动更新，已跳过',
+              });
+              continue;
+            }
+            if (depSource === 'tarball') {
+              skipped.push({
+                packageName: item.packageName,
+                reason: 'Tarball 来源插件不支持自动更新，已跳过',
+              });
+              continue;
+            }
+
+            if (quarantinedSet.has(item.packageName)) {
+              skipped.push({
+                packageName: item.packageName,
+                reason: '该插件当前处于隔离状态，请先在快照与隔离抽屉中恢复',
+              });
+              continue;
+            }
+
+            if (respectPinned && pinnedSet.has(item.packageName)) {
+              skipped.push({
+                packageName: item.packageName,
+                reason: '该插件已锁定版本（Pin），已按策略跳过',
+              });
+              continue;
+            }
+
+            const fromVersion = await readInstalledPluginVersion(
+              controlFiles.nodeModulesDir,
+              item.packageName,
+              depSpec,
+            );
+
+            if (
+              item.targetVersion !== undefined &&
+              semver.valid(fromVersion) &&
+              semver.eq(item.targetVersion, fromVersion)
+            ) {
+              skipped.push({
+                packageName: item.packageName,
+                reason: `插件已处于目标版本 v${item.targetVersion}，无需更新`,
+              });
+              continue;
+            }
+
+            const effectiveSource: 'npm' | 'github' =
+              depSource === 'github' || item.source === 'github' ? 'github' : 'npm';
+
+            if (effectiveSource === 'github') {
+              const githubSpec = deriveGitHubUpdateSpec(depSpec, item.targetVersion);
+              if (!githubSpec) {
+                skipped.push({
+                  packageName: item.packageName,
+                  reason: '无法解析该 GitHub 插件的有效更新目标，已跳过',
+                });
+                continue;
+              }
+              actionable.push({
+                packageName: item.packageName,
+                fromVersion,
+                requestedTargetVersion: item.targetVersion,
+                outcomeSource: 'github',
+                action: {
+                  id: item.packageName,
+                  packageName: item.packageName,
+                  action: 'co-upgrade',
+                  currentVersion: fromVersion,
+                  targetVersion: githubSpec,
+                  source: 'github',
+                },
+              });
+            } else {
+              actionable.push({
+                packageName: item.packageName,
+                fromVersion,
+                requestedTargetVersion: item.targetVersion,
+                outcomeSource: 'npm',
+                action: {
+                  id: item.packageName,
+                  packageName: item.packageName,
+                  action: 'co-upgrade',
+                  currentVersion: fromVersion,
+                  ...(item.targetVersion !== undefined
+                    ? { targetVersion: item.targetVersion }
+                    : {}),
+                  source: 'npm',
+                },
+              });
+            }
+          }
+
+          if (actionable.length === 0) {
+            return {
+              success: true,
+              profile,
+              updated: [],
+              skipped,
+              failed: [],
+              rolledBack: false,
+              restartRecommended: false,
+            };
+          }
+
+          let snapshotId: string | undefined;
+          if (shouldCreateSnapshot) {
+            try {
+              const pkgList = actionable.map((entry) => entry.packageName).join(', ');
+              const note = `安全更新插件前自动快照: ${pkgList}`.slice(0, 240);
+              const snapshot = await createSnapshot({
+                dshHomeDir,
+                profile,
+                trigger: 'auto-upgrade',
+                dshVersion: env.dshVersion,
+                distribution: env.distribution,
+                nodeVersion: env.nodeRuntime.version,
+                note,
+                now,
+              });
+              snapshotId = snapshot.snapshotId;
+            } catch (snapError) {
+              const message = snapError instanceof Error ? snapError.message : String(snapError);
+              return {
+                success: false,
+                profile,
+                updated: [],
+                skipped,
+                failed: actionable.map((entry) => ({
+                  packageName: entry.packageName,
+                  error: `更新前快照创建失败，已中止更新: ${message}`,
+                })),
+                rolledBack: false,
+                restartRecommended: false,
+                error: `Pre-update snapshot failed; aborted without modifying profile files: ${message}`,
+              };
+            }
+          }
+
+          const coUpgradeResult = await runTransactionalPluginCoUpgrades({
+            dshHomeDir,
+            profile,
+            distribution: env.distribution,
+            actions: actionable.map((entry) => entry.action),
+            commandRunner: options.commandRunner,
+            nodeExecPath: options.nodeExecPath ?? env.nodeRuntime.executablePath,
+            platform: options.platform,
+            isElectronRuntime: options.isElectronRuntime,
+          });
+
+          if (!coUpgradeResult.success) {
+            const failureMessage =
+              coUpgradeResult.error ??
+              'Standalone plugin update failed during package installation.';
+            const failedNames =
+              coUpgradeResult.failedPlugins.length > 0
+                ? coUpgradeResult.failedPlugins
+                : actionable.map((entry) => entry.packageName);
+            const failed: FailedPluginOutcome[] = failedNames.map((pkgName) => ({
+              packageName: pkgName,
+              error: failureMessage,
+            }));
+
+            let rolledBack = false;
+            let finalError = failureMessage;
+
+            if (shouldAutoRollback && snapshotId) {
+              try {
+                const rb = await executeRollback({
+                  dshHomeDir,
+                  profile,
+                  snapshotId,
+                  restoreHostBinary: false,
+                  skipPreRollbackSnapshot: true,
+                  currentDistribution: env.distribution,
+                  canSelfUpgradeHostBinary: env.canSelfUpgradeHostBinary,
+                  commandRunner: options.commandRunner,
+                  nodeExecPath: options.nodeExecPath ?? env.nodeRuntime.executablePath,
+                  platform: options.platform,
+                  isElectronRuntime: options.isElectronRuntime,
+                  now,
+                  lockHeld: true,
+                });
+                if (rb.success) {
+                  rolledBack = true;
+                } else {
+                  finalError = `${failureMessage} | Automatic rollback failed: ${rb.error ?? 'unknown error'}`;
+                }
+              } catch (rbError) {
+                finalError = `${failureMessage} | Automatic rollback threw: ${rbError instanceof Error ? rbError.message : String(rbError)}`;
+              }
+            }
+
+            return {
+              success: false,
+              profile,
+              ...(snapshotId !== undefined ? { snapshotId } : {}),
+              updated: [],
+              skipped,
+              failed,
+              rolledBack,
+              restartRecommended: false,
+              error: finalError,
+            };
+          }
+
+          const updatedSet = new Set(coUpgradeResult.updatedPlugins);
+          const updated: UpdatedPluginOutcome[] = [];
+          for (const entry of actionable) {
+            if (!updatedSet.has(entry.packageName)) {
+              continue;
+            }
+            const installedAfter = await readInstalledPluginVersion(
+              controlFiles.nodeModulesDir,
+              entry.packageName,
+              profileDeps.get(entry.packageName) ?? '',
+              entry.requestedTargetVersion,
+            );
+            updated.push({
+              packageName: entry.packageName,
+              fromVersion: entry.fromVersion,
+              toVersion: installedAfter,
+              source: entry.outcomeSource,
+            });
+          }
+
+          return {
+            success: true,
+            profile,
+            ...(snapshotId !== undefined ? { snapshotId } : {}),
+            updated,
+            skipped,
+            failed: [],
+            rolledBack: false,
+            restartRecommended: updated.length > 0,
+          };
         },
       );
     },

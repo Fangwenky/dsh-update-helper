@@ -373,8 +373,8 @@ describe('E2E Host API, Model Tools & Client UI Integration (Lanes A+B+C+D)', ()
 
     const handle = apply(hostCtx, { services, autoResumeDesktopPlan: false });
     expect(handle.degraded).toBe(false);
-    expect(routes).toHaveLength(11);
-    expect(tools).toHaveLength(6);
+    expect(routes).toHaveLength(12);
+    expect(tools).toHaveLength(7);
 
     const api = createApiClient({ fetchImpl: createHostBridge(routes) });
 

@@ -654,8 +654,8 @@ describe('Real DSH Runtime Compatibility Suite (Cordis v4 inject, webServer, too
       defineTool: mockDefineTool,
     });
 
-    expect(mockDefineTool).toHaveBeenCalledTimes(6);
-    expect(registeredTools).toHaveLength(6);
+    expect(mockDefineTool).toHaveBeenCalledTimes(7);
+    expect(registeredTools).toHaveLength(7);
     expect(registeredTools.map((t) => t.name)).toEqual([
       MODEL_TOOL_NAMES.STATUS,
       MODEL_TOOL_NAMES.PREFLIGHT,
@@ -663,6 +663,7 @@ describe('Real DSH Runtime Compatibility Suite (Cordis v4 inject, webServer, too
       MODEL_TOOL_NAMES.SNAPSHOT,
       MODEL_TOOL_NAMES.APPLY_PLAN,
       MODEL_TOOL_NAMES.ROLLBACK,
+      MODEL_TOOL_NAMES.UPDATE_PLUGINS,
     ]);
 
     for (const tool of registeredTools) {
@@ -841,7 +842,7 @@ describe('Real DSH Runtime Compatibility Suite (Cordis v4 inject, webServer, too
     expect(slotRegistry).toHaveLength(0);
 
     hostHandle.dispose();
-    expect(disposedTools).toHaveLength(6);
+    expect(disposedTools).toHaveLength(7);
   }, 30_000);
 });
 
@@ -1066,7 +1067,7 @@ describe('Cordis v4 Strict Proxy Regression Suite (DSH 0.3.0-rc.5 parity)', () =
     });
 
     expect(registeredRoutes).toHaveLength(1);
-    expect(registeredTools).toHaveLength(6);
+    expect(registeredTools).toHaveLength(7);
 
     // 1a. Verify without-peer invocation when `connection.admit` throws Cordis missing-inject error -> 200 (never 500)
     let noPeerStatus = 0;
@@ -1159,7 +1160,7 @@ describe('Cordis v4 Strict Proxy Regression Suite (DSH 0.3.0-rc.5 parity)', () =
 
     handle.dispose();
     expect(routeDisposed).toBe(true);
-    expect(disposedTools).toHaveLength(6);
+    expect(disposedTools).toHaveLength(7);
   }, 30_000);
 
   it('2. Client runs cleanly under strict Cordis v4 Proxy (inject = ["slots"]) when settings/navigation/router throw on direct access, registering all 4 slots including bottom-left "DSH 更新助手"', () => {
