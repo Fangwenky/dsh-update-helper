@@ -1307,8 +1307,21 @@ export const DU_STYLES = `
   }
   .du-root .du-sticky-foot {
     border: 1px solid var(--dsw-alias-border-l2);
-    border-radius: var(--dsw-radius-md, 12px);
+    border-bottom: none;
+    border-radius: var(--dsw-radius-md, 12px) var(--dsw-radius-md, 12px) 0 0;
     padding: 12px 14px;
+  }
+  .du-root .du-sticky-foot::after {
+    content: '';
+    position: absolute;
+    left: -1px;
+    right: -1px;
+    top: 100%;
+    height: 26px;
+    background: var(--dsw-alias-bg-layer-1);
+    border-left: 1px solid var(--dsw-alias-border-l2);
+    border-right: 1px solid var(--dsw-alias-border-l2);
+    pointer-events: none;
   }
   .du-root .du-stat-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1350,8 +1363,21 @@ export const DU_STYLES = `
   }
   .du-root .du-sticky-foot {
     border: 1px solid var(--dsw-alias-border-l2);
-    border-radius: var(--dsw-radius-md, 12px);
+    border-bottom: none;
+    border-radius: var(--dsw-radius-md, 12px) var(--dsw-radius-md, 12px) 0 0;
     padding: 12px 14px;
+  }
+  .du-root .du-sticky-foot::after {
+    content: '';
+    position: absolute;
+    left: -1px;
+    right: -1px;
+    top: 100%;
+    height: 26px;
+    background: var(--dsw-alias-bg-layer-1);
+    border-left: 1px solid var(--dsw-alias-border-l2);
+    border-right: 1px solid var(--dsw-alias-border-l2);
+    pointer-events: none;
   }
   .du-root .du-stat-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
