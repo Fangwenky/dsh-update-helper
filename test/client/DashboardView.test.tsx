@@ -231,6 +231,7 @@ describe('DashboardView', () => {
       </div>,
     );
 
+    expect(screen.getByRole('heading', { name: 'DSH 更新助手' })).toBeTruthy();
     expect(screen.getByText('v0.3.2 → v0.4.0')).toBeTruthy();
     expect(screen.getByText('Desktop')).toBeTruthy();
     expect(screen.getByText('历史快照 (1)')).toBeTruthy();

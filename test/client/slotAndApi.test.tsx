@@ -352,6 +352,27 @@ describe('DSH dual slot registration & styles isolation', () => {
     expect(DU_STYLES).toContain('--dsw-radius-md');
     expect(DU_STYLES).toContain('--ds-font-family-code');
   });
+
+  it('prevents Settings modal sticky-footer overlap, 4-tile squeeze, dark box mismatch, and drawer z-index clipping', () => {
+    // Native modal surface blending: .du-root uses transparent background
+    expect(DU_STYLES).toMatch(/\.du-root\s*\{[^}]*background:\s*transparent;/);
+
+    // No flex: 1 / min-height: 100% clamping trap on .du-panel / .du-scroll
+    expect(DU_STYLES).not.toMatch(/\.du-root\.du-panel\s*\{[^}]*min-height:\s*100%/);
+    expect(DU_STYLES).not.toMatch(/\.du-root\s+\.du-scroll\s*\{[^}]*flex:\s*1(?:\s*;|\s+1)/);
+    expect(DU_STYLES).toMatch(/\.du-root\s+\.du-scroll\s*\{[^}]*flex:\s*0 0 auto;/);
+
+    // Container query on .du-panel-body and responsive 2x2 stat grid
+    expect(DU_STYLES).toMatch(
+      /\.du-root\s+\.du-panel-body\s*\{[^}]*container-type:\s*inline-size;[^}]*container-name:\s*du-panel;/,
+    );
+    expect(DU_STYLES).toContain('@container du-panel (max-width: 720px)');
+    expect(DU_STYLES).toContain('@container du-panel (max-width: 640px)');
+    expect(DU_STYLES).toContain('grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));');
+
+    // SnapshotDrawer z-index above DSH Settings modal (1000)
+    expect(DU_STYLES).toMatch(/\.du-root\s+\.du-drawer-backdrop\s*\{[^}]*z-index:\s*1100;/);
+  });
 });
 
 describe('createApiClient & URL sanitizer', () => {

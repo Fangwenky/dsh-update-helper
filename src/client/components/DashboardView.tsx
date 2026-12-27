@@ -370,7 +370,7 @@ export function DashboardView({
       <div className="du-container">
         <header className="du-page-head">
           <div className="du-page-head-row">
-            <h2 className="du-page-title">更新与插件管理</h2>
+            <h2 className="du-page-title">DSH 更新助手</h2>
             <span className="du-chip du-chip--neutral du-mono">
               dsh-update-helper · profile:{env.activeProfile}
             </span>

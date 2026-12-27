@@ -481,7 +481,7 @@ describe('PreflightView', () => {
     expect(screen.getByText(/请先将工作区目录迁移至独立数据盘/)).toBeTruthy();
     expect(screen.getByText('已拦截一键升级：请先修复主机阻塞项')).toBeTruthy();
 
-    const backBtn = screen.getByRole('button', { name: '‹ 更新与插件管理' }) as HTMLButtonElement;
+    const backBtn = screen.getByRole('button', { name: '‹ DSH 更新助手' }) as HTMLButtonElement;
     expect(backBtn.disabled).toBe(true);
 
     const submitBtn = screen.getByRole('button', {

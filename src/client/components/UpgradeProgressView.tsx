@@ -349,7 +349,7 @@ export function UpgradeProgressView({
         <header className="du-page-head">
           <nav className="du-crumb" aria-label="面包屑导航">
             <button type="button" className="du-crumb-btn" onClick={onBack}>
-              ‹ 更新与插件管理
+              ‹ DSH 更新助手
             </button>
             <span aria-hidden="true">/</span>
             <span className="du-crumb-cur">{breadcrumbText}</span>
