@@ -68,6 +68,7 @@ import {
 } from './staticScanner.js';
 
 const MAX_CONTROL_FILE_BYTES = 1024 * 1024; // 1 MiB
+const SELF_PACKAGE_NAMES = new Set<string>(['dsh-update-helper', '@fangwenky/dsh-update-helper']);
 
 export interface DiscoveredPluginRecord {
   readonly id: string;
@@ -217,17 +218,19 @@ interface CordisPatchSummary {
   readonly disabledByKey: ReadonlyMap<string, boolean>;
   readonly mountCountByPackage: ReadonlyMap<string, number>;
   readonly idByPackage: ReadonlyMap<string, string>;
+  readonly explicitEnabledInsertKeys: ReadonlySet<string>;
 }
 
 function parseCordisPatchSummary(patchFilePath: string): CordisPatchSummary {
   const disabledByKey = new Map<string, boolean>();
   const mountCountByPackage = new Map<string, number>();
   const idByPackage = new Map<string, string>();
+  const explicitEnabledInsertKeys = new Set<string>();
 
   try {
     const raw = readBoundedUtf8Safe(patchFilePath, MAX_CONTROL_FILE_BYTES);
     if (raw === null) {
-      return { disabledByKey, mountCountByPackage, idByPackage };
+      return { disabledByKey, mountCountByPackage, idByPackage, explicitEnabledInsertKeys };
     }
     const doc = parseDocument(raw, {
       customTags: [
@@ -241,7 +244,7 @@ function parseCordisPatchSummary(patchFilePath: string): CordisPatchSummary {
     });
     const parsed = doc.toJS() as unknown;
     if (!Array.isArray(parsed)) {
-      return { disabledByKey, mountCountByPackage, idByPackage };
+      return { disabledByKey, mountCountByPackage, idByPackage, explicitEnabledInsertKeys };
     }
 
     for (const op of parsed) {
@@ -249,10 +252,11 @@ function parseCordisPatchSummary(patchFilePath: string): CordisPatchSummary {
         continue;
       }
       const opRec = op as Record<string, unknown>;
-      const entries = Array.isArray(opRec.insert)
-        ? opRec.insert
+      const isInsert = Array.isArray(opRec.insert);
+      const entries = isInsert
+        ? (opRec.insert as unknown[])
         : Array.isArray(opRec.update)
-          ? opRec.update
+          ? (opRec.update as unknown[])
           : [];
       for (const entry of entries) {
         if (!entry || typeof entry !== 'object') {
@@ -265,8 +269,16 @@ function parseCordisPatchSummary(patchFilePath: string): CordisPatchSummary {
         if (!key) {
           continue;
         }
-        if (Array.isArray(opRec.insert)) {
+        if (isInsert) {
           mountCountByPackage.set(key, (mountCountByPackage.get(key) ?? 0) + 1);
+          if (rec.disabled !== true) {
+            if (name) {
+              explicitEnabledInsertKeys.add(name);
+            }
+            if (id) {
+              explicitEnabledInsertKeys.add(id);
+            }
+          }
         }
         if (id && name && !idByPackage.has(name)) {
           idByPackage.set(name, id);
@@ -285,7 +297,7 @@ function parseCordisPatchSummary(patchFilePath: string): CordisPatchSummary {
     // Ignore malformed cordis.patch.yml during read-only inspection
   }
 
-  return { disabledByKey, mountCountByPackage, idByPackage };
+  return { disabledByKey, mountCountByPackage, idByPackage, explicitEnabledInsertKeys };
 }
 
 function isSymlinkOutsideDir(rootDir: string, candidatePath: string): boolean {
@@ -337,6 +349,8 @@ async function defaultDiscoverPlugins(
 
   const profilePkgRaw = readJsonFileSafe(controlFiles.packageJson);
   const profileDeps = new Map<string, string>();
+  let hasProfileBundles = false;
+  const profileBundlesSet = new Set<string>();
   if (profilePkgRaw && typeof profilePkgRaw === 'object' && !Array.isArray(profilePkgRaw)) {
     const rec = profilePkgRaw as Record<string, unknown>;
     for (const section of ['dependencies', 'optionalDependencies'] as const) {
@@ -345,6 +359,24 @@ async function defaultDiscoverPlugins(
         for (const [depName, depSpec] of Object.entries(sectionObj as Record<string, unknown>)) {
           if (typeof depSpec === 'string') {
             profileDeps.set(depName, depSpec);
+          }
+        }
+      }
+    }
+    const dshField = rec.dsh;
+    if (dshField && typeof dshField === 'object' && !Array.isArray(dshField)) {
+      const profileField = (dshField as Record<string, unknown>).profile;
+      if (profileField && typeof profileField === 'object' && !Array.isArray(profileField)) {
+        const bundlesField = (profileField as Record<string, unknown>).bundles;
+        if (Array.isArray(bundlesField)) {
+          hasProfileBundles = true;
+          for (const entry of bundlesField) {
+            if (typeof entry === 'string') {
+              const trimmed = entry.trim();
+              if (trimmed.length > 0) {
+                profileBundlesSet.add(trimmed);
+              }
+            }
           }
         }
       }
@@ -404,7 +436,27 @@ async function defaultDiscoverPlugins(
       const disabledInPatch =
         patchSummary.disabledByKey.get(packageName) === true ||
         patchSummary.disabledByKey.get(id) === true;
-      const enabled = !quarantined && !disabledInPatch;
+      const hasExplicitPatchEnable =
+        patchSummary.explicitEnabledInsertKeys.has(packageName) ||
+        patchSummary.explicitEnabledInsertKeys.has(id) ||
+        patchSummary.disabledByKey.get(packageName) === false ||
+        patchSummary.disabledByKey.get(id) === false;
+      const isBundlePlugin = Boolean(
+        manifest.dsh &&
+          typeof manifest.dsh === 'object' &&
+          !Array.isArray(manifest.dsh) &&
+          'bundle' in manifest.dsh &&
+          Boolean((manifest.dsh as Record<string, unknown>).bundle),
+      );
+      const disabledByProfileBundles =
+        !isHomeReadonly &&
+        hasProfileBundles &&
+        isBundlePlugin &&
+        !profileBundlesSet.has(packageName) &&
+        !hasExplicitPatchEnable;
+      const disabledByHostInventory = invEntry?.state === 'disabled';
+      const enabled =
+        !quarantined && !disabledInPatch && !disabledByProfileBundles && !disabledByHostInventory;
       const fiberState: PluginFiberState = invEntry?.state ?? (enabled ? 'unknown' : 'disabled');
       const currentVersion =
         typeof manifest.version === 'string' && semver.valid(manifest.version)
@@ -683,13 +735,26 @@ export class PreflightEngine implements PreflightService {
     // Tier 1 (SemVer) + Tier 2 (Static scan) evaluation per plugin
     const shadowedEvidence: ShadowedPackageEvidence[] = [];
     const intermediate = discoveredPlugins.map((plugin) => {
+      const isSelfPackage = SELF_PACKAGE_NAMES.has(plugin.packageName);
       const semverResult = evaluatePluginCompatibility(plugin.manifest, targetDshVersion);
+      const rulesForPlugin = isSelfPackage
+        ? activeRules.filter((rule) => rule.targetKind !== 'source-code')
+        : activeRules;
 
       let scanResult: ReturnType<typeof scanPluginDirectory>;
       if (plugin.installPath) {
-        scanResult = scanPluginDirectory(plugin.installPath, activeRules, {
+        const rawScanResult = scanPluginDirectory(plugin.installPath, rulesForPlugin, {
           profileCordisMountCount: plugin.profileCordisMountCount,
         });
+        scanResult = isSelfPackage
+          ? {
+              ...rawScanResult,
+              warnings: {
+                ...rawScanResult.warnings,
+                overridesPresetOrProjection: false,
+              },
+            }
+          : rawScanResult;
       } else {
         // Fallback: inspect manifest directly when installPath is absent (#13385)
         const manifestShadowed = extractShadowedCorePackagesFromManifest(plugin.manifest);
@@ -737,6 +802,7 @@ export class PreflightEngine implements PreflightService {
 
       return {
         plugin,
+        isSelfPackage,
         semverResult,
         scanResult,
         hasHighStaticHit,
@@ -806,9 +872,12 @@ export class PreflightEngine implements PreflightService {
 
     // 4-Level Risk Verdict Resolution
     const assessments: PluginCompatibilityAssessment[] = intermediate.map((item) => {
-      const { plugin, semverResult, scanResult, hasHighStaticHit } = item;
+      const { plugin, isSelfPackage, semverResult, scanResult, hasHighStaticHit } = item;
       const coUpgradeCandidate = coUpgradeMap.get(plugin.packageName);
       const reasons: string[] = [...semverResult.reasons];
+      if (isSelfPackage && semverResult.status === 'compatible') {
+        reasons.push('Built-in cross-version compatibility layer for DSH 0.2.x/0.3.x/0.4.x.');
+      }
 
       for (const hit of scanResult.hits) {
         if (hit.severity === 'high') {

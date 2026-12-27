@@ -677,4 +677,275 @@ describe('PreflightEngine (PreflightService)', () => {
       report.plugins.find((p) => p.packageName === 'plugin-active-blocking')?.quarantined,
     ).toBe(false);
   });
+
+  it('eliminates source-code static-scan self false positives for dsh-update-helper while preserving SemVer & manifest checks', async () => {
+    const dshHome = createTempDir('dsh-preflight-self-scan-');
+    const profileDir = path.join(dshHome, 'profiles', 'desktop');
+    const fakeInstallDir = path.join(dshHome, 'npm-global', 'node_modules', '@deepseek-ai', 'dsh');
+
+    writeFile(
+      profileDir,
+      'package.json',
+      JSON.stringify({
+        name: 'dsh-profile-desktop',
+        dependencies: {
+          'dsh-update-helper': '0.1.4',
+          '@fangwenky/dsh-update-helper': '0.1.4',
+        },
+      }),
+    );
+
+    const probeCode = [
+      "export function probe(ctx) { ctx.inject(['connection', 'connection.authentication'], () => {}); }",
+      "export const LEGACY_KEY = 'remote.webServer';",
+      'export const REGEX = /\\boverridePreset\\b/;',
+    ].join('\n');
+
+    writeFile(
+      profileDir,
+      'node_modules/dsh-update-helper/package.json',
+      JSON.stringify({
+        name: 'dsh-update-helper',
+        version: '0.1.4',
+        engines: { dsh: '>=0.2.1-rc.2 <0.5.0-0' },
+        dsh: { bundle: { patch: './cordis.patch.yml' } },
+      }),
+    );
+    writeFile(profileDir, 'node_modules/dsh-update-helper/lib/host/plugin.js', probeCode);
+
+    writeFile(
+      profileDir,
+      'node_modules/@fangwenky/dsh-update-helper/package.json',
+      JSON.stringify({
+        name: '@fangwenky/dsh-update-helper',
+        version: '0.1.4',
+        engines: { dsh: '>=0.2.1-rc.2 <0.5.0-0' },
+        dsh: { bundle: { patch: './cordis.patch.yml' } },
+      }),
+    );
+    writeFile(
+      profileDir,
+      'node_modules/@fangwenky/dsh-update-helper/lib/host/plugin.js',
+      probeCode,
+    );
+
+    const engine = createPreflightEngine({
+      dshHomeDir: dshHome,
+      hostDetectorDeps: {
+        platform: process.platform,
+        execPath: process.execPath,
+        versions: { node: '24.22.3' },
+        hostDshVersion: '0.3.0-rc.5',
+        installDir: fakeInstallDir,
+        resolveDshPackageJsonPath: () => path.join(fakeInstallDir, 'package.json'),
+      },
+      registryClient: new RegistryClient({
+        fetchImpl: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+      }),
+      communityCatalog: new CommunityCatalogClient({
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => [] }),
+      }),
+    });
+
+    // 0.3.0-rc.5 -> 0.4.0-rc.1: both self packages must classify as compatible with 0 blocking hits
+    const report = await engine.runPreflight({
+      targetDshVersion: '0.4.0-rc.1',
+      profile: 'desktop',
+      offline: true,
+    });
+
+    expect(report.counts.blocking).toBe(0);
+    expect(report.counts.compatible).toBe(2);
+
+    for (const pkgName of ['dsh-update-helper', '@fangwenky/dsh-update-helper']) {
+      const item = report.plugins.find((p) => p.packageName === pkgName);
+      expect(item?.risk).toBe('compatible');
+      expect(item?.recommendedAction).toBe('keep');
+      expect(item?.staticHits).toHaveLength(0);
+      expect(item?.warnings.overridesPresetOrProjection).toBe(false);
+      expect(
+        item?.reasons.some((r) => r.includes('Built-in cross-version compatibility layer')),
+      ).toBe(true);
+    }
+
+    // SemVer incompatibility (0.5.0 outside >=0.2.1-rc.2 <0.5.0-0) must STILL be flagged honestly
+    const outOfRangeReport = await engine.runPreflight({
+      targetDshVersion: '0.5.0',
+      profile: 'desktop',
+      offline: true,
+    });
+    expect(outOfRangeReport.counts.blocking).toBe(2);
+    expect(
+      outOfRangeReport.plugins.every(
+        (p) => p.risk === 'blocking' && p.recommendedAction === 'quarantine',
+      ),
+    ).toBe(true);
+
+    // Manifest / file-tree hazards (e.g. core shadowing & native .node addon) must STILL be caught on self package
+    writeFile(
+      profileDir,
+      'node_modules/dsh-update-helper/package.json',
+      JSON.stringify({
+        name: 'dsh-update-helper',
+        version: '0.1.4',
+        engines: { dsh: '>=0.2.1-rc.2 <0.5.0-0' },
+        dependencies: { '@deepseek-ai/dsh-storage-domain': '^0.3.0' },
+      }),
+    );
+    writeFile(profileDir, 'node_modules/dsh-update-helper/native/addon.node', 'ELF');
+
+    const hazardReport = await engine.runPreflight({
+      targetDshVersion: '0.4.0-rc.1',
+      profile: 'desktop',
+      offline: true,
+    });
+    const selfWithHazard = hazardReport.plugins.find((p) => p.packageName === 'dsh-update-helper');
+    expect(selfWithHazard?.risk).toBe('blocking');
+    expect(selfWithHazard?.staticHits.some((h) => h.ruleId === 'core-package-shadowing-risk')).toBe(
+      true,
+    );
+    expect(selfWithHazard?.staticHits.some((h) => h.ruleId === 'native-node-addon-detected')).toBe(
+      true,
+    );
+  });
+
+  it('syncs enabled/disabled plugin state from dsh.profile.bundles, cordis.patch.yml inserts, and hostInventory', async () => {
+    const dshHome = createTempDir('dsh-preflight-bundles-');
+    const profileDir = path.join(dshHome, 'profiles', 'desktop');
+    const fakeInstallDir = path.join(dshHome, 'npm-global', 'node_modules', '@deepseek-ai', 'dsh');
+
+    // Case 1: Profile WITH dsh.profile.bundles
+    writeFile(
+      profileDir,
+      'package.json',
+      JSON.stringify({
+        name: 'dsh-profile-desktop',
+        dependencies: {
+          'bundle-in-list': '1.0.0',
+          'bundle-disabled-by-ui': '1.0.0',
+          'bundle-explicit-patch-insert': '1.0.0',
+          'bundle-host-inv-disabled': '1.0.0',
+          'non-bundle-library': '1.0.0',
+        },
+        dsh: {
+          profile: {
+            bundles: ['bundle-in-list', 'bundle-host-inv-disabled'],
+          },
+        },
+      }),
+    );
+
+    writeFile(
+      profileDir,
+      'cordis.patch.yml',
+      ['- insert:', '    - id: explicit-patch-id', '      name: bundle-explicit-patch-insert'].join(
+        '\n',
+      ),
+    );
+
+    for (const bundleName of [
+      'bundle-in-list',
+      'bundle-disabled-by-ui',
+      'bundle-explicit-patch-insert',
+      'bundle-host-inv-disabled',
+    ]) {
+      writeFile(
+        profileDir,
+        `node_modules/${bundleName}/package.json`,
+        JSON.stringify({
+          name: bundleName,
+          version: '1.0.0',
+          engines: { dsh: '>=0.2.1-rc.2 <0.5.0-0' },
+          dsh: { bundle: { patch: './cordis.patch.yml' } },
+        }),
+      );
+    }
+
+    writeFile(
+      profileDir,
+      'node_modules/non-bundle-library/package.json',
+      JSON.stringify({
+        name: 'non-bundle-library',
+        version: '1.0.0',
+        engines: { dsh: '>=0.2.1-rc.2 <0.5.0-0' },
+      }),
+    );
+
+    const engineWithBundles = createPreflightEngine({
+      dshHomeDir: dshHome,
+      hostContext: {
+        inject: () => undefined,
+        pluginInventory: {
+          listPlugins: () => [
+            {
+              id: 'bundle-host-inv-disabled',
+              packageName: 'bundle-host-inv-disabled',
+              state: 'disabled',
+            },
+          ],
+        },
+      },
+      hostDetectorDeps: {
+        platform: process.platform,
+        execPath: process.execPath,
+        versions: { node: '24.22.3' },
+        hostDshVersion: '0.3.0-rc.5',
+        installDir: fakeInstallDir,
+        resolveDshPackageJsonPath: () => path.join(fakeInstallDir, 'package.json'),
+      },
+      registryClient: new RegistryClient({
+        fetchImpl: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+      }),
+      communityCatalog: new CommunityCatalogClient({
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => [] }),
+      }),
+    });
+
+    const reportWithBundles = await engineWithBundles.runPreflight({
+      targetDshVersion: '0.4.0-rc.1',
+      profile: 'desktop',
+      offline: true,
+    });
+
+    const byPkg = new Map(reportWithBundles.plugins.map((p) => [p.packageName, p]));
+    expect(byPkg.get('bundle-in-list')?.enabled).toBe(true);
+    expect(byPkg.get('bundle-disabled-by-ui')?.enabled).toBe(false);
+    expect(byPkg.get('bundle-disabled-by-ui')?.fiberState).toBe('disabled');
+    expect(byPkg.get('bundle-explicit-patch-insert')?.enabled).toBe(true);
+    expect(byPkg.get('bundle-host-inv-disabled')?.enabled).toBe(false);
+    expect(byPkg.get('bundle-host-inv-disabled')?.fiberState).toBe('disabled');
+    expect(byPkg.get('non-bundle-library')?.enabled).toBe(true);
+
+    // Case 2: Profile WITHOUT dsh.profile.bundles preserves backward-compatible enabled: true default
+    const legacyProfileDir = path.join(dshHome, 'profiles', 'legacy');
+    writeFile(
+      legacyProfileDir,
+      'package.json',
+      JSON.stringify({
+        name: 'dsh-profile-legacy',
+        dependencies: {
+          'legacy-bundle-plugin': '1.0.0',
+        },
+      }),
+    );
+    writeFile(
+      legacyProfileDir,
+      'node_modules/legacy-bundle-plugin/package.json',
+      JSON.stringify({
+        name: 'legacy-bundle-plugin',
+        version: '1.0.0',
+        engines: { dsh: '>=0.2.1-rc.2 <0.5.0-0' },
+        dsh: { bundle: { patch: './cordis.patch.yml' } },
+      }),
+    );
+
+    const legacyReport = await engineWithBundles.runPreflight({
+      targetDshVersion: '0.4.0-rc.1',
+      profile: 'legacy',
+      offline: true,
+    });
+    expect(
+      legacyReport.plugins.find((p) => p.packageName === 'legacy-bundle-plugin')?.enabled,
+    ).toBe(true);
+  });
 });
