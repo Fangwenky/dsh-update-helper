@@ -145,7 +145,7 @@ dsh-update-helper doctor
 | `update_helper_snapshot` | 创建一份手动 `<100 KB` 零密钥控制面快照。必须经过宿主显式用户审批（`context.approved === true` 或审批钩子确认）。 |
 | `update_helper_apply_plan` | 执行已生成的 Dry-Run `UpgradePlan`。**缺失/无效 `planId` 或未获用户显式审批时一律强制拒绝执行。** |
 | `update_helper_rollback` | 在请求用户显式审批前先计算并展示目标快照与当前状态的版本及插件 diff。**在 Electron Desktop 环境下硬性拒绝 `restoreHostBinary: true`。** |
-| `update_helper_update_plugins` | 独立安全更新指定插件（`plugins: string[]`）或一键批量更新全部兼容且未锁定插件（`all: true`），绝不修改 DSH 本体二进制。未获用户显式审批前仅返回结构化变更预览（`fromVersion → toVersion`、跳过项及自动快照保护说明），审批后自动校验当前 DSH 兼容性并在失败时自动回滚。 |
+| `update_helper_update_plugins` | 独立安全更新指定插件（`plugins: string[]`）或一键批量更新全部兼容且未锁定插件（`all: true`），绝不修改 DSH 本体二进制。未获宿主显式用户审批（`context.approved === true` 或审批钩子确认）前仅返回结构化变更预览（`fromVersion → toVersion`、跳过项及自动快照保护说明），审批后自动在线校验当前 DSH 兼容性并在失败时自动回滚。 |
 
 ---
 

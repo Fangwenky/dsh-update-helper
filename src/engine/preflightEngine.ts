@@ -1041,6 +1041,7 @@ export class PreflightEngine implements PreflightService {
       plugins: assessments,
       counts,
       catalogDegraded: catalogResult.catalogDegraded,
+      offlineDegraded: Boolean(options.offline || releaseMeta.releaseInfo.offlineDegraded),
     };
 
     return {

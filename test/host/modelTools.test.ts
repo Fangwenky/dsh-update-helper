@@ -852,6 +852,12 @@ describe('Model Tools (6 update_helper_* tools & write approval gates)', () => {
 
     const updateTool = getTool(tools, MODEL_TOOL_NAMES.UPDATE_PLUGINS);
 
+    // 1b. [P0-1] Schema & parameters must NEVER expose an AI-writable `approved` argument
+    expect(
+      Object.hasOwn(updateTool.inputSchema.properties as Record<string, unknown>, 'approved'),
+    ).toBe(false);
+    expect(Object.hasOwn(updateTool.parameters, 'approved')).toBe(false);
+
     // 2. Unapproved call fails closed with structured preview (fromVersion -> toVersion, skipped, snapshot notice)
     const previewRes = (await updateTool.execute({ all: true })) as {
       executed: boolean;
@@ -876,6 +882,19 @@ describe('Model Tools (6 update_helper_* tools & write approval gates)', () => {
     expect(previewRes.preview.snapshotProtectionNotice).toContain('snapshot');
     expect(updatePluginsSpy).not.toHaveBeenCalled();
 
+    // 2b. [P0-1] AI self-approval bypass attempt ({ all: true, approved: true } in tool args without host approval) MUST be refused!
+    const selfApproveAttempt = (await updateTool.execute({ all: true, approved: true })) as {
+      executed: boolean;
+      requiresApproval: boolean;
+      code: string;
+      preview: { updates: Array<{ packageName: string }> };
+    };
+    expect(selfApproveAttempt.executed).toBe(false);
+    expect(selfApproveAttempt.requiresApproval).toBe(true);
+    expect(selfApproveAttempt.code).toBe('APPROVAL_REQUIRED');
+    expect(selfApproveAttempt.preview.updates).toHaveLength(1);
+    expect(updatePluginsSpy).not.toHaveBeenCalled();
+
     // 3. Explicitly requesting incompatible plugin refuses with INCOMPATIBLE_PLUGIN_UPDATE
     const incompatRes = (await updateTool.execute(
       { plugins: ['daily-incompat'] },
@@ -885,8 +904,8 @@ describe('Model Tools (6 update_helper_* tools & write approval gates)', () => {
     expect(incompatRes.code).toBe('INCOMPATIBLE_PLUGIN_UPDATE');
     expect(updatePluginsSpy).not.toHaveBeenCalled();
 
-    // 4. Explicitly approved call executes tx.updatePlugins and invalidates cached reports
-    const execRes = (await updateTool.execute({ all: true, approved: true })) as {
+    // 4. ONLY host-approved context ({ approved: true }) executes tx.updatePlugins and invalidates cached reports
+    const execRes = (await updateTool.execute({ all: true }, { approved: true })) as {
       executed: boolean;
       result: { success: boolean; snapshotId: string };
     };
@@ -902,5 +921,115 @@ describe('Model Tools (6 update_helper_* tools & write approval gates)', () => {
       approvedByUser: true,
     });
     expect(state.getLatestReport('desktop')).toBeNull();
+
+    // 5. [P0-1] Host approvalHook returning false fails closed; returning true executes
+    const denyHook = vi.fn().mockResolvedValue(false);
+    const denyTools = createModelTools({ preflight, tx, approvalHook: denyHook });
+    const denyRes = (await getTool(denyTools, MODEL_TOOL_NAMES.UPDATE_PLUGINS).execute({
+      all: true,
+      approved: true,
+    })) as { executed: boolean; code: string };
+    expect(denyRes.executed).toBe(false);
+    expect(denyRes.code).toBe('APPROVAL_REQUIRED');
+    expect(denyHook).toHaveBeenCalledTimes(1);
+    expect(updatePluginsSpy).toHaveBeenCalledTimes(1);
+
+    const allowHook = vi.fn().mockResolvedValue(true);
+    const allowTools = createModelTools({ preflight, tx, approvalHook: allowHook });
+    const allowRes = (await getTool(allowTools, MODEL_TOOL_NAMES.UPDATE_PLUGINS).execute({
+      all: true,
+    })) as { executed: boolean; result: { success: boolean } };
+    expect(allowRes.executed).toBe(true);
+    expect(allowRes.result.success).toBe(true);
+    expect(allowHook).toHaveBeenCalledTimes(1);
+    expect(updatePluginsSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('[P1-3] forces online preflight refresh in update_helper_update_plugins when cached report is offlineDegraded', async () => {
+    const { preflight, tx, report } = createFixture();
+    const updatePluginsSpy = vi.fn();
+    tx.updatePlugins = updatePluginsSpy;
+
+    const dailyOkPlugin: PreflightReport['plugins'][number] = {
+      id: 'daily-ok',
+      packageName: 'daily-ok',
+      displayName: 'Daily OK',
+      source: 'npm',
+      currentVersion: '1.0.0',
+      enabled: true,
+      pinned: false,
+      quarantined: false,
+      fiberState: 'active',
+      risk: 'compatible',
+      reasons: ['compatible'],
+      evidenceBadges: [],
+      declaredDshRange: '>=0.3.0 <0.5.0',
+      staticHits: [],
+      warnings: {
+        hasNativeAddon: false,
+        hasDoubleMount: false,
+        shadowsCorePackages: [],
+        overridesPresetOrProjection: false,
+      },
+      recommendedAction: 'keep',
+    };
+
+    const offlineCachedReport: PreflightReport = {
+      ...report,
+      reportId: 'rpt-offline-cached',
+      offlineDegraded: true,
+      plugins: [dailyOkPlugin],
+    };
+
+    const freshOnlineReport: PreflightReport = {
+      ...offlineCachedReport,
+      reportId: 'rpt-online-fresh',
+      offlineDegraded: false,
+      plugins: [
+        {
+          ...dailyOkPlugin,
+          availableUpdate: {
+            latestCompatibleVersion: '1.4.0',
+            latestVersion: '1.4.0',
+            source: 'npm',
+            compatibleWithCurrentDsh: true,
+          },
+        },
+      ],
+    };
+
+    const state = createHostRuntimeState();
+    state.recordReport(offlineCachedReport);
+    vi.mocked(preflight.runPreflight).mockResolvedValueOnce(freshOnlineReport);
+
+    const tools = createModelTools({ preflight, tx, state });
+    const updateTool = getTool(tools, MODEL_TOOL_NAMES.UPDATE_PLUGINS);
+
+    // Must NOT return false NO_UPDATES_AVAILABLE from offline cache; must refresh online!
+    const res = (await updateTool.execute({ all: true })) as {
+      executed: boolean;
+      code: string;
+      preview: { updates: Array<{ packageName: string; toVersion: string }> };
+    };
+    expect(preflight.runPreflight).toHaveBeenCalledWith({
+      profile: 'desktop',
+      offline: false,
+    });
+    expect(res.executed).toBe(false);
+    expect(res.code).toBe('APPROVAL_REQUIRED');
+    expect(res.preview.updates).toEqual([
+      expect.objectContaining({ packageName: 'daily-ok', toVersion: '1.4.0' }),
+    ]);
+
+    // If online refresh STILL returns offlineDegraded: true, fail closed with COMPATIBILITY_CHECK_UNAVAILABLE
+    state.recordReport(offlineCachedReport);
+    vi.mocked(preflight.runPreflight).mockResolvedValueOnce(offlineCachedReport);
+    const degradedRes = (await updateTool.execute({ all: true }, { approved: true })) as {
+      executed: boolean;
+      code: string;
+    };
+    expect(degradedRes.executed).toBe(false);
+    expect(degradedRes.code).toBe('COMPATIBILITY_CHECK_UNAVAILABLE');
+    expect(updatePluginsSpy).not.toHaveBeenCalled();
   });
 });

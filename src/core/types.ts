@@ -215,6 +215,8 @@ export interface PreflightReport {
   readonly plugins: readonly PluginCompatibilityAssessment[];
   readonly counts: PreflightCounts;
   readonly catalogDegraded: boolean;
+  /** True when preflight ran offline or upstream registry metadata could not be verified online. */
+  readonly offlineDegraded?: boolean;
 }
 
 // ---------------------------------------------------------------------------

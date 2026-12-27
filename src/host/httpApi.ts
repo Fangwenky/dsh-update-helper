@@ -1292,6 +1292,9 @@ export function createHostHttpRoutes(
               offline: releaseInfo.offlineDegraded,
               ...(forceRefresh ? { forceRefresh: true } : {}),
             });
+            if (releaseInfo.offlineDegraded && latestReport.offlineDegraded === undefined) {
+              latestReport = { ...latestReport, offlineDegraded: true };
+            }
             state.recordReport(latestReport);
           } catch {
             latestReport = null;
@@ -1346,7 +1349,10 @@ export function createHostHttpRoutes(
           ...(offline !== undefined ? { offline } : {}),
         };
 
-        const report = await preflight.runPreflight(options);
+        let report = await preflight.runPreflight(options);
+        if (options.offline === true && report.offlineDegraded === undefined) {
+          report = { ...report, offlineDegraded: true };
+        }
         state.recordReport(report);
         return jsonOk(200, report);
       }),
@@ -1492,60 +1498,144 @@ export function createHostHttpRoutes(
           });
         }
 
-        let report = state.getLatestReport(profile);
-        if (!report && deps.preflight) {
-          try {
-            report = await deps.preflight.runPreflight({
-              ...(profile !== undefined ? { profile } : {}),
-            });
-            state.recordReport(report);
-          } catch {
-            report = null;
+        let resolvedProfile = profile;
+        let resolvedPlugins: PluginUpdateItemDto[] = parsedPlugins;
+
+        if (deps.preflight) {
+          const preflight = deps.preflight;
+          resolvedProfile = profile ?? (await preflight.detectEnvironment()).activeProfile;
+
+          let report = state.getLatestReport(resolvedProfile);
+          let refreshedOnline = false;
+
+          const runOnlineCompatibilityPreflight = async (
+            targetProfile: string,
+          ): Promise<PreflightReport> => {
+            let freshReport: PreflightReport;
+            try {
+              freshReport = await preflight.runPreflight({
+                profile: targetProfile,
+                offline: false,
+              });
+              state.recordReport(freshReport);
+            } catch (error) {
+              deps.logger?.warn(
+                '[dsh-update-helper/httpApi] Online compatibility verification failed for plugin update:',
+                error instanceof Error ? error.message : String(error),
+              );
+              throw new HttpApiError(
+                503,
+                'COMPATIBILITY_CHECK_UNAVAILABLE',
+                'Unable to verify upstream plugin compatibility online; refusing unverified plugin update.',
+              );
+            }
+            if (freshReport.offlineDegraded === true) {
+              throw new HttpApiError(
+                503,
+                'COMPATIBILITY_CHECK_UNAVAILABLE',
+                'Upstream plugin compatibility could not be verified online (offline degraded); refusing unverified plugin update.',
+              );
+            }
+            refreshedOnline = true;
+            return freshReport;
+          };
+
+          if (!report || report.offlineDegraded === true) {
+            report = await runOnlineCompatibilityPreflight(resolvedProfile);
           }
-        }
 
-        const pluginByName = new Map(
-          (report?.plugins ?? []).map((assessment) => [assessment.packageName, assessment]),
-        );
+          let pluginByName = new Map(
+            report.plugins.map((assessment) => [assessment.packageName, assessment]),
+          );
 
-        const resolvedPlugins: PluginUpdateItemDto[] = parsedPlugins.map((item) => {
-          const assessment = pluginByName.get(item.packageName);
-          const available = assessment?.availableUpdate;
-          if (available) {
-            if (!available.compatibleWithCurrentDsh) {
-              throw new HttpApiError(
-                409,
-                'INCOMPATIBLE_PLUGIN_UPDATE',
-                available.incompatibilityReason ??
-                  `Plugin ${item.packageName} has no update compatible with the current DSH version.`,
-              );
+          // If any requested plugin is missing from a cached report, refresh online once to
+          // prevent stale-cache bypasses for newly installed plugins.
+          if (
+            !refreshedOnline &&
+            parsedPlugins.some((item) => !pluginByName.has(item.packageName))
+          ) {
+            report = await runOnlineCompatibilityPreflight(resolvedProfile);
+            pluginByName = new Map(
+              report.plugins.map((assessment) => [assessment.packageName, assessment]),
+            );
+          }
+
+          resolvedPlugins = parsedPlugins.map((item) => {
+            const assessment = pluginByName.get(item.packageName);
+            if (!assessment) {
+              // Unknown/uninstalled plugin after verified preflight: NEVER allow an unpinned update.
+              // When targetVersion is supplied, tx.updatePlugins strictly checks profile package.json
+              // membership and safely skips uninstalled packages.
+              if (item.targetVersion === undefined) {
+                throw new HttpApiError(
+                  409,
+                  'INCOMPATIBLE_PLUGIN_UPDATE',
+                  `Plugin ${item.packageName} is not installed in profile '${resolvedProfile}' and cannot be updated without an approved version.`,
+                );
+              }
+              return item;
             }
-            if (
-              item.targetVersion !== undefined &&
-              available.latestVersion !== undefined &&
-              item.targetVersion === available.latestVersion &&
-              available.latestVersion !== available.latestCompatibleVersion
-            ) {
-              throw new HttpApiError(
-                409,
-                'INCOMPATIBLE_PLUGIN_UPDATE',
-                available.incompatibilityReason ??
-                  `Version ${item.targetVersion} of ${item.packageName} is incompatible with the current DSH version.`,
-              );
-            }
-            if (item.targetVersion === undefined && available.latestCompatibleVersion) {
+
+            const currentVersion =
+              semver.valid(assessment.currentVersion) ?? assessment.currentVersion;
+            const available = assessment.availableUpdate;
+
+            if (available) {
+              if (!available.compatibleWithCurrentDsh || !available.latestCompatibleVersion) {
+                throw new HttpApiError(
+                  409,
+                  'INCOMPATIBLE_PLUGIN_UPDATE',
+                  available.incompatibilityReason ??
+                    `Plugin ${item.packageName} has no update compatible with the current DSH version.`,
+                );
+              }
+              if (item.targetVersion !== undefined) {
+                const isAllowedTarget =
+                  item.targetVersion === available.latestCompatibleVersion ||
+                  item.targetVersion === currentVersion;
+                if (!isAllowedTarget) {
+                  throw new HttpApiError(
+                    409,
+                    'INCOMPATIBLE_PLUGIN_UPDATE',
+                    `Version ${item.targetVersion} of ${item.packageName} is not an approved compatible update (allowed: ${available.latestCompatibleVersion}).`,
+                  );
+                }
+                return {
+                  packageName: item.packageName,
+                  targetVersion: item.targetVersion,
+                  source: item.source ?? available.source,
+                };
+              }
               return {
                 packageName: item.packageName,
                 targetVersion: available.latestCompatibleVersion,
                 source: item.source ?? available.source,
               };
             }
-          }
-          return item;
-        });
+
+            // No availableUpdate for this installed plugin: strict allowlist allows only currentVersion
+            // (which tx.updatePlugins safely skips as already up-to-date); NEVER forward targetVersion: undefined.
+            if (item.targetVersion !== undefined) {
+              if (item.targetVersion !== currentVersion) {
+                throw new HttpApiError(
+                  409,
+                  'INCOMPATIBLE_PLUGIN_UPDATE',
+                  `Version ${item.targetVersion} of ${item.packageName} is not an approved compatible update (no compatible update available above ${currentVersion}).`,
+                );
+              }
+              return item;
+            }
+
+            return {
+              packageName: item.packageName,
+              targetVersion: currentVersion,
+              ...(item.source !== undefined ? { source: item.source } : {}),
+            };
+          });
+        }
 
         const input: UpdatePluginsInput = {
-          ...(profile !== undefined ? { profile } : {}),
+          ...(resolvedProfile !== undefined ? { profile: resolvedProfile } : {}),
           plugins: resolvedPlugins,
           ...(createSnapshot !== undefined ? { createSnapshot } : {}),
           ...(autoRollback !== undefined ? { autoRollback } : {}),
@@ -1554,7 +1644,7 @@ export function createHostHttpRoutes(
         };
 
         const result = await tx.updatePlugins(input);
-        state.invalidateReports(result.profile || profile);
+        state.invalidateReports(result.profile || resolvedProfile);
         return jsonOk(200, result);
       }),
     },

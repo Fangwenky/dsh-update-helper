@@ -615,6 +615,9 @@ export function createModelTools(deps: ModelToolsDependencies): readonly DshMode
               targetDshVersion: releaseInfo.version,
               offline: releaseInfo.offlineDegraded,
             });
+            if (releaseInfo.offlineDegraded && latestReport.offlineDegraded === undefined) {
+              latestReport = { ...latestReport, offlineDegraded: true };
+            }
             state.recordReport(latestReport);
           } catch {
             latestReport = null;
@@ -1263,11 +1266,6 @@ export function createModelTools(deps: ModelToolsDependencies): readonly DshMode
           description:
             'Skip pinned plugins during update (defaults to true when all: true, false when explicit plugins are specified).',
         },
-        approved: {
-          type: 'boolean',
-          description:
-            'Explicit user confirmation flag for executing the previewed plugin updates.',
-        },
       },
       additionalProperties: false,
     },
@@ -1280,7 +1278,6 @@ export function createModelTools(deps: ModelToolsDependencies): readonly DshMode
         const createSnapshot = parseOptionalBoolean(input.createSnapshot, 'createSnapshot') ?? true;
         const autoRollback = parseOptionalBoolean(input.autoRollback, 'autoRollback') ?? true;
         const respectPinned = parseOptionalBoolean(input.respectPinned, 'respectPinned');
-        const inputApproved = parseOptionalBoolean(input.approved, 'approved');
 
         const requestedPlugins: string[] = [];
         if (input.plugins !== undefined) {
@@ -1332,9 +1329,21 @@ export function createModelTools(deps: ModelToolsDependencies): readonly DshMode
 
         const env = await deps.preflight.detectEnvironment(profile ? { profile } : undefined);
         let report = state.getLatestReport(env.activeProfile);
-        if (!report) {
-          report = await deps.preflight.runPreflight({ profile: env.activeProfile });
+        if (!report || report.offlineDegraded === true) {
+          report = await deps.preflight.runPreflight({
+            profile: env.activeProfile,
+            offline: false,
+          });
           state.recordReport(report);
+        }
+        if (report.offlineDegraded === true) {
+          return {
+            executed: false,
+            code: 'COMPATIBILITY_CHECK_UNAVAILABLE',
+            profile: env.activeProfile,
+            message:
+              'Unable to verify upstream plugin updates online (offline degraded). Check network connectivity and retry.',
+          };
         }
 
         const effectiveRespectPinned = respectPinned ?? all;
@@ -1504,25 +1513,16 @@ export function createModelTools(deps: ModelToolsDependencies): readonly DshMode
           skipped: skippedPlugins,
         };
 
-        const hasHostApprovalMechanism =
-          context?.approved !== undefined ||
-          typeof context?.requestApproval === 'function' ||
-          typeof context?.confirm === 'function' ||
-          typeof context?.askApproval === 'function' ||
-          typeof deps.approvalHook === 'function';
-
-        const approved = hasHostApprovalMechanism
-          ? await checkExplicitApproval(
-              context,
-              deps.approvalHook,
-              {
-                toolName: MODEL_TOOL_NAMES.UPDATE_PLUGINS,
-                summary: `Update ${plannedUpdates.length} plugin(s) in profile ${env.activeProfile}: ${plannedUpdates.map((u) => `${u.packageName} (${u.fromVersion} -> ${u.toVersion})`).join(', ')}`,
-                details: preview,
-              },
-              deps.logger,
-            )
-          : inputApproved === true;
+        const approved = await checkExplicitApproval(
+          context,
+          deps.approvalHook,
+          {
+            toolName: MODEL_TOOL_NAMES.UPDATE_PLUGINS,
+            summary: `Update ${plannedUpdates.length} plugin(s) in profile ${env.activeProfile}: ${plannedUpdates.map((u) => `${u.packageName} (${u.fromVersion} -> ${u.toVersion})`).join(', ')}`,
+            details: preview,
+          },
+          deps.logger,
+        );
 
         if (!approved) {
           return {

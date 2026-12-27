@@ -145,7 +145,7 @@ dsh-update-helper doctor
 | `update_helper_snapshot` | Creates a manual `<100 KB` zero-secret control-plane snapshot. Strictly requires explicit host approval (`context.approved === true` or host approval hook). |
 | `update_helper_apply_plan` | Executes a previously generated Dry-Run `UpgradePlan`. **Refuses execution if `planId` is missing/invalid or explicit user approval is absent.** |
 | `update_helper_rollback` | Computes and displays a structured version + plugin diff against a target snapshot before requesting explicit user approval. **Hard-blocks `restoreHostBinary: true` on Electron Desktop.** |
-| `update_helper_update_plugins` | Safely updates specific plugins (`plugins: string[]`) or batch-updates all compatible unpinned plugins (`all: true`) independently without touching DSH host binaries. Fail-closed: returns a structured confirmation preview (`fromVersion → toVersion`, skipped items, snapshot protection notice) until explicitly approved, verifies current-DSH compatibility, and auto-rolls back on failure. |
+| `update_helper_update_plugins` | Safely updates specific plugins (`plugins: string[]`) or batch-updates all compatible unpinned plugins (`all: true`) independently without touching DSH host binaries. Fail-closed: returns a structured confirmation preview (`fromVersion → toVersion`, skipped items, snapshot protection notice) until explicitly approved via host context (`context.approved === true`) or host approval hook, verifies current-DSH compatibility online, and auto-rolls back on failure. |
 
 ---
 
