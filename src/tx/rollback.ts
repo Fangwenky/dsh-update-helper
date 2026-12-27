@@ -53,7 +53,9 @@ export type TransactionServiceErrorCode =
   | 'HOST_BLOCKERS_NOT_ACKNOWLEDGED'
   | 'DESKTOP_HOST_BINARY_FORBIDDEN'
   | 'NON_SELF_UPGRADABLE_HOST'
-  | 'PREFERENCES_CORRUPT';
+  | 'PREFERENCES_CORRUPT'
+  | 'INVALID_PLUGIN_UPDATE_REQUEST'
+  | 'INCOMPATIBLE_PLUGIN_UPDATE';
 
 export class TransactionServiceError extends Error {
   readonly code: TransactionServiceErrorCode;
