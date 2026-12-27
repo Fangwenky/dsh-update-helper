@@ -25,6 +25,7 @@ import type {
   PluginFiberState,
   PluginRiskLevel,
   PluginSourceKind,
+  PluginUpdateInfo,
   PreflightCounts,
   PreflightReport,
   QuarantineRecord,
@@ -845,7 +846,7 @@ export class PreflightEngine implements PreflightService {
       }
     }
 
-    // Parallel co-upgrade lookup (bounded concurrency <= 6 inside RegistryClient)
+    // Parallel co-upgrade lookup + standalone daily plugin update lookup (bounded concurrency <= 6 inside RegistryClient)
     const candidateQueries: PluginCandidateQuery[] = intermediate
       .filter(
         (item) =>
@@ -861,19 +862,39 @@ export class PreflightEngine implements PreflightService {
         githubSpec: item.plugin.githubSpec,
       }));
 
-    const coUpgradeMap = await this.registryClient.findCoUpgradeCandidates(
-      candidateQueries,
-      targetDshVersion,
-      {
+    const dailyUpdateQueries: PluginCandidateQuery[] = intermediate
+      .filter(
+        (item) =>
+          item.plugin.source === 'npm' ||
+          item.plugin.source === 'official-optional' ||
+          item.plugin.source === 'github',
+      )
+      .map((item) => ({
+        packageName: item.plugin.packageName,
+        currentVersion: item.plugin.currentVersion,
+        source: item.plugin.source,
+        githubSpec: item.plugin.githubSpec,
+      }));
+
+    const hasValidCurrentDsh = semver.valid(env.dshVersion) !== null && env.dshVersion !== '0.0.0';
+    const [coUpgradeMap, availableUpdateMap] = await Promise.all([
+      this.registryClient.findCoUpgradeCandidates(candidateQueries, targetDshVersion, {
         offline: options.offline,
         forceRefresh: options.forceRefresh,
-      },
-    );
+      }),
+      hasValidCurrentDsh
+        ? this.registryClient.findCurrentDshPluginUpdates(dailyUpdateQueries, env.dshVersion, {
+            offline: options.offline,
+            forceRefresh: options.forceRefresh,
+          })
+        : Promise.resolve(new Map<string, PluginUpdateInfo>()),
+    ]);
 
     // 4-Level Risk Verdict Resolution
     const assessments: PluginCompatibilityAssessment[] = intermediate.map((item) => {
       const { plugin, isSelfPackage, semverResult, scanResult, hasHighStaticHit } = item;
       const coUpgradeCandidate = coUpgradeMap.get(plugin.packageName);
+      const availableUpdate = availableUpdateMap.get(plugin.packageName);
       const reasons: string[] = [...semverResult.reasons];
       if (isSelfPackage && semverResult.status === 'compatible') {
         reasons.push('Built-in cross-version compatibility layer for DSH 0.2.x/0.3.x/0.4.x.');
@@ -945,6 +966,7 @@ export class PreflightEngine implements PreflightService {
         ),
         declaredDshRange: semverResult.declaredDshRange,
         coUpgradeCandidate,
+        ...(availableUpdate ? { availableUpdate } : {}),
         staticHits: scanResult.hits,
         warnings: scanResult.warnings,
         communityMeta: toPluginCommunityMeta(communityEntry),

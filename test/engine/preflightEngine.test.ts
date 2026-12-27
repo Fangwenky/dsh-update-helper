@@ -948,4 +948,130 @@ describe('PreflightEngine (PreflightService)', () => {
       legacyReport.plugins.find((p) => p.packageName === 'legacy-bundle-plugin')?.enabled,
     ).toBe(true);
   });
+
+  it('populates availableUpdate for standalone daily plugin updates even when DSH is already up-to-date while keeping 4-tier risk untouched', async () => {
+    const tmp = createTempDir('dsh-preflight-daily-updates-');
+    const dshHome = path.join(tmp, 'dsh-home');
+    const profileDir = path.join(dshHome, 'profiles', 'desktop');
+    const makeJsonResponse = (body: unknown, status = 200) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      json: async () => body,
+      text: async () => JSON.stringify(body),
+    });
+
+    writeFile(
+      profileDir,
+      'package.json',
+      JSON.stringify({
+        name: 'dsh-profile-desktop',
+        dependencies: {
+          'daily-compat-plugin': '^1.0.0',
+          'daily-future-plugin': '^1.0.0',
+          'daily-local-plugin': 'file:../local-dev',
+        },
+      }),
+    );
+    writeFile(
+      profileDir,
+      'node_modules/daily-compat-plugin/package.json',
+      JSON.stringify({
+        name: 'daily-compat-plugin',
+        version: '1.0.0',
+        engines: { dsh: '>=0.3.0 <0.5.0' },
+      }),
+    );
+    writeFile(
+      profileDir,
+      'node_modules/daily-future-plugin/package.json',
+      JSON.stringify({
+        name: 'daily-future-plugin',
+        version: '1.0.0',
+        engines: { dsh: '>=0.3.0 <0.5.0' },
+      }),
+    );
+    writeFile(
+      profileDir,
+      'node_modules/daily-local-plugin/package.json',
+      JSON.stringify({
+        name: 'daily-local-plugin',
+        version: '1.0.0',
+      }),
+    );
+
+    const registryClient = new RegistryClient({
+      fetchImpl: async (url) => {
+        const href = String(url);
+        if (href.includes('@deepseek-ai%2Fdsh')) {
+          return makeJsonResponse({
+            'dist-tags': { latest: '0.3.2' },
+            versions: { '0.3.2': { version: '0.3.2', engines: { node: '>=20.11.0' } } },
+            time: { '0.3.2': '2026-06-01T00:00:00.000Z' },
+          });
+        }
+        if (href.endsWith('/daily-compat-plugin')) {
+          return makeJsonResponse({
+            time: { '1.2.0': '2026-06-10T00:00:00.000Z' },
+            versions: {
+              '1.0.0': { version: '1.0.0', engines: { dsh: '>=0.3.0 <0.5.0' } },
+              '1.2.0': { version: '1.2.0', engines: { dsh: '>=0.3.0 <0.5.0' } },
+            },
+          });
+        }
+        if (href.endsWith('/daily-future-plugin')) {
+          return makeJsonResponse({
+            time: { '2.0.0': '2026-06-12T00:00:00.000Z' },
+            versions: {
+              '1.0.0': { version: '1.0.0', engines: { dsh: '>=0.3.0 <0.5.0' } },
+              '2.0.0': { version: '2.0.0', engines: { dsh: '>=0.5.0' } },
+            },
+          });
+        }
+        return makeJsonResponse({}, 404);
+      },
+    });
+
+    const engine = createPreflightEngine({
+      dshHomeDir: dshHome,
+      registryClient,
+      communityCatalog: new CommunityCatalogClient({
+        fetchImpl: async () => makeJsonResponse({}, 404),
+      }),
+      hostDetectorDeps: {
+        platform: 'darwin',
+        arch: 'arm64',
+        versions: { node: '22.15.0' },
+        hostDshVersion: '0.3.2',
+        installDir: '/Applications/DeepSeek Harness.app',
+        env: { DSH_HOME: dshHome },
+      },
+    });
+
+    const summary = await engine.getStatus({ profile: 'desktop' });
+    expect(summary.target.isUpToDate).toBe(true);
+    expect(summary.report.targetDshVersion).toBe('0.3.2');
+
+    const compat = summary.report.plugins.find((p) => p.packageName === 'daily-compat-plugin');
+    expect(compat?.risk).toBe('compatible');
+    expect(compat?.coUpgradeCandidate).toBeUndefined();
+    expect(compat?.availableUpdate).toMatchObject({
+      latestCompatibleVersion: '1.2.0',
+      latestVersion: '1.2.0',
+      source: 'npm',
+      compatibleWithCurrentDsh: true,
+    });
+
+    const future = summary.report.plugins.find((p) => p.packageName === 'daily-future-plugin');
+    expect(future?.risk).toBe('compatible');
+    expect(future?.coUpgradeCandidate).toBeUndefined();
+    expect(future?.availableUpdate).toMatchObject({
+      latestVersion: '2.0.0',
+      source: 'npm',
+      compatibleWithCurrentDsh: false,
+    });
+    expect(future?.availableUpdate?.latestCompatibleVersion).toBeUndefined();
+
+    const local = summary.report.plugins.find((p) => p.packageName === 'daily-local-plugin');
+    expect(local?.availableUpdate).toBeUndefined();
+  });
 });

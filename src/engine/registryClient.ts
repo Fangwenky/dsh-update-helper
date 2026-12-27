@@ -3,6 +3,7 @@ import type {
   DshReleaseChannel,
   PluginCoUpgradeCandidate,
   PluginSourceKind,
+  PluginUpdateInfo,
   ReleaseInfo,
 } from '../core/types.js';
 import {
@@ -13,7 +14,11 @@ import {
   validateNpmPackageName,
   validateSemverVersion,
 } from '../core/validators.js';
-import { type PluginPackageManifestLike, evaluatePluginCompatibility } from './semverCompat.js';
+import {
+  type PluginPackageManifestLike,
+  type SemverCompatibilityResult,
+  evaluatePluginCompatibility,
+} from './semverCompat.js';
 
 export const DEFAULT_NPM_REGISTRY_URL = 'https://registry.npmjs.org';
 export const DEFAULT_GITHUB_API_BASE_URL = 'https://api.github.com';
@@ -555,6 +560,17 @@ async function runWithBoundedConcurrency<T, R>(
   return results;
 }
 
+function formatIncompatibilityReason(
+  version: string,
+  compat: SemverCompatibilityResult,
+  currentDshVersion: string,
+): string {
+  if (compat.declaredDshRange) {
+    return `v${version} requires DSH ${compat.declaredDshRange} (current DSH: ${currentDshVersion}).`;
+  }
+  return compat.reasons[0] ?? `v${version} is incompatible with current DSH ${currentDshVersion}.`;
+}
+
 function parseGitHubOwnerRepoRef(
   spec: string,
 ): { readonly owner: string; readonly repo: string; readonly ref?: string } | null {
@@ -590,6 +606,7 @@ export class RegistryClient {
   private readonly cacheTtlMs: number;
   private readonly now: () => number;
   private readonly packumentCache = new Map<string, CacheEntry<NpmPackument>>();
+  private readonly inFlightPackuments = new Map<string, Promise<NpmPackument | null>>();
 
   constructor(options: RegistryClientOptions = {}) {
     this.registryBaseUrl = normalizeBaseUrl(options.registryUrl ?? DEFAULT_NPM_REGISTRY_URL);
@@ -652,24 +669,129 @@ export class RegistryClient {
       }
     }
 
-    const encoded = encodeNpmPackageNameForUrl(safeName);
-    const targetUrl = new URL(encoded, this.registryBaseUrl).toString();
-    const raw = await safeFetchBoundedJson({
-      fetchImpl: this.fetchImpl,
-      url: targetUrl,
-      maxBytes: MAX_NPM_PACKUMENT_BYTES,
-      timeoutMs: this.timeoutMs,
-      allowedHosts: this.registryAllowedHosts,
-      maxRedirects: MAX_REDIRECT_HOPS,
-      signal,
-    });
-    if (!isPlainRecord(raw)) {
+    const inFlight = !signal ? this.inFlightPackuments.get(safeName) : undefined;
+    if (inFlight) {
+      return inFlight;
+    }
+
+    const fetchPromise = (async (): Promise<NpmPackument | null> => {
+      const encoded = encodeNpmPackageNameForUrl(safeName);
+      const targetUrl = new URL(encoded, this.registryBaseUrl).toString();
+      const raw = await safeFetchBoundedJson({
+        fetchImpl: this.fetchImpl,
+        url: targetUrl,
+        maxBytes: MAX_NPM_PACKUMENT_BYTES,
+        timeoutMs: this.timeoutMs,
+        allowedHosts: this.registryAllowedHosts,
+        maxRedirects: MAX_REDIRECT_HOPS,
+        signal,
+      });
+      if (!isPlainRecord(raw)) {
+        return null;
+      }
+
+      const packument = raw as NpmPackument;
+      this.setCacheEntry(safeName, packument, this.now() + this.cacheTtlMs);
+      return packument;
+    })();
+
+    if (!signal) {
+      this.inFlightPackuments.set(safeName, fetchPromise);
+    }
+    try {
+      return await fetchPromise;
+    } finally {
+      if (!signal && this.inFlightPackuments.get(safeName) === fetchPromise) {
+        this.inFlightPackuments.delete(safeName);
+      }
+    }
+  }
+
+  private async fetchLatestGitHubReleaseManifest(
+    githubSpec: string,
+    signal?: AbortSignal,
+  ): Promise<{
+    readonly candidateVersion: string;
+    readonly manifest: PluginPackageManifestLike;
+    readonly publishedAt?: string;
+    readonly changelogSummary?: string;
+  } | null> {
+    const parsed = parseGitHubOwnerRepoRef(githubSpec);
+    if (!parsed) {
       return null;
     }
 
-    const packument = raw as NpmPackument;
-    this.setCacheEntry(safeName, packument, currentMs + this.cacheTtlMs);
-    return packument;
+    const releaseUrl = new URL(
+      `repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/releases/latest`,
+      this.githubApiBaseUrl,
+    ).toString();
+    const releaseRaw = await safeFetchBoundedJson({
+      fetchImpl: this.fetchImpl,
+      url: releaseUrl,
+      maxBytes: MAX_SMALL_JSON_BYTES,
+      timeoutMs: this.timeoutMs,
+      allowedHosts: this.githubAllowedHosts,
+      maxRedirects: MAX_REDIRECT_HOPS,
+      signal,
+    });
+
+    let refToCheck: string | null = parsed.ref ? validateGitHubRef(parsed.ref) : 'main';
+    let publishedAt: string | undefined;
+    let changelogSummary: string | undefined;
+
+    if (isPlainRecord(releaseRaw)) {
+      if (typeof releaseRaw.tag_name === 'string') {
+        const validatedTag = validateGitHubRef(releaseRaw.tag_name);
+        if (!validatedTag) {
+          return null;
+        }
+        refToCheck = validatedTag;
+      }
+      if (
+        typeof releaseRaw.published_at === 'string' &&
+        Number.isFinite(Date.parse(releaseRaw.published_at))
+      ) {
+        publishedAt = releaseRaw.published_at;
+      }
+      changelogSummary = sanitizeDisplayText(releaseRaw.name, 140);
+    }
+
+    if (!refToCheck) {
+      return null;
+    }
+
+    const encodedRefPath = encodeGitHubRefPath(refToCheck);
+    const pkgUrl = new URL(
+      `${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/${encodedRefPath}/package.json`,
+      this.githubRawBaseUrl,
+    ).toString();
+    const pkgRaw = await safeFetchBoundedJson({
+      fetchImpl: this.fetchImpl,
+      url: pkgUrl,
+      maxBytes: MAX_SMALL_JSON_BYTES,
+      timeoutMs: this.timeoutMs,
+      allowedHosts: this.githubAllowedHosts,
+      maxRedirects: MAX_REDIRECT_HOPS,
+      signal,
+    });
+    if (!isPlainRecord(pkgRaw)) {
+      return null;
+    }
+
+    const manifest = pkgRaw as PluginPackageManifestLike;
+    const strippedRef = refToCheck.startsWith('v') ? refToCheck.slice(1) : refToCheck;
+    const candidateVersion =
+      normalizeStrictSemver(manifest.version) ?? normalizeStrictSemver(strippedRef);
+    if (!candidateVersion) {
+      return null;
+    }
+
+    return {
+      candidateVersion,
+      manifest,
+      publishedAt,
+      changelogSummary,
+    };
   }
 
   /**
@@ -876,92 +998,233 @@ export class RegistryClient {
     signal?: AbortSignal,
   ): Promise<PluginCoUpgradeCandidate | null> {
     const safeTarget = validateSemverVersion(targetDshVersion);
-    const parsed = parseGitHubOwnerRepoRef(githubSpec);
-    if (!parsed) {
+    const fetched = await this.fetchLatestGitHubReleaseManifest(githubSpec, signal);
+    if (!fetched) {
       return null;
     }
 
-    const releaseUrl = new URL(
-      `repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/releases/latest`,
-      this.githubApiBaseUrl,
-    ).toString();
-    const releaseRaw = await safeFetchBoundedJson({
-      fetchImpl: this.fetchImpl,
-      url: releaseUrl,
-      maxBytes: MAX_SMALL_JSON_BYTES,
-      timeoutMs: this.timeoutMs,
-      allowedHosts: this.githubAllowedHosts,
-      maxRedirects: MAX_REDIRECT_HOPS,
-      signal,
-    });
-
-    let refToCheck: string | null = parsed.ref ? validateGitHubRef(parsed.ref) : 'main';
-    let publishedAt: string | undefined;
-    let changelogSummary: string | undefined;
-
-    if (isPlainRecord(releaseRaw)) {
-      if (typeof releaseRaw.tag_name === 'string') {
-        const validatedTag = validateGitHubRef(releaseRaw.tag_name);
-        if (!validatedTag) {
-          return null;
-        }
-        refToCheck = validatedTag;
-      }
-      if (
-        typeof releaseRaw.published_at === 'string' &&
-        Number.isFinite(Date.parse(releaseRaw.published_at))
-      ) {
-        publishedAt = releaseRaw.published_at;
-      }
-      changelogSummary = sanitizeDisplayText(releaseRaw.name, 140);
-    }
-
-    if (!refToCheck) {
-      return null;
-    }
-
-    const encodedRefPath = encodeGitHubRefPath(refToCheck);
-    const pkgUrl = new URL(
-      `${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/${encodedRefPath}/package.json`,
-      this.githubRawBaseUrl,
-    ).toString();
-    const pkgRaw = await safeFetchBoundedJson({
-      fetchImpl: this.fetchImpl,
-      url: pkgUrl,
-      maxBytes: MAX_SMALL_JSON_BYTES,
-      timeoutMs: this.timeoutMs,
-      allowedHosts: this.githubAllowedHosts,
-      maxRedirects: MAX_REDIRECT_HOPS,
-      signal,
-    });
-    if (!isPlainRecord(pkgRaw)) {
-      return null;
-    }
-
-    const manifest = pkgRaw as PluginPackageManifestLike;
-    const strippedRef = refToCheck.startsWith('v') ? refToCheck.slice(1) : refToCheck;
-    const candidateVersion =
-      normalizeStrictSemver(manifest.version) ?? normalizeStrictSemver(strippedRef);
-    if (!candidateVersion) {
-      return null;
-    }
     const currentValid = normalizeVersionForComparison(currentVersion);
-    if (currentValid && semver.lte(candidateVersion, currentValid)) {
+    if (currentValid && semver.lte(fetched.candidateVersion, currentValid)) {
       return null;
     }
 
-    const compat = evaluatePluginCompatibility(manifest, safeTarget);
-    if (compat.status !== 'compatible' || manifestShadowsCorePackages(manifest)) {
+    const compat = evaluatePluginCompatibility(fetched.manifest, safeTarget);
+    if (compat.status !== 'compatible' || manifestShadowsCorePackages(fetched.manifest)) {
       return null;
     }
 
     return {
-      version: candidateVersion,
+      version: fetched.candidateVersion,
       source: 'github',
-      publishedAt,
-      changelogSummary,
-      requiresBuildScript: manifestRequiresBuildScript(manifest),
+      publishedAt: fetched.publishedAt,
+      changelogSummary: fetched.changelogSummary,
+      requiresBuildScript: manifestRequiresBuildScript(fetched.manifest),
     };
+  }
+
+  private async findNpmCurrentDshUpdate(
+    packageName: string,
+    currentVersion: string,
+    currentDshVersion: string,
+    forceRefresh = false,
+    signal?: AbortSignal,
+  ): Promise<PluginUpdateInfo | null> {
+    const safeCurrentDsh = validateSemverVersion(currentDshVersion);
+    if (safeCurrentDsh === '0.0.0') {
+      return null;
+    }
+    const safeName = validateNpmPackageName(packageName);
+
+    const packument = await this.fetchPackument(safeName, forceRefresh, signal);
+    if (!packument || !isPlainRecord(packument.versions)) {
+      return null;
+    }
+
+    const currentValid = normalizeVersionForComparison(currentVersion);
+    const safeNewer: Array<readonly [string, NpmPackumentVersion]> = [];
+    for (const [verKey, meta] of Object.entries(packument.versions)) {
+      if (isForbiddenRecordKey(verKey)) {
+        continue;
+      }
+      const safeVer = normalizeStrictSemver(verKey);
+      if (!safeVer || !isPlainRecord(meta)) {
+        continue;
+      }
+      if (currentValid && !semver.gt(safeVer, currentValid)) {
+        continue;
+      }
+      const manifest = meta as NpmPackumentVersion;
+      if (manifestShadowsCorePackages(manifest)) {
+        continue;
+      }
+      safeNewer.push([safeVer, manifest]);
+    }
+
+    if (safeNewer.length === 0) {
+      return null;
+    }
+    safeNewer.sort((a, b) => semver.rcompare(a[0], b[0]));
+
+    const currentIsPrerelease = currentValid !== null && semver.prerelease(currentValid) !== null;
+    const stableCandidates = safeNewer.filter(([ver]) => semver.prerelease(ver) === null);
+    const pool = !currentIsPrerelease && stableCandidates.length > 0 ? stableCandidates : safeNewer;
+
+    const latestEntry = pool[0];
+    if (!latestEntry) {
+      return null;
+    }
+    const [latestVersion, latestManifest] = latestEntry;
+    const latestCompat = evaluatePluginCompatibility(latestManifest, safeCurrentDsh);
+
+    let latestCompatibleEntry: readonly [string, NpmPackumentVersion] | undefined;
+    for (const entry of pool) {
+      const compat = evaluatePluginCompatibility(entry[1], safeCurrentDsh);
+      if (compat.status !== 'incompatible') {
+        latestCompatibleEntry = entry;
+        break;
+      }
+    }
+
+    const latestCompatibleVersion = latestCompatibleEntry?.[0];
+    const selectedVersion = latestCompatibleVersion ?? latestVersion;
+    const selectedManifest = latestCompatibleEntry?.[1] ?? latestManifest;
+
+    let publishedAt: string | undefined;
+    if (isPlainRecord(packument.time) && Object.hasOwn(packument.time, selectedVersion)) {
+      const rawTime = packument.time[selectedVersion];
+      if (typeof rawTime === 'string' && Number.isFinite(Date.parse(rawTime))) {
+        publishedAt = rawTime;
+      }
+    }
+
+    const compatibleWithCurrentDsh = Boolean(latestCompatibleVersion);
+    const incompatibilityReason =
+      !compatibleWithCurrentDsh || latestVersion !== latestCompatibleVersion
+        ? formatIncompatibilityReason(latestVersion, latestCompat, safeCurrentDsh)
+        : undefined;
+
+    return {
+      ...(latestCompatibleVersion !== undefined ? { latestCompatibleVersion } : {}),
+      latestVersion,
+      source: 'npm',
+      compatibleWithCurrentDsh,
+      ...(incompatibilityReason !== undefined ? { incompatibilityReason } : {}),
+      ...(publishedAt !== undefined ? { publishedAt } : {}),
+      requiresBuildScript: manifestRequiresBuildScript(selectedManifest),
+    };
+  }
+
+  private async findGitHubCurrentDshUpdate(
+    githubSpec: string,
+    currentVersion: string,
+    currentDshVersion: string,
+    signal?: AbortSignal,
+  ): Promise<PluginUpdateInfo | null> {
+    const safeCurrentDsh = validateSemverVersion(currentDshVersion);
+    if (safeCurrentDsh === '0.0.0') {
+      return null;
+    }
+
+    const fetched = await this.fetchLatestGitHubReleaseManifest(githubSpec, signal);
+    if (!fetched) {
+      return null;
+    }
+
+    const currentValid = normalizeVersionForComparison(currentVersion);
+    if (currentValid && !semver.gt(fetched.candidateVersion, currentValid)) {
+      return null;
+    }
+    if (manifestShadowsCorePackages(fetched.manifest)) {
+      return null;
+    }
+
+    const compat = evaluatePluginCompatibility(fetched.manifest, safeCurrentDsh);
+    const compatibleWithCurrentDsh = compat.status !== 'incompatible';
+
+    return {
+      ...(compatibleWithCurrentDsh ? { latestCompatibleVersion: fetched.candidateVersion } : {}),
+      latestVersion: fetched.candidateVersion,
+      source: 'github',
+      compatibleWithCurrentDsh,
+      ...(!compatibleWithCurrentDsh
+        ? {
+            incompatibilityReason: formatIncompatibilityReason(
+              fetched.candidateVersion,
+              compat,
+              safeCurrentDsh,
+            ),
+          }
+        : {}),
+      ...(fetched.publishedAt !== undefined ? { publishedAt: fetched.publishedAt } : {}),
+      ...(fetched.changelogSummary !== undefined
+        ? { changelogSummary: fetched.changelogSummary }
+        : {}),
+      requiresBuildScript: manifestRequiresBuildScript(fetched.manifest),
+    };
+  }
+
+  /**
+   * Concurrently checks standalone daily plugin updates compatible with `currentDshVersion`
+   * across npm, official-optional, and GitHub plugins (automatically ignoring local-link,
+   * tarball, and home-readonly plugins). Gracefully degrades offline without throwing.
+   */
+  async findCurrentDshPluginUpdates(
+    queries: readonly PluginCandidateQuery[],
+    currentDshVersion: string,
+    options: {
+      readonly offline?: boolean;
+      readonly forceRefresh?: boolean;
+      readonly signal?: AbortSignal;
+    } = {},
+  ): Promise<ReadonlyMap<string, PluginUpdateInfo>> {
+    const result = new Map<string, PluginUpdateInfo>();
+    if (options.offline || queries.length === 0) {
+      return result;
+    }
+
+    const safeCurrentDsh = normalizeStrictSemver(currentDshVersion);
+    if (!safeCurrentDsh || safeCurrentDsh === '0.0.0') {
+      return result;
+    }
+
+    const entries = await runWithBoundedConcurrency(
+      queries,
+      this.maxConcurrency,
+      async (query): Promise<readonly [string, PluginUpdateInfo | null]> => {
+        try {
+          if (query.source === 'github' && query.githubSpec) {
+            const update = await this.findGitHubCurrentDshUpdate(
+              query.githubSpec,
+              query.currentVersion,
+              safeCurrentDsh,
+              options.signal,
+            );
+            return [query.packageName, update];
+          }
+          if (query.source === 'npm' || query.source === 'official-optional') {
+            const update = await this.findNpmCurrentDshUpdate(
+              query.packageName,
+              query.currentVersion,
+              safeCurrentDsh,
+              options.forceRefresh ?? false,
+              options.signal,
+            );
+            return [query.packageName, update];
+          }
+          return [query.packageName, null];
+        } catch {
+          return [query.packageName, null];
+        }
+      },
+    );
+
+    for (const [pkgName, info] of entries) {
+      if (info) {
+        result.set(pkgName, info);
+      }
+    }
+
+    return result;
   }
 
   /**
