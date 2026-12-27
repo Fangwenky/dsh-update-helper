@@ -129,6 +129,17 @@ export interface PluginCoUpgradeCandidate {
   readonly requiresBuildScript?: boolean;
 }
 
+export interface PluginUpdateInfo {
+  readonly latestCompatibleVersion?: string;
+  readonly latestVersion?: string;
+  readonly source: 'npm' | 'github';
+  readonly compatibleWithCurrentDsh: boolean;
+  readonly incompatibilityReason?: string;
+  readonly publishedAt?: string;
+  readonly changelogSummary?: string;
+  readonly requiresBuildScript?: boolean;
+}
+
 export interface PluginWarnings {
   readonly hasNativeAddon: boolean;
   readonly hasDoubleMount: boolean;
@@ -175,6 +186,7 @@ export interface PluginCompatibilityAssessment {
   readonly evidenceBadges: readonly string[];
   readonly declaredDshRange: string | null;
   readonly coUpgradeCandidate?: PluginCoUpgradeCandidate;
+  readonly availableUpdate?: PluginUpdateInfo;
   readonly staticHits: readonly StaticScanHit[];
   readonly warnings: PluginWarnings;
   readonly communityMeta?: PluginCommunityMeta;
@@ -365,6 +377,35 @@ export interface RollbackResult {
   readonly restoredPlugins: readonly string[];
   readonly hostDowngraded: boolean;
   readonly warnings: readonly string[];
+  readonly error?: string;
+}
+
+export interface UpdatedPluginOutcome {
+  readonly packageName: string;
+  readonly fromVersion: string;
+  readonly toVersion: string;
+  readonly source: 'npm' | 'github';
+}
+
+export interface SkippedPluginOutcome {
+  readonly packageName: string;
+  readonly reason: string;
+}
+
+export interface FailedPluginOutcome {
+  readonly packageName: string;
+  readonly error: string;
+}
+
+export interface UpdatePluginsResult {
+  readonly success: boolean;
+  readonly profile: string;
+  readonly snapshotId?: string;
+  readonly updated: readonly UpdatedPluginOutcome[];
+  readonly skipped: readonly SkippedPluginOutcome[];
+  readonly failed: readonly FailedPluginOutcome[];
+  readonly rolledBack: boolean;
+  readonly restartRecommended: boolean;
   readonly error?: string;
 }
 

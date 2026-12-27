@@ -12,6 +12,7 @@ import type {
   RollbackResult,
   SnapshotManifest,
   SnapshotTrigger,
+  UpdatePluginsResult,
   UpgradeExecutionState,
   UpgradePlan,
   UpgradePlanPluginAction,
@@ -30,6 +31,7 @@ export const API_ROUTES = {
   PREFLIGHT: `${API_BASE_PATH}/preflight`,
   PLUGIN_TOGGLE: `${API_BASE_PATH}/plugins/toggle`,
   PLUGIN_PIN: `${API_BASE_PATH}/plugins/pin`,
+  PLUGIN_UPDATE: `${API_BASE_PATH}/plugins/update`,
   QUARANTINE_RESTORE: `${API_BASE_PATH}/plugins/quarantine-restore`,
   SNAPSHOTS: `${API_BASE_PATH}/snapshots`,
   ROLLBACK: `${API_BASE_PATH}/rollback`,
@@ -45,6 +47,7 @@ export const MODEL_TOOL_NAMES = {
   SNAPSHOT: 'update_helper_snapshot',
   APPLY_PLAN: 'update_helper_apply_plan',
   ROLLBACK: 'update_helper_rollback',
+  UPDATE_PLUGINS: 'update_helper_update_plugins',
 } as const;
 
 export const DSH_SLOT_IDS = {
@@ -152,6 +155,24 @@ export interface SetPluginPinnedInput {
   readonly pinned: boolean;
 }
 
+export interface PluginUpdateItemDto {
+  readonly packageName: string;
+  readonly targetVersion?: string;
+  readonly source?: 'npm' | 'github';
+}
+
+export interface UpdatePluginsRequestDto {
+  readonly profile?: string;
+  readonly plugins: readonly PluginUpdateItemDto[];
+  readonly createSnapshot?: boolean;
+  readonly autoRollback?: boolean;
+  readonly respectPinned?: boolean;
+}
+
+export interface UpdatePluginsInput extends UpdatePluginsRequestDto {
+  readonly approvedByUser?: boolean;
+}
+
 export interface TransactionService {
   createSnapshot(options?: CreateSnapshotOptions): Promise<SnapshotManifest>;
   listSnapshots(options?: { readonly profile?: string }): Promise<readonly SnapshotManifest[]>;
@@ -171,6 +192,7 @@ export interface TransactionService {
     readonly packageName: string;
     readonly pinned: boolean;
   }>;
+  updatePlugins?(input: UpdatePluginsInput): Promise<UpdatePluginsResult>;
   getPreferences(): Promise<UserPreferences>;
   enterSafeMode(options?: { readonly profile?: string }): Promise<{
     readonly snapshot: SnapshotManifest;
