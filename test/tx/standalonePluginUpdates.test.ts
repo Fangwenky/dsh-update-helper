@@ -143,9 +143,24 @@ describe('TransactionService.updatePlugins standalone safe plugin updater', () =
       },
     );
 
+    const controlFiles = resolveProfileControlFiles(dshHomeDir, 'desktop');
     const executedCommands: Array<{ bin: string; args: readonly string[] }> = [];
     const commandRunner: CommandRunner = vi.fn(async (bin, args) => {
       executedCommands.push({ bin, args });
+      if (args.includes('plugin-npm@1.3.0')) {
+        fs.writeFileSync(
+          path.join(controlFiles.nodeModulesDir, 'plugin-npm', 'package.json'),
+          JSON.stringify({ name: 'plugin-npm', version: '1.3.0' }, null, 2),
+          'utf8',
+        );
+      }
+      if (args.includes('github:alice/plugin-gh#v1.4.0')) {
+        fs.writeFileSync(
+          path.join(controlFiles.nodeModulesDir, 'plugin-gh', 'package.json'),
+          JSON.stringify({ name: 'plugin-gh', version: '1.4.0' }, null, 2),
+          'utf8',
+        );
+      }
       return { stdout: 'ok', stderr: '', exitCode: 0 };
     });
 
@@ -321,5 +336,116 @@ describe('TransactionService.updatePlugins standalone safe plugin updater', () =
     expect(fs.readFileSync(controlFiles.packageJson, 'utf8')).toBe(originalPkgJson);
     const lockInspection = await inspectLockfile(dshHomeDir);
     expect(lockInspection.exists).toBe(false);
+  });
+
+  it('[P2-1 & P2-2] reads actual on-disk installed version first (falling back to requestedTargetVersion only if unreadable) and supports codeload.github.com URLs', async () => {
+    const dshHomeDir = createTempHome();
+    seedProfile(
+      dshHomeDir,
+      'desktop',
+      {
+        'plugin-disk-actual': '^1.0.0',
+        'plugin-unreadable-after': '^1.0.0',
+        'plugin-codeload-v':
+          'https://codeload.github.com/alice/plugin-codeload-v/tar.gz/refs/tags/v1.0.0',
+        'plugin-codeload-nov': 'https://codeload.github.com/alice/plugin-codeload-nov/tar.gz/1.0.0',
+      },
+      {
+        'plugin-disk-actual': '1.0.0',
+        'plugin-unreadable-after': '1.0.0',
+        'plugin-codeload-v': '1.0.0',
+        'plugin-codeload-nov': '1.0.0',
+      },
+    );
+
+    const controlFiles = resolveProfileControlFiles(dshHomeDir, 'desktop');
+    const executedCommands: Array<{ bin: string; args: readonly string[] }> = [];
+    const commandRunner: CommandRunner = vi.fn(async (bin, args) => {
+      executedCommands.push({ bin, args });
+      if (args.includes('plugin-disk-actual@1.3.0')) {
+        // Simulate actual on-disk version differing from requestedTargetVersion
+        fs.writeFileSync(
+          path.join(controlFiles.nodeModulesDir, 'plugin-disk-actual', 'package.json'),
+          JSON.stringify({ name: 'plugin-disk-actual', version: '1.3.2' }, null, 2),
+          'utf8',
+        );
+      }
+      if (args.includes('plugin-unreadable-after@1.5.0')) {
+        // Remove package.json so disk read fails and falls back to requestedTargetVersion
+        fs.rmSync(
+          path.join(controlFiles.nodeModulesDir, 'plugin-unreadable-after', 'package.json'),
+        );
+      }
+      if (args.includes('github:alice/plugin-codeload-v#v1.4.0')) {
+        fs.writeFileSync(
+          path.join(controlFiles.nodeModulesDir, 'plugin-codeload-v', 'package.json'),
+          JSON.stringify({ name: 'plugin-codeload-v', version: '1.4.0' }, null, 2),
+          'utf8',
+        );
+      }
+      if (args.includes('github:alice/plugin-codeload-nov#1.6.0')) {
+        fs.writeFileSync(
+          path.join(controlFiles.nodeModulesDir, 'plugin-codeload-nov', 'package.json'),
+          JSON.stringify({ name: 'plugin-codeload-nov', version: '1.6.0' }, null, 2),
+          'utf8',
+        );
+      }
+      return { stdout: 'ok', stderr: '', exitCode: 0 };
+    });
+
+    const tx = createTransactionService({
+      dshHomeDir,
+      getEnvironment: () => makeEnv(dshHomeDir),
+      commandRunner,
+      platform: 'linux',
+    });
+
+    const result = await tx.updatePlugins?.({
+      profile: 'desktop',
+      plugins: [
+        { packageName: 'plugin-disk-actual', targetVersion: '1.3.0', source: 'npm' },
+        { packageName: 'plugin-unreadable-after', targetVersion: '1.5.0', source: 'npm' },
+        { packageName: 'plugin-codeload-v', targetVersion: '1.4.0', source: 'github' },
+        { packageName: 'plugin-codeload-nov', targetVersion: '1.6.0', source: 'github' },
+      ],
+      createSnapshot: true,
+      autoRollback: true,
+      approvedByUser: true,
+    });
+
+    expect(result?.success).toBe(true);
+    expect(result?.skipped).toEqual([]);
+    expect(result?.updated).toEqual([
+      {
+        packageName: 'plugin-disk-actual',
+        fromVersion: '1.0.0',
+        toVersion: '1.3.2',
+        source: 'npm',
+      },
+      {
+        packageName: 'plugin-unreadable-after',
+        fromVersion: '1.0.0',
+        toVersion: '1.5.0',
+        source: 'npm',
+      },
+      {
+        packageName: 'plugin-codeload-v',
+        fromVersion: '1.0.0',
+        toVersion: '1.4.0',
+        source: 'github',
+      },
+      {
+        packageName: 'plugin-codeload-nov',
+        fromVersion: '1.0.0',
+        toVersion: '1.6.0',
+        source: 'github',
+      },
+    ]);
+    expect(executedCommands).toEqual([
+      { bin: 'pnpm', args: ['add', 'plugin-disk-actual@1.3.0'] },
+      { bin: 'pnpm', args: ['add', 'plugin-unreadable-after@1.5.0'] },
+      { bin: 'pnpm', args: ['add', 'github:alice/plugin-codeload-v#v1.4.0'] },
+      { bin: 'pnpm', args: ['add', 'github:alice/plugin-codeload-nov#1.6.0'] },
+    ]);
   });
 });

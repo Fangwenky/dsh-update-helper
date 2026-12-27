@@ -235,14 +235,20 @@ function deriveGitHubUpdateSpec(depSpec: string, targetVersion?: string): string
     const candidateUrl = trimmed.toLowerCase().startsWith('git+') ? trimmed.slice(4) : trimmed;
     try {
       const parsed = new URL(candidateUrl);
-      if (parsed.hostname.toLowerCase() === 'github.com') {
+      const host = parsed.hostname.toLowerCase();
+      if (host === 'github.com' || host === 'codeload.github.com') {
         const parts = parsed.pathname
           .replace(/^\/+|\/+$/g, '')
           .replace(/\.git$/i, '')
           .split('/');
         if (parts.length >= 2 && parts[0] && parts[1]) {
           ownerRepo = `${parts[0]}/${parts[1]}`;
-          existingRef = parsed.hash ? parsed.hash.slice(1) : undefined;
+          if (host === 'codeload.github.com') {
+            const trailingRef = parts.length >= 4 ? parts[parts.length - 1] : undefined;
+            existingRef = (parsed.hash ? parsed.hash.slice(1) : undefined) ?? trailingRef;
+          } else {
+            existingRef = parsed.hash ? parsed.hash.slice(1) : undefined;
+          }
         }
       }
     } catch {
@@ -274,6 +280,7 @@ async function readInstalledPluginVersion(
   nodeModulesDir: string,
   packageName: string,
   depSpec: string,
+  fallbackVersion?: string,
 ): Promise<string> {
   try {
     const pkgJsonPath = assertPathWithinRoot(
@@ -291,9 +298,9 @@ async function readInstalledPluginVersion(
       }
     }
   } catch {
-    // Fallback to dependency spec coercion below.
+    // Fallback to requested target version or dependency spec coercion below.
   }
-  return semver.coerce(depSpec)?.version ?? '0.0.0';
+  return fallbackVersion ?? semver.coerce(depSpec)?.version ?? '0.0.0';
 }
 
 function buildFallbackEnvironment(
@@ -1038,13 +1045,12 @@ export function createTransactionService(
             if (!updatedSet.has(entry.packageName)) {
               continue;
             }
-            const installedAfter =
-              entry.requestedTargetVersion ??
-              (await readInstalledPluginVersion(
-                controlFiles.nodeModulesDir,
-                entry.packageName,
-                profileDeps.get(entry.packageName) ?? '',
-              ));
+            const installedAfter = await readInstalledPluginVersion(
+              controlFiles.nodeModulesDir,
+              entry.packageName,
+              profileDeps.get(entry.packageName) ?? '',
+              entry.requestedTargetVersion,
+            );
             updated.push({
               packageName: entry.packageName,
               fromVersion: entry.fromVersion,

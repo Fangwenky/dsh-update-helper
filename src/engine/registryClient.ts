@@ -1067,7 +1067,7 @@ export class RegistryClient {
 
     const currentIsPrerelease = currentValid !== null && semver.prerelease(currentValid) !== null;
     const stableCandidates = safeNewer.filter(([ver]) => semver.prerelease(ver) === null);
-    const pool = !currentIsPrerelease && stableCandidates.length > 0 ? stableCandidates : safeNewer;
+    const pool = currentIsPrerelease ? safeNewer : stableCandidates;
 
     const latestEntry = pool[0];
     if (!latestEntry) {

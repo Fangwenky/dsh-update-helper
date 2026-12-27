@@ -567,8 +567,8 @@ describe('RegistryClient', () => {
     expect(incompat?.incompatibilityReason).toContain('>=0.5.0');
     expect(incompat?.incompatibilityReason).toContain('0.3.2');
 
-    // 4. Prerelease-only fallback when ALL newer versions are prereleases
-    expect(updates.get('pkg-prerelease-only')?.latestCompatibleVersion).toBe('1.1.0-beta.1');
+    // 4. [P1-1] Stable user MUST NOT be recommended prereleases even when only newer prereleases exist
+    expect(updates.has('pkg-prerelease-only')).toBe(false);
 
     // 5. Prerelease currentVersion allows prereleases (undeclared engines.dsh is installable)
     expect(updates.get('pkg-prerelease-current')?.latestCompatibleVersion).toBe('1.0.0-rc.2');
@@ -614,5 +614,61 @@ describe('RegistryClient', () => {
       '0.3.2',
     );
     expect(degraded.size).toBe(0);
+  });
+
+  it('[P1-1] never recommends prereleases to stable users when only prereleases are newer, while prerelease users still receive newer prereleases and stables', async () => {
+    const client = new RegistryClient({
+      fetchImpl: async (url) => {
+        const href = String(url);
+        if (href.endsWith('/pkg-stable-only-pre')) {
+          return jsonResponse({
+            versions: {
+              '1.0.0': { version: '1.0.0', engines: { dsh: '>=0.3.0' } },
+              '1.1.0-alpha.1': { version: '1.1.0-alpha.1', engines: { dsh: '>=0.3.0' } },
+              '2.0.0-rc.1': { version: '2.0.0-rc.1', engines: { dsh: '>=0.3.0' } },
+            },
+          });
+        }
+        if (href.endsWith('/pkg-beta-user')) {
+          return jsonResponse({
+            versions: {
+              '1.0.0-beta.1': { version: '1.0.0-beta.1', engines: { dsh: '>=0.3.0' } },
+              '1.0.0-rc.1': { version: '1.0.0-rc.1', engines: { dsh: '>=0.3.0' } },
+              '1.1.0-alpha.1': { version: '1.1.0-alpha.1', engines: { dsh: '>=0.3.0' } },
+            },
+          });
+        }
+        if (href.endsWith('/pkg-beta-to-stable')) {
+          return jsonResponse({
+            versions: {
+              '1.0.0-beta.1': { version: '1.0.0-beta.1', engines: { dsh: '>=0.3.0' } },
+              '1.0.0': { version: '1.0.0', engines: { dsh: '>=0.3.0' } },
+            },
+          });
+        }
+        return jsonResponse({}, 404);
+      },
+    });
+
+    const updates = await client.findCurrentDshPluginUpdates(
+      [
+        { packageName: 'pkg-stable-only-pre', currentVersion: '1.0.0', source: 'npm' },
+        { packageName: 'pkg-beta-user', currentVersion: '1.0.0-beta.1', source: 'npm' },
+        { packageName: 'pkg-beta-to-stable', currentVersion: '1.0.0-beta.1', source: 'npm' },
+      ],
+      '0.3.2',
+    );
+
+    expect(updates.has('pkg-stable-only-pre')).toBe(false);
+    expect(updates.get('pkg-beta-user')).toMatchObject({
+      latestCompatibleVersion: '1.1.0-alpha.1',
+      latestVersion: '1.1.0-alpha.1',
+      compatibleWithCurrentDsh: true,
+    });
+    expect(updates.get('pkg-beta-to-stable')).toMatchObject({
+      latestCompatibleVersion: '1.0.0',
+      latestVersion: '1.0.0',
+      compatibleWithCurrentDsh: true,
+    });
   });
 });
