@@ -26,6 +26,7 @@
 
 - **轨道 A（Web / CLI — `npm-global` 与 `pnpm-global`）**：创建 `<100 KB` 零密钥原子快照 → 隔离冲突插件（完整保留用户 `cordis.yml` 配置）→ 脱离父进程等待宿主释放句柄（`--wait-pid` + Windows 500 ms `.node` 句柄释放缓冲）→ 事务性协同更新适配插件 → 升级 `@deepseek-ai/dsh` → 启动 15–30 秒健康看门狗，异常即自动回滚。
 - **轨道 B（Electron Desktop）**：**绝对不修改已签名的 Electron 应用本体二进制。**先完成 `<100 KB` 快照与冲突插件预隔离，写入 `~/.dsh/update-helper/pending-plan.json`，提醒关闭长连接后交接给官方签名更新器完成本体升级；新版 Desktop 首次启动时，插件自动检测到 `pending-plan.json` 并续跑待协同升级插件与健康自检。
+- **日常独立插件更新（`v0.2.0`）**：即使 DeepSeek Harness 本体已是最新版本，也会自动并发检测全部 npm / GitHub 插件面向当前 DSH 版本的兼容更新（自动拦截需更高 DSH 版本的不兼容新版），并通过 `POST /dsh-update-helper/api/plugins/update` 支持单个与一键批量「安全更新插件」——更新前自动创建快照、失败免死锁自动回滚，且全程绝不修改 DSH 本体二进制（Desktop / Web / CLI 行为完全一致）。
 
 ```mermaid
 flowchart TD
@@ -67,24 +68,24 @@ flowchart TD
 
 | 暗色主题（Dark） | 亮色主题（Light） |
 | --- | --- |
-| ![暗色主题更新与插件管理面板](https://raw.githubusercontent.com/Fangwenky/dsh-update-helper/main/docs/screenshots/01-dashboard-dark.png) | ![亮色主题更新与插件管理面板](https://raw.githubusercontent.com/Fangwenky/dsh-update-helper/main/docs/screenshots/02-dashboard-light.png) |
+| ![暗色主题更新与插件管理面板](https://cdn.jsdelivr.net/gh/Fangwenky/dsh-update-helper@main/docs/screenshots/01-dashboard-dark.png) | ![亮色主题更新与插件管理面板](https://cdn.jsdelivr.net/gh/Fangwenky/dsh-update-helper@main/docs/screenshots/02-dashboard-light.png) |
 | *原生暗色面板：展示当前检测到的 Desktop 升级版本（`v0.3.2 → v0.4.0-alpha.1`）、破坏性 API 变更数量、历史快照入口、状态筛选栏及各插件兼容性徽标。* | *完整亮色主题适配：全部颜色均严格来自 DSH `--dsw-alias-*` 主题变量，零硬编码色值。* |
 
 ### 四级更新前兼容性体检与静态源码扫描
 
-![四级更新前兼容性体检与静态源码扫描](https://raw.githubusercontent.com/Fangwenky/dsh-update-helper/main/docs/screenshots/03-preflight-4tier-dark.png)
+![四级更新前兼容性体检与静态源码扫描](https://cdn.jsdelivr.net/gh/Fangwenky/dsh-update-helper@main/docs/screenshots/03-preflight-4tier-dark.png)
 
 *更新前安全升级方案视图：在修改任何文件前集中呈现主机安检门禁（如 `ACTIVE_LONG_CONNECTIONS`）、目标版本破坏性变更摘要与 4 级插件分类——**明确不兼容**（支持展开查看静态扫描源码文件/行号命中与迁移指南）、**有新版可协同升级**、**未知风险**与**已验证兼容**。*
 
 ### Desktop 交接进度与 436px 快照回滚/隔离恢复抽屉
 
-![Desktop 交接进度与 436px 快照回滚抽屉](https://raw.githubusercontent.com/Fangwenky/dsh-update-helper/main/docs/screenshots/04-snapshot-drawer-and-progress.png)
+![Desktop 交接进度与 436px 快照回滚抽屉](https://cdn.jsdelivr.net/gh/Fangwenky/dsh-update-helper@main/docs/screenshots/04-snapshot-drawer-and-progress.png)
 
 *轨道 B Electron Desktop 分步交接进度（原子快照 → 冲突预隔离 → 写入 `pending-plan.json` 待新版首启续跑 → 移交官方签名更新器），右侧叠加 436px **快照回滚与隔离恢复**抽屉，支持一键恢复已隔离插件及查看/回滚 `<100 KB` 零密钥控制面快照。*
 
 ### 主对话 `update_helper_preflight` 工具体检摘要卡
 
-![主对话 update_helper_preflight 工具体检摘要卡](https://raw.githubusercontent.com/Fangwenky/dsh-update-helper/main/docs/screenshots/05-chat-preflight-toolcard.png)
+![主对话 update_helper_preflight 工具体检摘要卡](https://cdn.jsdelivr.net/gh/Fangwenky/dsh-update-helper@main/docs/screenshots/05-chat-preflight-toolcard.png)
 
 *在主对话中调用只读工具 `update_helper_preflight` 后通过 `tool.call.toolview` 原生渲染的结构化体检摘要卡，直观展示四级兼容计数、静态扫描风险命中详情，并提供一键直达设置页完整体检方案的入口。*
 
@@ -125,25 +126,26 @@ dsh-update-helper doctor
 
 ---
 
-## 主对话 AI 联动工具（6 个 Model Tools）
+## 主对话 AI 联动工具（7 个 Model Tools）
 
-插件向主对话注册了 6 个统一命名的 `update_helper_*` 工具，严格区分只读诊断与写操作审批边界，**严禁 AI 绕过预检静默修改宿主或插件**。
+插件向主对话注册了 7 个统一命名的 `update_helper_*` 工具，严格区分只读诊断与写操作审批边界，**严禁 AI 绕过预检静默修改宿主或插件**。
 
 ### 只读工具（免确认）
 
 | 工具名称 | 功能说明 |
 | --- | --- |
-| `update_helper_status` | 查看当前 DSH 发行形态/版本、激活 Profile、Node 运行时、插件健康概览、隔离列表、历史快照与待续跑的 Desktop 计划。 |
+| `update_helper_status` | 查看当前 DSH 发行形态/版本、激活 Profile、Node 运行时、日常独立插件可用更新摘要（`updatablePluginsCount` / `updatablePlugins`，即使 DSH 本体已是最新也能准确回答插件更新状态）、插件健康概览、隔离列表、历史快照与待续跑的 Desktop 计划。 |
 | `update_helper_preflight` | 针对目标 DSH 版本或发布频道运行只读兼容性体检，自动在主对话中渲染原生**安全更新体检摘要卡**（`tool.call.toolview`）并提供一键跳转设置页入口。 |
 | `update_helper_explain_issue` | 解释特定插件或破坏性规则 `ruleId` 被标红的具体原因，返回源码命中文件与行号、修复建议及经校验的 `https://` 迁移指南链接。 |
 
-### 写操作工具（强制 Dry-Run `planId` + 显式用户审批）
+### 写操作工具（强制审批门禁、默认安全拒绝）
 
 | 工具名称 | 安全门禁与行为 |
 | --- | --- |
 | `update_helper_snapshot` | 创建一份手动 `<100 KB` 零密钥控制面快照。必须经过宿主显式用户审批（`context.approved === true` 或审批钩子确认）。 |
 | `update_helper_apply_plan` | 执行已生成的 Dry-Run `UpgradePlan`。**缺失/无效 `planId` 或未获用户显式审批时一律强制拒绝执行。** |
 | `update_helper_rollback` | 在请求用户显式审批前先计算并展示目标快照与当前状态的版本及插件 diff。**在 Electron Desktop 环境下硬性拒绝 `restoreHostBinary: true`。** |
+| `update_helper_update_plugins` | 独立安全更新指定插件（`plugins: string[]`）或一键批量更新全部兼容且未锁定插件（`all: true`），绝不修改 DSH 本体二进制。未获用户显式审批前仅返回结构化变更预览（`fromVersion → toVersion`、跳过项及自动快照保护说明），审批后自动校验当前 DSH 兼容性并在失败时自动回滚。 |
 
 ---
 
@@ -202,7 +204,7 @@ dsh-update-helper doctor [--profile <name>] [--fix] [--generate-rescue-scripts] 
 - **零密钥 `<100 KB` 白名单快照**：`SnapshotStore` 仅允许复制 6 个控制面白名单文件（`global-cordis.patch.yml`、`profile-package.json`、`profile-pnpm-lock.yaml`、`profile-cordis.patch.yml`、`profile-compatibility.json`、`profile-quarantine.json`），目录权限强制 `0o700`、文件 `0o600`，回滚前先在内存中完成全文件 SHA-256 校验，自动保留最近 10 份，**绝不触碰 `.env`、凭证库、对话记录或本地工作区项目文件**。
 - **Electron 签名二进制绝对保护**：Desktop 轨绝不通过包管理器篡改应用二进制；调用 `rollback({ restoreHostBinary: true })` 会直接触发 `DESKTOP_HOST_BINARY_FORBIDDEN` 硬拦截。
 - **零 `shell: true` 与严格输入校验**：所有 `node` / `npm` / `pnpm` 子进程统一使用参数数组调用（禁用 shell 与 Windows `.cmd`/`.bat` 包装脚本）；包名、SemVer 版本号、GitHub 规格、标识符及路径边界均执行严格白名单校验，杜绝命令注入与路径穿越。
-- **同源鉴权与抗 CSRF Host HTTP API**：`/dsh-update-helper/api/*` 下全部 11 条路由均声明 `auth: 'required'`，严格校验 `Origin` / `Referer` / `Sec-Fetch-Site` 同源头，拦截原型污染与超大请求体，并对错误消息自动脱敏主机路径。
+- **同源鉴权与抗 CSRF Host HTTP API**：`/dsh-update-helper/api/*` 下全部 12 条路由（含支持 `409 INCOMPATIBLE_PLUGIN_UPDATE` 防护的 `POST /dsh-update-helper/api/plugins/update`）均声明 `auth: 'required'`，严格校验 `Origin` / `Referer` / `Sec-Fetch-Site` 同源头，拦截原型污染与超大请求体，并对错误消息自动脱敏主机路径。
 - **完整保留 `!!js` 防双挂载守卫与用户配置**：隔离与安全模式通过 AST 级 YAML 补丁操作 `cordis.patch.yml`，完整保留注释与 `!!js` 守卫（且确保 `!e.disabled` 位于表达式末尾，杜绝 Cordis getter 递归栈溢出），绝不删除 `cordis.yml` 中的用户插件配置。
 - **针对已知上游问题的主动防崩护栏**：
   - **防 `#15803`（插件升级失败丢包）**：协同更新前落盘原始清单字节，任何非零退出立即原子还原 `package.json` + 锁文件并执行离线同步。

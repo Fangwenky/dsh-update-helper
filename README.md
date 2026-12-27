@@ -26,6 +26,7 @@ Upgrading a plugin-rich DeepSeek Harness installation can fail in subtle, hard-t
 
 - **Track A (Web / CLI — `npm-global` & `pnpm-global`)**: Takes a `<100 KB` zero-secret snapshot, quarantines conflicting plugins without deleting user config, optionally waits for the parent host PID (`--wait-pid` + 500 ms Windows handle-settle buffer), co-upgrades compatible plugins transactionally, upgrades `@deepseek-ai/dsh`, and runs a 15–30 s health watchdog with automatic rollback on failure.
 - **Track B (Electron Desktop)**: **Never touches signed Electron app binaries.** Creates the `<100 KB` snapshot, pre-quarantines conflicting plugins, writes `~/.dsh/update-helper/pending-plan.json`, reminds you to close active long connections, and hands off binary installation to the official signed Desktop updater. On first boot of the new Desktop version, the plugin automatically resumes queued plugin co-upgrades and runs post-boot health verification.
+- **Standalone Daily Plugin Updates (`v0.2.0`)**: Even when DeepSeek Harness itself is already up-to-date, `dsh-update-helper` automatically checks npm and GitHub for newer plugin releases compatible with your current DSH version (blocking incompatible releases that require a newer DSH), and executes one-click or batch safe plugin-only updates via `POST /dsh-update-helper/api/plugins/update` with mandatory pre-snapshots, deadlock-free automatic rollback on failure, and zero DSH host binary modification across Desktop, Web, and CLI.
 
 ```mermaid
 flowchart TD
@@ -67,24 +68,24 @@ Native dual-theme Settings panel (**`Settings → DSH 更新助手`** in the bot
 
 | Dark Theme | Light Theme |
 | --- | --- |
-| ![Dark Mode Dashboard](https://raw.githubusercontent.com/Fangwenky/dsh-update-helper/main/docs/screenshots/01-dashboard-dark.png) | ![Light Mode Dashboard](https://raw.githubusercontent.com/Fangwenky/dsh-update-helper/main/docs/screenshots/02-dashboard-light.png) |
+| ![Dark Mode Dashboard](https://cdn.jsdelivr.net/gh/Fangwenky/dsh-update-helper@main/docs/screenshots/01-dashboard-dark.png) | ![Light Mode Dashboard](https://cdn.jsdelivr.net/gh/Fangwenky/dsh-update-helper@main/docs/screenshots/02-dashboard-light.png) |
 | *Native dark-theme dashboard displaying the detected Desktop release (`v0.3.2 → v0.4.0-alpha.1`), breaking API change count, snapshot entry point, filter tabs, and per-plugin compatibility badges.* | *Full light-theme parity driven strictly by `--dsw-alias-*` semantic design tokens with zero hardcoded colors.* |
 
 ### 4-Tier Preflight Compatibility & Static Scan
 
-![4-Tier Preflight Compatibility & Static Scan](https://raw.githubusercontent.com/Fangwenky/dsh-update-helper/main/docs/screenshots/03-preflight-4tier-dark.png)
+![4-Tier Preflight Compatibility & Static Scan](https://cdn.jsdelivr.net/gh/Fangwenky/dsh-update-helper@main/docs/screenshots/03-preflight-4tier-dark.png)
 
 *Pre-upgrade safety plan surfacing host gates (`ACTIVE_LONG_CONNECTIONS`), release breaking-change summary, and 4-tier plugin classification—**Blocking** (with expandable static AST/regex file:line hits and migration links), **Co-Upgradeable**, **Unknown Risk**, and **Verified Compatible**—before any file is modified.*
 
 ### Desktop Handoff Progress & 436px Snapshot Drawer
 
-![Desktop Handoff Progress & 436px Snapshot Drawer](https://raw.githubusercontent.com/Fangwenky/dsh-update-helper/main/docs/screenshots/04-snapshot-drawer-and-progress.png)
+![Desktop Handoff Progress & 436px Snapshot Drawer](https://cdn.jsdelivr.net/gh/Fangwenky/dsh-update-helper@main/docs/screenshots/04-snapshot-drawer-and-progress.png)
 
 *Track B Electron Desktop step-by-step handoff (atomic snapshot → pre-quarantine → `pending-plan.json` first-boot resume → official signed Desktop updater) alongside the 436px **Snapshot Rollback & Quarantine Restore** drawer listing quarantined plugins and `<100 KB` control-plane snapshots.*
 
 ### Main-Chat `update_helper_preflight` Tool Summary Card
 
-![Main-Chat update_helper_preflight Tool Summary Card](https://raw.githubusercontent.com/Fangwenky/dsh-update-helper/main/docs/screenshots/05-chat-preflight-toolcard.png)
+![Main-Chat update_helper_preflight Tool Summary Card](https://cdn.jsdelivr.net/gh/Fangwenky/dsh-update-helper@main/docs/screenshots/05-chat-preflight-toolcard.png)
 
 *Read-only `update_helper_preflight` invocation rendered inline in DeepSeek Harness chat via `tool.call.toolview`, summarizing 4-tier compatibility counts, static-scan hits, and a direct button to open the full preflight view in Settings.*
 
@@ -125,25 +126,26 @@ dsh-update-helper doctor
 
 ---
 
-## Main-Chat Model Tools (6 Tools)
+## Main-Chat Model Tools (7 Tools)
 
-`dsh-update-helper` registers 6 canonical `update_helper_*` tools with a strict read/write safety boundary. AI agents **cannot** silently modify your host or plugins.
+`dsh-update-helper` registers 7 canonical `update_helper_*` tools with a strict read/write safety boundary. AI agents **cannot** silently modify your host or plugins.
 
 ### Read-Only Tools (Zero Confirmation Required)
 
 | Tool Name | Purpose |
 | --- | --- |
-| `update_helper_status` | Inspects detected DSH distribution/version, active profile, Node runtime, plugin summary, quarantined plugins, snapshots, and any pending Desktop handoff plan. |
+| `update_helper_status` | Inspects detected DSH distribution/version, active profile, Node runtime, standalone daily plugin updates (`updatablePluginsCount` / `updatablePlugins`, even when DSH itself is already up-to-date), plugin summary, quarantined plugins, snapshots, and any pending Desktop handoff plan. |
 | `update_helper_preflight` | Runs a read-only compatibility preflight against a target DSH version or release channel. Automatically renders the native **Preflight Summary Card** in chat (`tool.call.toolview`) with a direct jump to Settings. |
 | `update_helper_explain_issue` | Explains why a specific plugin or breaking-change `ruleId` is flagged, returning source file/line hits, migration guidance, and sanitized `https://` upgrade guide links. |
 
-### Write Tools (Dry-Run `planId` + Explicit User Approval Required)
+### Write Tools (Approval-Gated, Fail-Closed)
 
 | Tool Name | Safety Gate & Behavior |
 | --- | --- |
 | `update_helper_snapshot` | Creates a manual `<100 KB` zero-secret control-plane snapshot. Strictly requires explicit host approval (`context.approved === true` or host approval hook). |
 | `update_helper_apply_plan` | Executes a previously generated Dry-Run `UpgradePlan`. **Refuses execution if `planId` is missing/invalid or explicit user approval is absent.** |
 | `update_helper_rollback` | Computes and displays a structured version + plugin diff against a target snapshot before requesting explicit user approval. **Hard-blocks `restoreHostBinary: true` on Electron Desktop.** |
+| `update_helper_update_plugins` | Safely updates specific plugins (`plugins: string[]`) or batch-updates all compatible unpinned plugins (`all: true`) independently without touching DSH host binaries. Fail-closed: returns a structured confirmation preview (`fromVersion → toVersion`, skipped items, snapshot protection notice) until explicitly approved, verifies current-DSH compatibility, and auto-rolls back on failure. |
 
 ---
 
@@ -202,7 +204,7 @@ Each script automatically locates a system `Node >= 20` runtime first, and if no
 - **Zero-Secret `<100 KB` Allowlist Snapshots**: `SnapshotStore` copies *only* 6 allowlisted control-plane files (`global-cordis.patch.yml`, `profile-package.json`, `profile-pnpm-lock.yaml`, `profile-cordis.patch.yml`, `profile-compatibility.json`, `profile-quarantine.json`), enforces per-file/total caps and `0o700` / `0o600` permissions, computes SHA-256 checksums verified in-memory before rollback, retains the latest 10 snapshots, and **never** reads or copies `.env`, credentials, chat sessions, or user workspace files.
 - **Signed Electron Binary Immutability**: Desktop upgrades never invoke package managers against Electron binaries, and `rollback({ restoreHostBinary: true })` hard-rejects with `DESKTOP_HOST_BINARY_FORBIDDEN`.
 - **Zero `shell: true` & Strict Input Validation**: Every subprocess (`node`, `npm`, `pnpm`) runs via `execFile`/`spawn` with explicit argument arrays and zero Windows `.cmd`/`.bat` shims. All package names, SemVer versions, GitHub specs, profile/snapshot/plan identifiers, and containment paths are strictly validated against injection and path traversal.
-- **Same-Origin & Anti-CSRF Host HTTP API**: All 11 routes under `/dsh-update-helper/api/*` declare `auth: 'required'`, enforce `Origin` / `Referer` / `Sec-Fetch-Site` same-origin validation, reject prototype pollution and oversized payloads, and sanitize host filesystem paths out of error responses.
+- **Same-Origin & Anti-CSRF Host HTTP API**: All 12 routes under `/dsh-update-helper/api/*` (including `POST /dsh-update-helper/api/plugins/update` with `409 INCOMPATIBLE_PLUGIN_UPDATE` protection) declare `auth: 'required'`, enforce `Origin` / `Referer` / `Sec-Fetch-Site` same-origin validation, reject prototype pollution and oversized payloads, and sanitize host filesystem paths out of error responses.
 - **Preserves `!!js` Anti-Double-Mount Guards & User Config**: Quarantine and safe-mode patches edit `cordis.patch.yml` via AST-preserving YAML serialization so existing comments and `!!js` guards (with `!e.disabled` ordered last to prevent Cordis getter recursion) remain intact, while user plugin settings in `cordis.yml` are never touched.
 - **Upstream Anti-Crash Defenses**:
   - **`#15803` (Lost plugins on failed update)**: Captures exact pre-upgrade manifest bytes and atomically restores `package.json` + lockfile + offline sync on any non-zero exit.
