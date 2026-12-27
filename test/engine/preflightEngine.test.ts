@@ -1031,6 +1031,13 @@ describe('PreflightEngine (PreflightService)', () => {
       },
     });
 
+    const fakeInstallDir = path.join(tmp, 'install');
+    writeFile(
+      fakeInstallDir,
+      'package.json',
+      JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.3.2' }),
+    );
+
     const engine = createPreflightEngine({
       dshHomeDir: dshHome,
       registryClient,
@@ -1038,11 +1045,12 @@ describe('PreflightEngine (PreflightService)', () => {
         fetchImpl: async () => makeJsonResponse({}, 404),
       }),
       hostDetectorDeps: {
-        platform: 'darwin',
-        arch: 'arm64',
+        platform: process.platform,
+        execPath: process.execPath,
         versions: { node: '22.15.0' },
         hostDshVersion: '0.3.2',
-        installDir: '/Applications/DeepSeek Harness.app',
+        installDir: fakeInstallDir,
+        resolveDshPackageJsonPath: () => path.join(fakeInstallDir, 'package.json'),
         env: { DSH_HOME: dshHome },
       },
     });
