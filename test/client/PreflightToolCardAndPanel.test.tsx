@@ -770,4 +770,199 @@ describe('SettingsPanel lifecycle, zero-loop guard, and end-to-end flow', () => 
     expect(screen.getByText(/snap-batch-2/).textContent).toContain('dsh-daily-pinned');
     expect(mockApi.getStatus).toHaveBeenCalledTimes(3);
   });
+
+  it('[P1-2] enforces unified write-operation mutex across DashboardView and SnapshotDrawer while a plugin update is in flight', async () => {
+    const user = userEvent.setup();
+    const { report, statusDto, plan, execState } = createPanelFixtures();
+
+    let resolveUpdate!: (value: {
+      success: boolean;
+      profile: string;
+      snapshotId: string;
+      updated: Array<{
+        packageName: string;
+        fromVersion: string;
+        toVersion: string;
+        source: 'npm';
+      }>;
+      skipped: [];
+      failed: [];
+      rolledBack: boolean;
+      restartRecommended: boolean;
+    }) => void;
+    const pendingUpdatePromise = new Promise<{
+      success: boolean;
+      profile: string;
+      snapshotId: string;
+      updated: Array<{
+        packageName: string;
+        fromVersion: string;
+        toVersion: string;
+        source: 'npm';
+      }>;
+      skipped: [];
+      failed: [];
+      rolledBack: boolean;
+      restartRecommended: boolean;
+    }>((resolve) => {
+      resolveUpdate = resolve;
+    });
+
+    const mutexStatus: StatusResponseDto = {
+      ...statusDto,
+      executionState: null,
+      target: {
+        ...statusDto.target,
+        currentVersion: '0.3.2',
+        targetVersion: '0.3.2',
+        isUpToDate: true,
+        breakingChangesCount: 0,
+      },
+      snapshots: [
+        {
+          snapshotId: 'snap-existing-1',
+          createdAt: '2026-12-27T04:00:00.000Z',
+          trigger: 'manual',
+          profile: 'web',
+          dshVersion: '0.3.2',
+          distribution: 'npm-global',
+          nodeVersion: '22.15.0',
+          pluginCount: 2,
+          enabledPlugins: ['dsh-daily-ok'],
+          files: [],
+          totalSizeBytes: 1024,
+        },
+      ],
+      quarantined: [
+        {
+          id: 'quar-1',
+          packageName: 'dsh-quar-1',
+          displayName: 'Quarantined One',
+          previousVersion: '1.0.0',
+          previousEnabled: true,
+          quarantinedAt: '2026-12-27T03:00:00.000Z',
+          reason: 'incompatible',
+          targetDshVersion: '0.4.0',
+        },
+      ],
+      plugins: [
+        {
+          id: 'daily-ok',
+          packageName: 'dsh-daily-ok',
+          displayName: 'Daily OK',
+          source: 'npm',
+          currentVersion: '1.0.0',
+          enabled: true,
+          pinned: false,
+          quarantined: false,
+          fiberState: 'active',
+          risk: 'compatible',
+          reasons: ['已兼容 v0.3.2'],
+          evidenceBadges: ['契约: engines.dsh'],
+          declaredDshRange: '>=0.3.0 <0.5.0',
+          availableUpdate: {
+            latestCompatibleVersion: '1.2.0',
+            latestVersion: '1.2.0',
+            source: 'npm',
+            compatibleWithCurrentDsh: true,
+          },
+          staticHits: [],
+          warnings: {
+            hasNativeAddon: false,
+            hasDoubleMount: false,
+            shadowsCorePackages: [],
+            overridesPresetOrProjection: false,
+          },
+          recommendedAction: 'keep',
+        },
+      ],
+    };
+
+    const mockApi: UpdateHelperApiClient = {
+      getStatus: vi.fn().mockResolvedValue(mutexStatus),
+      runPreflight: vi.fn().mockResolvedValue(report),
+      togglePlugin: vi.fn().mockResolvedValue({ packageName: 'dsh-daily-ok', enabled: false }),
+      setPluginPinned: vi.fn().mockResolvedValue({ packageName: 'dsh-daily-ok', pinned: true }),
+      updatePlugins: vi.fn().mockReturnValue(pendingUpdatePromise),
+      restoreQuarantined: vi.fn().mockResolvedValue({ restored: ['dsh-quar-1'], failed: [] }),
+      listSnapshots: vi.fn().mockResolvedValue(mutexStatus.snapshots),
+      createSnapshot: vi.fn(),
+      rollback: vi.fn(),
+      createPlan: vi.fn().mockResolvedValue(plan),
+      applyPlan: vi.fn().mockResolvedValue(execState),
+      getExecutionState: vi.fn().mockResolvedValue(null),
+    };
+
+    render(<SettingsPanel api={mockApi} />);
+
+    await waitFor(() => {
+      expect(screen.getByText('dsh-daily-ok')).toBeTruthy();
+    });
+
+    // Kick off plugin update (remains pending)
+    await user.click(screen.getByRole('button', { name: '安全更新' }));
+
+    await waitFor(() => {
+      expect(mockApi.updatePlugins).toHaveBeenCalledTimes(1);
+    });
+
+    // All conflicting DashboardView write controls must be disabled while update is in flight
+    const pinBtn = screen.getByRole('button', {
+      name: '锁定 dsh-daily-ok 版本',
+    }) as HTMLButtonElement;
+    const toggleSwitch = screen.getByRole('switch', {
+      name: '切换 dsh-daily-ok 启用状态',
+    }) as HTMLButtonElement;
+    const batchBtn = screen.getByRole('button', { name: '安全更新插件 (1)' }) as HTMLButtonElement;
+    expect(pinBtn.disabled).toBe(true);
+    expect(toggleSwitch.disabled).toBe(true);
+    expect(batchBtn.disabled).toBe(true);
+
+    // Open SnapshotDrawer while update is in flight: create snapshot, rollback & restore must ALL be disabled
+    await user.click(screen.getByRole('button', { name: /历史快照/ }));
+    expect((screen.getByRole('button', { name: '+ 手动快照' }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    expect(
+      (screen.getByRole('button', { name: '回滚到此快照' }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect((screen.getByRole('button', { name: '恢复启用' }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+
+    // Zero conflicting write API calls happened
+    expect(mockApi.setPluginPinned).not.toHaveBeenCalled();
+    expect(mockApi.togglePlugin).not.toHaveBeenCalled();
+    expect(mockApi.createSnapshot).not.toHaveBeenCalled();
+    expect(mockApi.rollback).not.toHaveBeenCalled();
+    expect(mockApi.restoreQuarantined).not.toHaveBeenCalled();
+
+    // Settle the in-flight plugin update and verify controls re-enable cleanly
+    resolveUpdate({
+      success: true,
+      profile: 'web',
+      snapshotId: 'snap-mutex-done',
+      updated: [
+        {
+          packageName: 'dsh-daily-ok',
+          fromVersion: '1.0.0',
+          toVersion: '1.2.0',
+          source: 'npm',
+        },
+      ],
+      skipped: [],
+      failed: [],
+      rolledBack: false,
+      restartRecommended: true,
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText(/snap-mutex-done/)).toBeTruthy();
+    });
+    expect((screen.getByRole('button', { name: '+ 手动快照' }) as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+    expect(pinBtn.disabled).toBe(false);
+    expect(toggleSwitch.disabled).toBe(false);
+  });
 });

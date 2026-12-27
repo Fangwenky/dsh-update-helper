@@ -80,7 +80,17 @@ export function SettingsPanel({
   const statusSeqRef = React.useRef(0);
   const preflightAbortRef = React.useRef<AbortController | null>(null);
   const preflightSeqRef = React.useRef(0);
-  const pluginUpdateInFlightRef = React.useRef(false);
+  const writeInFlightRef = React.useRef(false);
+
+  const anyPluginUpdating = isBatchUpdatingPlugins || updatingPackages.size > 0;
+  const anyWriteInFlight =
+    anyPluginUpdating ||
+    busyPackages.size > 0 ||
+    isCreatingSnapshot ||
+    busySnapshotId !== null ||
+    busyQuarantinePackages.size > 0 ||
+    isSubmittingUpgrade ||
+    isIsolatingFailed;
 
   const statusRef = React.useRef<StatusResponseDto | null>(status);
   statusRef.current = status;
@@ -281,6 +291,10 @@ export function SettingsPanel({
     nextEnabled: boolean,
     forceEnableQuarantined = false,
   ): Promise<void> => {
+    if (anyWriteInFlight || writeInFlightRef.current) {
+      return;
+    }
+    writeInFlightRef.current = true;
     markPackageBusy(plugin.packageName, true);
     setErrorMessage(null);
     setNoticeMessage(null);
@@ -297,6 +311,7 @@ export function SettingsPanel({
         setErrorMessage(formatErrorMessage(error, `切换 ${plugin.packageName} 状态失败`));
       }
     } finally {
+      writeInFlightRef.current = false;
       if (mountedRef.current) {
         markPackageBusy(plugin.packageName, false);
       }
@@ -304,6 +319,10 @@ export function SettingsPanel({
   };
 
   const handleTogglePin = async (plugin: PluginCompatibilityAssessment): Promise<void> => {
+    if (anyWriteInFlight || writeInFlightRef.current) {
+      return;
+    }
+    writeInFlightRef.current = true;
     markPackageBusy(plugin.packageName, true);
     setErrorMessage(null);
     try {
@@ -317,6 +336,7 @@ export function SettingsPanel({
         setErrorMessage(formatErrorMessage(error, `更新 ${plugin.packageName} 版本锁定状态失败`));
       }
     } finally {
+      writeInFlightRef.current = false;
       if (mountedRef.current) {
         markPackageBusy(plugin.packageName, false);
       }
@@ -363,10 +383,10 @@ export function SettingsPanel({
 
   const handleSafeUpdatePlugin = async (plugin: PluginCompatibilityAssessment): Promise<void> => {
     const targetVersion = plugin.availableUpdate?.latestCompatibleVersion;
-    if (!targetVersion || pluginUpdateInFlightRef.current) {
+    if (!targetVersion || anyWriteInFlight || writeInFlightRef.current) {
       return;
     }
-    pluginUpdateInFlightRef.current = true;
+    writeInFlightRef.current = true;
     setUpdatingPackages(new Set([plugin.packageName]));
     setErrorMessage(null);
     setNoticeMessage(null);
@@ -412,7 +432,7 @@ export function SettingsPanel({
         setErrorMessage(formatErrorMessage(error, `安全更新 ${plugin.packageName} 失败`));
       }
     } finally {
-      pluginUpdateInFlightRef.current = false;
+      writeInFlightRef.current = false;
       if (mountedRef.current) {
         setUpdatingPackages(new Set());
       }
@@ -425,10 +445,10 @@ export function SettingsPanel({
     const candidates = plugins.filter((plugin) =>
       Boolean(plugin.availableUpdate?.latestCompatibleVersion),
     );
-    if (candidates.length === 0 || pluginUpdateInFlightRef.current) {
+    if (candidates.length === 0 || anyWriteInFlight || writeInFlightRef.current) {
       return;
     }
-    pluginUpdateInFlightRef.current = true;
+    writeInFlightRef.current = true;
     setIsBatchUpdatingPlugins(true);
     setUpdatingPackages(new Set(candidates.map((plugin) => plugin.packageName)));
     setErrorMessage(null);
@@ -473,7 +493,7 @@ export function SettingsPanel({
         setErrorMessage(formatErrorMessage(error, '批量安全更新插件失败'));
       }
     } finally {
-      pluginUpdateInFlightRef.current = false;
+      writeInFlightRef.current = false;
       if (mountedRef.current) {
         setIsBatchUpdatingPlugins(false);
         setUpdatingPackages(new Set());
@@ -485,6 +505,9 @@ export function SettingsPanel({
     plugin: PluginCompatibilityAssessment,
     record?: QuarantineRecord,
   ): Promise<void> => {
+    if (anyWriteInFlight || writeInFlightRef.current) {
+      return;
+    }
     const hasUpgrade = Boolean(
       record?.availableUpgradeVersion ?? plugin.coUpgradeCandidate?.version,
     );
@@ -501,6 +524,10 @@ export function SettingsPanel({
   };
 
   const handleSubmitUpgrade = async (planInput: CreatePlanRequestDto): Promise<void> => {
+    if (anyWriteInFlight || writeInFlightRef.current) {
+      return;
+    }
+    writeInFlightRef.current = true;
     setIsSubmittingUpgrade(true);
     setErrorMessage(null);
     setNoticeMessage(null);
@@ -520,6 +547,7 @@ export function SettingsPanel({
         setErrorMessage(formatErrorMessage(error, '启动安全升级失败'));
       }
     } finally {
+      writeInFlightRef.current = false;
       if (mountedRef.current) {
         setIsSubmittingUpgrade(false);
       }
@@ -527,9 +555,10 @@ export function SettingsPanel({
   };
 
   const handleCreateSnapshot = async (): Promise<void> => {
-    if (isCreatingSnapshot || busySnapshotId !== null || busyQuarantinePackages.size > 0) {
+    if (anyWriteInFlight || writeInFlightRef.current) {
       return;
     }
+    writeInFlightRef.current = true;
     setIsCreatingSnapshot(true);
     setErrorMessage(null);
     setNoticeMessage(null);
@@ -548,6 +577,7 @@ export function SettingsPanel({
         setErrorMessage(formatErrorMessage(error, '创建手动快照失败'));
       }
     } finally {
+      writeInFlightRef.current = false;
       if (mountedRef.current) {
         setIsCreatingSnapshot(false);
       }
@@ -555,9 +585,10 @@ export function SettingsPanel({
   };
 
   const handleRollback = async (snapshotId?: string): Promise<void> => {
-    if (busySnapshotId !== null) {
+    if (anyWriteInFlight || writeInFlightRef.current) {
       return;
     }
+    writeInFlightRef.current = true;
     setBusySnapshotId(snapshotId ?? '__latest__');
     setErrorMessage(null);
     setNoticeMessage(null);
@@ -586,6 +617,7 @@ export function SettingsPanel({
         setErrorMessage(formatErrorMessage(error, '执行快照回滚失败'));
       }
     } finally {
+      writeInFlightRef.current = false;
       if (mountedRef.current) {
         setBusySnapshotId(null);
       }
@@ -593,6 +625,10 @@ export function SettingsPanel({
   };
 
   const handleRestoreQuarantined = async (input: QuarantineRestoreRequestDto): Promise<void> => {
+    if (anyWriteInFlight || writeInFlightRef.current) {
+      return;
+    }
+    writeInFlightRef.current = true;
     const targetPackages = input.packageNames ?? [];
     markQuarantinePackagesBusy(targetPackages, true);
     setErrorMessage(null);
@@ -617,6 +653,7 @@ export function SettingsPanel({
         setErrorMessage(formatErrorMessage(error, '恢复已隔离插件失败'));
       }
     } finally {
+      writeInFlightRef.current = false;
       if (mountedRef.current) {
         markQuarantinePackagesBusy(targetPackages, false);
       }
@@ -624,9 +661,10 @@ export function SettingsPanel({
   };
 
   const handleIsolateFailedPlugins = async (packageNames: readonly string[]): Promise<void> => {
-    if (isIsolatingFailed) {
+    if (anyWriteInFlight || writeInFlightRef.current) {
       return;
     }
+    writeInFlightRef.current = true;
     setIsIsolatingFailed(true);
     setErrorMessage(null);
     try {
@@ -647,6 +685,7 @@ export function SettingsPanel({
         setErrorMessage(formatErrorMessage(error, '隔离异常插件失败'));
       }
     } finally {
+      writeInFlightRef.current = false;
       if (mountedRef.current) {
         setIsIsolatingFailed(false);
       }
@@ -719,6 +758,7 @@ export function SettingsPanel({
             isRefreshing={isRefreshing}
             isRunningPreflight={isRunningPreflight}
             isUpdatingPlugins={isBatchUpdatingPlugins}
+            anyWriteInFlight={anyWriteInFlight}
             busyPackages={busyPackages}
             updatingPackages={updatingPackages}
             busyQuarantinePackages={busyQuarantinePackages}
@@ -778,6 +818,7 @@ export function SettingsPanel({
         snapshots={status?.snapshots ?? []}
         quarantined={status?.quarantined ?? []}
         activeSnapshotId={executionState?.snapshotId}
+        anyWriteInFlight={anyWriteInFlight}
         isCreatingSnapshot={isCreatingSnapshot}
         busySnapshotId={busySnapshotId}
         busyQuarantinePackages={busyQuarantinePackages}

@@ -559,4 +559,114 @@ describe('DashboardView', () => {
     );
     expect(onOpenPreflight).not.toHaveBeenCalled();
   });
+
+  it('[P2-3 & P1-2] shows "可更新" summary copy even when only pinned plugins have standalone updates and disables all write controls when anyWriteInFlight is true', () => {
+    const pinnedOnlyStatus = createMockStatus({
+      target: {
+        currentVersion: '0.3.2',
+        targetVersion: '0.3.2',
+        channel: 'latest',
+        isUpToDate: true,
+        isDowngrade: false,
+        breakingChangesCount: 0,
+        offlineDegraded: false,
+        lastCheckedAt: '2026-12-27T05:00:00.000Z',
+      },
+      plugins: [
+        {
+          id: 'daily-pinned-only',
+          packageName: 'dsh-daily-pinned-only',
+          displayName: 'Daily Pinned Only',
+          source: 'npm',
+          currentVersion: '2.0.0',
+          enabled: true,
+          pinned: true,
+          quarantined: false,
+          fiberState: 'active',
+          risk: 'compatible',
+          reasons: ['声明支持 dsh >=0.3.0 <0.5.0'],
+          evidenceBadges: ['契约: engines.dsh'],
+          declaredDshRange: '>=0.3.0 <0.5.0',
+          availableUpdate: {
+            latestCompatibleVersion: '2.1.0',
+            latestVersion: '2.1.0',
+            source: 'npm',
+            compatibleWithCurrentDsh: true,
+          },
+          staticHits: [],
+          warnings: {
+            hasNativeAddon: false,
+            hasDoubleMount: false,
+            shadowsCorePackages: [],
+            overridesPresetOrProjection: false,
+          },
+          recommendedAction: 'keep',
+        },
+        {
+          id: 'quarantined-item',
+          packageName: 'dsh-auto-commit-helper',
+          displayName: 'Auto Commit Helper',
+          source: 'github',
+          currentVersion: '0.5.1',
+          enabled: false,
+          pinned: false,
+          quarantined: true,
+          fiberState: 'disabled',
+          risk: 'blocking',
+          reasons: ['已隔离'],
+          evidenceBadges: [],
+          declaredDshRange: '<0.4.0',
+          staticHits: [],
+          warnings: {
+            hasNativeAddon: false,
+            hasDoubleMount: false,
+            shadowsCorePackages: [],
+            overridesPresetOrProjection: false,
+          },
+          recommendedAction: 'quarantine',
+        },
+      ],
+    });
+
+    render(
+      <div className="du-root">
+        <DashboardView
+          status={pinnedOnlyStatus}
+          anyWriteInFlight={true}
+          onRefresh={vi.fn()}
+          onOpenPreflight={vi.fn()}
+          onOpenSnapshots={vi.fn()}
+          onTogglePlugin={vi.fn()}
+          onTogglePin={vi.fn()}
+          onUpdatePlugin={vi.fn()}
+          onSafeUpdatePlugin={vi.fn()}
+          onBatchUpdatePlugins={vi.fn()}
+          onCheckQuarantinedPlugin={vi.fn()}
+        />
+      </div>,
+    );
+
+    // [P2-3]: Summary must say "1 可更新" (NOT "1 可协同升") even though the only standalone-updatable plugin is pinned!
+    expect(screen.getByText(/1 可更新/)).toBeTruthy();
+    expect(screen.queryByText(/可协同升/)).toBeNull();
+
+    // [P1-2]: All competing write controls are disabled while anyWriteInFlight is true
+    expect((screen.getByRole('button', { name: '安全更新' }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    expect(
+      (screen.getByRole('button', { name: '锁定 dsh-daily-pinned-only 版本' }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+    expect(
+      (
+        screen.getByRole('switch', {
+          name: '切换 dsh-daily-pinned-only 启用状态',
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+    expect((screen.getByRole('button', { name: '检查新版' }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+  });
 });

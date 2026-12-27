@@ -15,6 +15,7 @@ export interface DashboardViewProps {
   readonly isRefreshing?: boolean;
   readonly isRunningPreflight?: boolean;
   readonly isUpdatingPlugins?: boolean;
+  readonly anyWriteInFlight?: boolean;
   readonly busyPackages?: ReadonlySet<string>;
   readonly updatingPackages?: ReadonlySet<string>;
   readonly busyQuarantinePackages?: ReadonlySet<string>;
@@ -275,6 +276,7 @@ export function DashboardView({
   isRefreshing = false,
   isRunningPreflight = false,
   isUpdatingPlugins = false,
+  anyWriteInFlight = false,
   busyPackages,
   updatingPackages,
   busyQuarantinePackages,
@@ -336,7 +338,22 @@ export function DashboardView({
       status.plugins.filter((plugin) => !plugin.pinned && hasCompatibleStandaloneUpdate(plugin)),
     [status.plugins],
   );
+  const hasAnyStandaloneUpdate = React.useMemo(
+    () =>
+      status.plugins.some(
+        (plugin) =>
+          !plugin.quarantined &&
+          plugin.source !== 'home-readonly' &&
+          Boolean(plugin.availableUpdate?.latestCompatibleVersion),
+      ),
+    [status.plugins],
+  );
   const anyPluginUpdating = isUpdatingPlugins || (updatingPackages?.size ?? 0) > 0;
+  const isAnyWriteBusy =
+    anyWriteInFlight ||
+    anyPluginUpdating ||
+    (busyPackages?.size ?? 0) > 0 ||
+    (busyQuarantinePackages?.size ?? 0) > 0;
 
   const filteredPlugins = React.useMemo(() => {
     return [...status.plugins]
@@ -372,9 +389,7 @@ export function DashboardView({
   }
   if (counts.updatable > 0) {
     summaryDetails.push(
-      batchUpdatablePlugins.length > 0
-        ? `${counts.updatable} 可更新`
-        : `${counts.updatable} 可协同升`,
+      hasAnyStandaloneUpdate ? `${counts.updatable} 可更新` : `${counts.updatable} 可协同升`,
     );
   }
   if (counts.quarantined > 0) {
@@ -522,7 +537,7 @@ export function DashboardView({
               <button
                 type="button"
                 className="du-btn du-btn--primary"
-                disabled={anyPluginUpdating}
+                disabled={isAnyWriteBusy}
                 onClick={() => onBatchUpdatePlugins(batchUpdatablePlugins)}
               >
                 {isUpdatingPlugins
@@ -709,7 +724,7 @@ export function DashboardView({
                         <button
                           type="button"
                           className="du-btn du-btn--sm du-btn--primary"
-                          disabled={isBusy || anyPluginUpdating}
+                          disabled={isBusy || isAnyWriteBusy}
                           onClick={() =>
                             onSafeUpdatePlugin ? onSafeUpdatePlugin(plugin) : onUpdatePlugin(plugin)
                           }
@@ -720,7 +735,7 @@ export function DashboardView({
                         <button
                           type="button"
                           className="du-btn du-btn--sm"
-                          disabled={isBusy || isRunningPreflight}
+                          disabled={isBusy || isRunningPreflight || isAnyWriteBusy}
                           onClick={() => onUpdatePlugin(plugin)}
                         >
                           更新
@@ -735,7 +750,7 @@ export function DashboardView({
                               ? 'du-btn du-btn--sm du-btn--primary'
                               : 'du-btn du-btn--sm du-btn--ghost'
                           }
-                          disabled={isBusy || isQuarantineBusy || isRefreshing}
+                          disabled={isBusy || isQuarantineBusy || isRefreshing || isAnyWriteBusy}
                           onClick={() => onCheckQuarantinedPlugin(plugin, quarantineRecord)}
                         >
                           {availableQuarantineUpgrade ? '升级并恢复' : '检查新版'}
@@ -763,7 +778,7 @@ export function DashboardView({
                                 ? '已锁定当前版本，自动升级将跳过此插件'
                                 : '锁定当前版本（Pin）'
                             }
-                            disabled={isBusy}
+                            disabled={isBusy || isAnyWriteBusy}
                             onClick={() => onTogglePin(plugin)}
                           >
                             <PinIcon />
@@ -775,7 +790,7 @@ export function DashboardView({
                             aria-checked={plugin.enabled}
                             aria-label={`切换 ${plugin.packageName} 启用状态`}
                             className={plugin.enabled ? 'du-switch du-switch--on' : 'du-switch'}
-                            disabled={isBusy}
+                            disabled={isBusy || isAnyWriteBusy}
                             onClick={() => {
                               if (plugin.quarantined && !plugin.enabled) {
                                 setConfirmForceEnablePkg(plugin.packageName);
@@ -803,7 +818,7 @@ export function DashboardView({
                         <button
                           type="button"
                           className="du-btn du-btn--sm du-btn--danger"
-                          disabled={isBusy}
+                          disabled={isBusy || isAnyWriteBusy}
                           onClick={() => {
                             setConfirmForceEnablePkg(null);
                             onTogglePlugin(plugin, true, true);
