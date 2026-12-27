@@ -113,6 +113,7 @@ describe('UpgradeProgressView', () => {
       </div>,
     );
 
+    expect(screen.getByRole('button', { name: '‹ DSH 更新助手' })).toBeTruthy();
     expect(screen.getByText('正在安全升级至 v0.4.0')).toBeTruthy();
     expect(screen.getByText('Web / CLI 脱离守护轨')).toBeTruthy();
     expect(screen.getByText(/verify sha512 integrity OK/)).toBeTruthy();

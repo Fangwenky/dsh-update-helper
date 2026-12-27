@@ -304,7 +304,7 @@ export function PreflightView({
                 disabled={isSubmitting}
                 onClick={onBack}
               >
-                ‹ 更新与插件管理
+                ‹ DSH 更新助手
               </button>
               <span aria-hidden="true">/</span>
               <span className="du-crumb-cur">更新前兼容性体检</span>
@@ -859,7 +859,7 @@ export function PreflightView({
             </span>
           </label>
 
-          <div className="du-status-acts">
+          <div className="du-status-acts du-sticky-actions">
             {hasHardBlocker && (
               <span className="du-chip du-chip--err">已拦截一键升级：请先修复主机阻塞项</span>
             )}

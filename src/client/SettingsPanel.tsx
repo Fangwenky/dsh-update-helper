@@ -493,113 +493,115 @@ export function SettingsPanel({
 
   return (
     <div className="du-root du-panel">
-      {noticeMessage && (
-        <div className="du-scroll" style={{ flex: 'none', paddingBottom: 0 }}>
-          <div className="du-container">
-            <output className="du-banner du-banner--ok">
-              <div className="du-banner-body">{noticeMessage}</div>
-              <button
-                type="button"
-                className="du-btn du-btn--sm du-btn--ghost"
-                onClick={() => setNoticeMessage(null)}
-              >
-                关闭
-              </button>
-            </output>
-          </div>
-        </div>
-      )}
-
-      {isLoading && !status && view === 'dashboard' ? (
-        <div className="du-scroll">
-          <div className="du-container">
-            <output className="du-empty">正在加载 DeepSeek Harness 版本与插件健康状态…</output>
-          </div>
-        </div>
-      ) : view === 'preflight' && report ? (
-        <PreflightView
-          report={report}
-          isSubmitting={isSubmittingUpgrade}
-          errorMessage={errorMessage}
-          onBack={() => {
-            setErrorMessage(null);
-            setView('dashboard');
-          }}
-          onSubmitUpgrade={(planInput) => {
-            void handleSubmitUpgrade(planInput);
-          }}
-        />
-      ) : view === 'progress' && executionState ? (
-        <UpgradeProgressView
-          executionState={executionState}
-          api={api}
-          pollIntervalMs={pollIntervalMs}
-          isRollbackBusy={busySnapshotId !== null}
-          isIsolateBusy={isIsolatingFailed}
-          onStateChange={setExecutionState}
-          onBack={() => {
-            setErrorMessage(null);
-            setView('dashboard');
-            void loadStatus(true);
-          }}
-          onOpenSnapshots={() => setDrawerOpen(true)}
-          onRollback={(snapshotId) => {
-            void handleRollback(snapshotId);
-          }}
-          onIsolateFailedPlugins={(pkgs) => {
-            void handleIsolateFailedPlugins(pkgs);
-          }}
-        />
-      ) : status ? (
-        <DashboardView
-          status={status}
-          isRefreshing={isRefreshing}
-          isRunningPreflight={isRunningPreflight}
-          busyPackages={busyPackages}
-          busyQuarantinePackages={busyQuarantinePackages}
-          errorMessage={errorMessage}
-          onRefresh={() => {
-            void loadStatus(false);
-          }}
-          onOpenPreflight={() => {
-            void handleOpenPreflight({ forceRefresh: false });
-          }}
-          onOpenSnapshots={() => setDrawerOpen(true)}
-          onOpenProgress={executionState ? () => setView('progress') : undefined}
-          onTogglePlugin={(plugin, nextEnabled, force) => {
-            void handleTogglePlugin(plugin, nextEnabled, force);
-          }}
-          onTogglePin={(plugin) => {
-            void handleTogglePin(plugin);
-          }}
-          onUpdatePlugin={(plugin) => {
-            void handleUpdatePlugin(plugin);
-          }}
-          onCheckQuarantinedPlugin={(plugin, record) => {
-            void handleCheckQuarantinedPlugin(plugin, record);
-          }}
-        />
-      ) : (
-        <div className="du-scroll">
-          <div className="du-container">
-            <div className="du-banner du-banner--err" role="alert">
-              <div className="du-banner-body">
-                <span className="du-banner-title">无法加载更新与插件状态</span>
-                <span>{errorMessage ?? '请确认 dsh-update-helper 宿主服务已启动。'}</span>
-              </div>
-              <button
-                type="button"
-                className="du-btn du-btn--sm"
-                onClick={() => {
-                  void loadStatus(false);
-                }}
-              >
-                重试
-              </button>
+      <div className="du-panel-body">
+        {noticeMessage && (
+          <div className="du-scroll" style={{ flex: 'none', paddingBottom: 0 }}>
+            <div className="du-container">
+              <output className="du-banner du-banner--ok">
+                <div className="du-banner-body">{noticeMessage}</div>
+                <button
+                  type="button"
+                  className="du-btn du-btn--sm du-btn--ghost"
+                  onClick={() => setNoticeMessage(null)}
+                >
+                  关闭
+                </button>
+              </output>
             </div>
           </div>
-        </div>
-      )}
+        )}
+
+        {isLoading && !status && view === 'dashboard' ? (
+          <div className="du-scroll">
+            <div className="du-container">
+              <output className="du-empty">正在加载 DeepSeek Harness 版本与插件健康状态…</output>
+            </div>
+          </div>
+        ) : view === 'preflight' && report ? (
+          <PreflightView
+            report={report}
+            isSubmitting={isSubmittingUpgrade}
+            errorMessage={errorMessage}
+            onBack={() => {
+              setErrorMessage(null);
+              setView('dashboard');
+            }}
+            onSubmitUpgrade={(planInput) => {
+              void handleSubmitUpgrade(planInput);
+            }}
+          />
+        ) : view === 'progress' && executionState ? (
+          <UpgradeProgressView
+            executionState={executionState}
+            api={api}
+            pollIntervalMs={pollIntervalMs}
+            isRollbackBusy={busySnapshotId !== null}
+            isIsolateBusy={isIsolatingFailed}
+            onStateChange={setExecutionState}
+            onBack={() => {
+              setErrorMessage(null);
+              setView('dashboard');
+              void loadStatus(true);
+            }}
+            onOpenSnapshots={() => setDrawerOpen(true)}
+            onRollback={(snapshotId) => {
+              void handleRollback(snapshotId);
+            }}
+            onIsolateFailedPlugins={(pkgs) => {
+              void handleIsolateFailedPlugins(pkgs);
+            }}
+          />
+        ) : status ? (
+          <DashboardView
+            status={status}
+            isRefreshing={isRefreshing}
+            isRunningPreflight={isRunningPreflight}
+            busyPackages={busyPackages}
+            busyQuarantinePackages={busyQuarantinePackages}
+            errorMessage={errorMessage}
+            onRefresh={() => {
+              void loadStatus(false);
+            }}
+            onOpenPreflight={() => {
+              void handleOpenPreflight({ forceRefresh: false });
+            }}
+            onOpenSnapshots={() => setDrawerOpen(true)}
+            onOpenProgress={executionState ? () => setView('progress') : undefined}
+            onTogglePlugin={(plugin, nextEnabled, force) => {
+              void handleTogglePlugin(plugin, nextEnabled, force);
+            }}
+            onTogglePin={(plugin) => {
+              void handleTogglePin(plugin);
+            }}
+            onUpdatePlugin={(plugin) => {
+              void handleUpdatePlugin(plugin);
+            }}
+            onCheckQuarantinedPlugin={(plugin, record) => {
+              void handleCheckQuarantinedPlugin(plugin, record);
+            }}
+          />
+        ) : (
+          <div className="du-scroll">
+            <div className="du-container">
+              <div className="du-banner du-banner--err" role="alert">
+                <div className="du-banner-body">
+                  <span className="du-banner-title">无法加载更新与插件状态</span>
+                  <span>{errorMessage ?? '请确认 dsh-update-helper 宿主服务已启动。'}</span>
+                </div>
+                <button
+                  type="button"
+                  className="du-btn du-btn--sm"
+                  onClick={() => {
+                    void loadStatus(false);
+                  }}
+                >
+                  重试
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
 
       <SnapshotDrawer
         open={drawerOpen}

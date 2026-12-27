@@ -13,7 +13,7 @@ export const DU_STYLES = `
   box-sizing: border-box;
   font-family: var(--dsw-font-family, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif);
   color: var(--dsw-alias-label-primary, currentColor);
-  background: var(--dsw-alias-bg-base, transparent);
+  background: transparent;
   font-size: 13px;
   line-height: 20px;
   position: relative;
@@ -31,11 +31,19 @@ export const DU_STYLES = `
 .du-root.du-panel {
   display: flex;
   flex-direction: column;
-  min-height: 100%;
+}
+
+.du-root .du-panel-body {
+  container-type: inline-size;
+  container-name: du-panel;
+  min-width: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
 }
 
 .du-root .du-scroll {
-  flex: 1;
+  flex: 0 0 auto;
   padding: 30px 44px 28px;
   display: flex;
   flex-direction: column;
@@ -340,8 +348,8 @@ export const DU_STYLES = `
 }
 
 .du-root .du-status-info {
-  flex: 1;
-  min-width: 240px;
+  flex: 1 1 220px;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -455,6 +463,8 @@ export const DU_STYLES = `
   border-radius: 9px;
   background: var(--dsw-alias-bg-layer-2);
   border: 1px solid var(--dsw-alias-border-l1);
+  max-width: 100%;
+  flex-wrap: wrap;
 }
 
 .du-root .du-seg-tab {
@@ -674,7 +684,7 @@ export const DU_STYLES = `
 
 .du-root .du-stat-strip {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
   gap: 8px;
 }
 
@@ -687,20 +697,25 @@ export const DU_STYLES = `
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
 }
 
 .du-root .du-stat-label {
   font-size: 12px;
+  line-height: 18px;
   color: var(--dsw-alias-label-secondary);
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
 }
 
 .du-root .du-stat-value {
   font: 600 16px/1 var(--ds-font-family-code, monospace);
   font-variant-numeric: tabular-nums;
   color: var(--dsw-alias-label-primary);
+  flex: none;
+  white-space: nowrap;
 }
 
 .du-root .du-sdot {
@@ -808,8 +823,10 @@ export const DU_STYLES = `
 .du-root .du-sticky-foot {
   position: sticky;
   bottom: 0;
+  margin-top: 16px;
   background: var(--dsw-alias-bg-layer-1);
   border-top: 1px solid var(--dsw-alias-border-l2);
+  box-shadow: 0 -6px 16px color-mix(in srgb, var(--dsw-alias-bg-base) 55%, transparent);
   padding: 14px 44px;
   display: flex;
   justify-content: center;
@@ -819,6 +836,7 @@ export const DU_STYLES = `
 .du-root .du-sticky-inner {
   width: 100%;
   max-width: 860px;
+  min-width: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -826,10 +844,31 @@ export const DU_STYLES = `
   flex-wrap: wrap;
 }
 
+.du-root .du-sticky-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.du-root .du-sticky-inner .du-btn {
+  white-space: normal;
+  text-align: center;
+  min-height: 32px;
+  height: auto;
+  padding: 6px 13px;
+  max-width: 100%;
+  line-height: 1.35;
+}
+
 .du-root .du-snap-opt {
   display: flex;
   align-items: flex-start;
   gap: 9px;
+  flex: 1 1 240px;
+  min-width: 0;
   font-size: 12.5px;
   color: var(--dsw-alias-label-secondary);
   cursor: pointer;
@@ -999,7 +1038,7 @@ export const DU_STYLES = `
   background: var(--dsw-alias-bg-mask-1, color-mix(in srgb, var(--dsw-alias-label-primary) 35%, transparent));
   display: flex;
   justify-content: flex-end;
-  z-index: 1000;
+  z-index: 1100;
 }
 
 .du-root .du-drawer-scrim {
@@ -1264,13 +1303,37 @@ export const DU_STYLES = `
 
 @media (max-width: 900px) {
   .du-root .du-scroll {
-    padding: 20px 18px 24px;
+    padding: 4px 0 20px;
   }
   .du-root .du-sticky-foot {
-    padding: 12px 18px;
+    border: 1px solid var(--dsw-alias-border-l2);
+    border-radius: var(--dsw-radius-md, 12px);
+    padding: 12px 14px;
   }
   .du-root .du-stat-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .du-root .du-stat-tile {
+    min-width: 0;
+  }
+  .du-root .du-stat-label {
+    min-width: 0;
+    line-height: 18px;
+  }
+  .du-root .du-stat-value {
+    flex: none;
+    white-space: nowrap;
+  }
+  .du-root .du-status-info {
+    min-width: 0;
+    flex: 1 1 220px;
+  }
+  .du-root .du-seg-tabs {
+    max-width: 100%;
+    flex-wrap: wrap;
+  }
+  .du-root .du-pcard-main {
+    flex-wrap: wrap;
   }
   .du-root .du-status-acts {
     width: 100%;
@@ -1278,6 +1341,49 @@ export const DU_STYLES = `
   }
   .du-root .du-drawer {
     width: 100%;
+  }
+}
+
+@container du-panel (max-width: 720px) {
+  .du-root .du-scroll {
+    padding: 4px 0 20px;
+  }
+  .du-root .du-sticky-foot {
+    border: 1px solid var(--dsw-alias-border-l2);
+    border-radius: var(--dsw-radius-md, 12px);
+    padding: 12px 14px;
+  }
+  .du-root .du-stat-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .du-root .du-stat-tile {
+    min-width: 0;
+  }
+  .du-root .du-stat-label {
+    min-width: 0;
+    line-height: 18px;
+  }
+  .du-root .du-stat-value {
+    flex: none;
+    white-space: nowrap;
+  }
+  .du-root .du-status-info {
+    min-width: 0;
+    flex: 1 1 220px;
+  }
+  .du-root .du-seg-tabs {
+    max-width: 100%;
+    flex-wrap: wrap;
+  }
+  .du-root .du-status-acts {
+    width: 100%;
+    justify-content: flex-start;
+  }
+}
+
+@container du-panel (max-width: 640px) {
+  .du-root .du-pcard-main {
+    flex-wrap: wrap;
   }
 }
 

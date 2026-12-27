@@ -462,4 +462,38 @@ describe('SettingsPanel lifecycle, zero-loop guard, and end-to-end flow', () => 
       autoRollback: true,
     });
   });
+
+  it('wraps panel content in .du-panel-body while keeping SnapshotDrawer outside .du-panel-body for fixed-position safety', async () => {
+    const user = userEvent.setup();
+    const { report, statusDto, plan, execState } = createPanelFixtures();
+
+    const mockApi: UpdateHelperApiClient = {
+      getStatus: vi.fn().mockResolvedValue({ ...statusDto, executionState: null }),
+      runPreflight: vi.fn().mockResolvedValue(report),
+      togglePlugin: vi.fn().mockResolvedValue({ packageName: 'demo', enabled: false }),
+      setPluginPinned: vi.fn().mockResolvedValue({ packageName: 'demo', pinned: true }),
+      restoreQuarantined: vi.fn().mockResolvedValue({ restored: [], failed: [] }),
+      listSnapshots: vi.fn().mockResolvedValue([]),
+      createSnapshot: vi.fn(),
+      rollback: vi.fn(),
+      createPlan: vi.fn().mockResolvedValue(plan),
+      applyPlan: vi.fn().mockResolvedValue(execState),
+      getExecutionState: vi.fn().mockResolvedValue(execState),
+    };
+
+    const { container } = render(<SettingsPanel api={mockApi} />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'DSH 更新助手' })).toBeTruthy();
+    });
+
+    const panelBody = container.querySelector('.du-root.du-panel > .du-panel-body');
+    expect(panelBody).toBeTruthy();
+    expect(panelBody?.querySelector('.du-scroll')).toBeTruthy();
+
+    await user.click(screen.getByRole('button', { name: /历史快照/ }));
+    const drawerBackdrop = container.querySelector('.du-root.du-panel > .du-drawer-backdrop');
+    expect(drawerBackdrop).toBeTruthy();
+    expect(panelBody?.contains(drawerBackdrop)).toBe(false);
+  });
 });

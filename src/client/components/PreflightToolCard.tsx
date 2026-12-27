@@ -628,7 +628,7 @@ export function PreflightToolCard(props: PreflightToolCardProps): React.ReactEle
         <output className="du-banner du-banner--warn">
           <div className="du-banner-body">
             <span className="du-banner-title">安全更新体检暂未返回结构化结果</span>
-            <span>{fallbackMessage ?? '请前往设置页「更新与插件管理」重新运行体检。'}</span>
+            <span>{fallbackMessage ?? '请前往设置页「DSH 更新助手」重新运行体检。'}</span>
           </div>
         </output>
       </div>
