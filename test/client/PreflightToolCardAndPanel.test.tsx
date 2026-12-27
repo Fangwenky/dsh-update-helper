@@ -12,6 +12,7 @@ import {
 } from '../../src/client/api.js';
 import { PreflightToolCard } from '../../src/client/components/PreflightToolCard.js';
 import { SettingsPanel } from '../../src/client/SettingsPanel.js';
+import { DU_STYLE_ATTRIBUTE } from '../../src/client/styles.js';
 
 afterEach(() => {
   cleanup();
@@ -495,5 +496,71 @@ describe('SettingsPanel lifecycle, zero-loop guard, and end-to-end flow', () => 
     const drawerBackdrop = container.querySelector('.du-root.du-panel > .du-drawer-backdrop');
     expect(drawerBackdrop).toBeTruthy();
     expect(panelBody?.contains(drawerBackdrop)).toBe(false);
+  });
+
+  it('injects docked flat-bottom .du-sticky-foot and 26px opaque ::after skirt inside both @container and @media narrow blocks', async () => {
+    const { report, statusDto, plan, execState } = createPanelFixtures();
+
+    const mockApi: UpdateHelperApiClient = {
+      getStatus: vi.fn().mockResolvedValue({ ...statusDto, executionState: null }),
+      runPreflight: vi.fn().mockResolvedValue(report),
+      togglePlugin: vi.fn().mockResolvedValue({ packageName: 'demo', enabled: false }),
+      setPluginPinned: vi.fn().mockResolvedValue({ packageName: 'demo', pinned: true }),
+      restoreQuarantined: vi.fn().mockResolvedValue({ restored: [], failed: [] }),
+      listSnapshots: vi.fn().mockResolvedValue([]),
+      createSnapshot: vi.fn(),
+      rollback: vi.fn(),
+      createPlan: vi.fn().mockResolvedValue(plan),
+      applyPlan: vi.fn().mockResolvedValue(execState),
+      getExecutionState: vi.fn().mockResolvedValue(execState),
+    };
+
+    render(<SettingsPanel api={mockApi} />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'DSH 更新助手' })).toBeTruthy();
+    });
+
+    const styleEl = document.head.querySelector<HTMLStyleElement>(`style[${DU_STYLE_ATTRIBUTE}]`);
+    expect(styleEl).toBeTruthy();
+    const css = styleEl?.textContent ?? '';
+
+    // Base sticky-foot keeps sticky anchor positioning so ::after is anchored directly to it.
+    expect(css).toMatch(
+      /\.du-root\s+\.du-sticky-foot\s*\{[^}]*position:\s*sticky;[^}]*bottom:\s*0;[^}]*z-index:\s*10;/,
+    );
+
+    const extractAtRuleBlock = (source: string, header: string): string => {
+      const startIdx = source.indexOf(header);
+      expect(startIdx).toBeGreaterThanOrEqual(0);
+      const openBraceIdx = source.indexOf('{', startIdx);
+      expect(openBraceIdx).toBeGreaterThan(startIdx);
+      let depth = 0;
+      for (let i = openBraceIdx; i < source.length; i += 1) {
+        if (source[i] === '{') depth += 1;
+        else if (source[i] === '}') {
+          depth -= 1;
+          if (depth === 0) {
+            return source.slice(openBraceIdx + 1, i);
+          }
+        }
+      }
+      throw new Error(`Unclosed CSS block for ${header}`);
+    };
+
+    for (const blockHeader of [
+      '@container du-panel (max-width: 720px)',
+      '@media (max-width: 900px)',
+    ]) {
+      const block = extractAtRuleBlock(css, blockHeader);
+
+      expect(block).toMatch(
+        /\.du-root\s+\.du-sticky-foot\s*\{[^}]*border:\s*1px solid var\(--dsw-alias-border-l2\);[^}]*border-bottom:\s*none;[^}]*border-radius:\s*var\(--dsw-radius-md,\s*12px\)\s+var\(--dsw-radius-md,\s*12px\)\s+0\s+0;/,
+      );
+
+      expect(block).toMatch(
+        /\.du-root\s+\.du-sticky-foot::after\s*\{[^}]*content:\s*'';[^}]*position:\s*absolute;[^}]*left:\s*-1px;[^}]*right:\s*-1px;[^}]*top:\s*100%;[^}]*height:\s*26px;[^}]*background:\s*var\(--dsw-alias-bg-layer-1\);[^}]*border-left:\s*1px solid var\(--dsw-alias-border-l2\);[^}]*border-right:\s*1px solid var\(--dsw-alias-border-l2\);[^}]*pointer-events:\s*none;/,
+      );
+    }
   });
 });
