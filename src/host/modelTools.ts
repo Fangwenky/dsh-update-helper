@@ -40,6 +40,7 @@ import {
 const VALID_CHANNELS = new Set<DshReleaseChannel>(['latest', 'next', 'alpha', 'nightly', 'custom']);
 const LOCK_ERROR_CODES = new Set(['LOCK_CONFLICT', 'LOCK_HELD', 'ELOCKED', 'CONCURRENT_OPERATION']);
 const MAX_NOTE_LENGTH = 500;
+const MAX_PLUGIN_UPDATE_ITEMS = 50;
 
 export interface ToolApprovalRequest {
   readonly toolName: string;
@@ -553,9 +554,9 @@ function buildRollbackDiff(
 }
 
 /**
- * Builds all 6 canonical `update_helper_*` Model Tools:
+ * Builds all 7 canonical `update_helper_*` Model Tools:
  * - 3 read-only tools (`status`, `preflight`, `explain_issue`)
- * - 3 approval-gated write tools (`snapshot`, `apply_plan`, `rollback`)
+ * - 4 approval-gated write tools (`snapshot`, `apply_plan`, `rollback`, `update_plugins`)
  */
 export function createModelTools(deps: ModelToolsDependencies): readonly DshModelToolDefinition[] {
   const state = deps.state ?? createHostRuntimeState();
@@ -606,8 +607,39 @@ export function createModelTools(deps: ModelToolsDependencies): readonly DshMode
           channel: preferences.preferredChannel ?? env.dshChannel,
         });
 
-        const latestReport = state.getLatestReport(env.activeProfile);
+        let latestReport = state.getLatestReport(env.activeProfile);
+        if (!latestReport) {
+          try {
+            latestReport = await deps.preflight.runPreflight({
+              profile: env.activeProfile,
+              targetDshVersion: releaseInfo.version,
+              offline: releaseInfo.offlineDegraded,
+            });
+            state.recordReport(latestReport);
+          } catch {
+            latestReport = null;
+          }
+        }
         const latestSnapshot = snapshots[0] ?? null;
+
+        const updatablePlugins = (latestReport?.plugins ?? [])
+          .filter((plugin) => !plugin.quarantined && plugin.availableUpdate !== undefined)
+          .map((plugin) => ({
+            packageName: plugin.packageName,
+            currentVersion: plugin.currentVersion,
+            latestCompatibleVersion: plugin.availableUpdate?.latestCompatibleVersion ?? null,
+            latestVersion: plugin.availableUpdate?.latestVersion ?? null,
+            compatibleWithCurrentDsh: plugin.availableUpdate?.compatibleWithCurrentDsh ?? false,
+            ...(plugin.availableUpdate?.incompatibilityReason !== undefined
+              ? { incompatibilityReason: plugin.availableUpdate.incompatibilityReason }
+              : {}),
+            pinned: plugin.pinned,
+            source:
+              plugin.availableUpdate?.source ?? (plugin.source === 'github' ? 'github' : 'npm'),
+          }));
+        const updatablePluginsCount = updatablePlugins.filter(
+          (item) => item.compatibleWithCurrentDsh && item.latestCompatibleVersion !== null,
+        ).length;
 
         return {
           degraded: false,
@@ -623,6 +655,8 @@ export function createModelTools(deps: ModelToolsDependencies): readonly DshMode
             canSelfUpgradeHostBinary: env.canSelfUpgradeHostBinary,
           },
           target: buildUpgradeTargetInfo(env.dshVersion, releaseInfo),
+          updatablePluginsCount,
+          updatablePlugins,
           pluginSummary: latestReport
             ? {
                 ...latestReport.counts,
@@ -1192,7 +1226,345 @@ export function createModelTools(deps: ModelToolsDependencies): readonly DshMode
     ),
   });
 
-  return [statusTool, preflightTool, explainIssueTool, snapshotTool, applyPlanTool, rollbackTool];
+  const updatePluginsTool: DshModelToolDefinition = withDshToolMetadata({
+    name: MODEL_TOOL_NAMES.UPDATE_PLUGINS,
+    description:
+      'Safely update one or more installed DSH plugins independently (without modifying DSH host binaries) using an automatic pre-update snapshot and rollback protection. Strictly requires explicit user approval.',
+    readOnly: false,
+    requiresApproval: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        plugins: {
+          type: 'array',
+          description: 'Optional list of specific plugin npm package names to update.',
+        },
+        all: {
+          type: 'boolean',
+          description:
+            'When true, update all compatible, unpinned, non-quarantined, non-readonly plugins with available updates.',
+        },
+        profile: {
+          type: 'string',
+          description: 'Optional DSH profile name.',
+        },
+        createSnapshot: {
+          type: 'boolean',
+          description:
+            'Create an automatic pre-update snapshot before mutating plugins (default: true).',
+        },
+        autoRollback: {
+          type: 'boolean',
+          description:
+            'Automatically roll back to the pre-update snapshot on failure (default: true).',
+        },
+        respectPinned: {
+          type: 'boolean',
+          description:
+            'Skip pinned plugins during update (defaults to true when all: true, false when explicit plugins are specified).',
+        },
+        approved: {
+          type: 'boolean',
+          description:
+            'Explicit user confirmation flag for executing the previewed plugin updates.',
+        },
+      },
+      additionalProperties: false,
+    },
+    execute: wrapToolExecute(
+      { isWriteTool: true, toolName: MODEL_TOOL_NAMES.UPDATE_PLUGINS, logger: deps.logger },
+      async (rawInput, context) => {
+        const input = asRecord(rawInput);
+        const profile = parseOptionalProfile(input.profile);
+        const all = parseOptionalBoolean(input.all, 'all') ?? false;
+        const createSnapshot = parseOptionalBoolean(input.createSnapshot, 'createSnapshot') ?? true;
+        const autoRollback = parseOptionalBoolean(input.autoRollback, 'autoRollback') ?? true;
+        const respectPinned = parseOptionalBoolean(input.respectPinned, 'respectPinned');
+        const inputApproved = parseOptionalBoolean(input.approved, 'approved');
+
+        const requestedPlugins: string[] = [];
+        if (input.plugins !== undefined) {
+          if (!Array.isArray(input.plugins)) {
+            throw new ToolInputError(
+              'INVALID_REQUEST',
+              'plugins must be an array of package names.',
+            );
+          }
+          if (input.plugins.length > MAX_PLUGIN_UPDATE_ITEMS) {
+            throw new ToolInputError(
+              'INVALID_REQUEST',
+              `plugins exceeds maximum batch size of ${MAX_PLUGIN_UPDATE_ITEMS}.`,
+            );
+          }
+          const seen = new Set<string>();
+          for (const entry of input.plugins) {
+            if (typeof entry !== 'string') {
+              throw new SecurityValidationError(
+                'INVALID_NPM_PACKAGE_NAME',
+                'Every entry in plugins must be a string.',
+              );
+            }
+            const safePkg = validateNpmPackageName(entry);
+            if (!seen.has(safePkg)) {
+              seen.add(safePkg);
+              requestedPlugins.push(safePkg);
+            }
+          }
+        }
+
+        if (!all && requestedPlugins.length === 0) {
+          return {
+            executed: false,
+            code: 'INVALID_REQUEST',
+            message: 'Specify plugins (non-empty package name array) or all: true.',
+          };
+        }
+
+        if (!deps.preflight || !deps.tx || typeof deps.tx.updatePlugins !== 'function') {
+          return {
+            executed: false,
+            degraded: true,
+            code: 'SERVICE_UNAVAILABLE',
+            message:
+              'PreflightService or TransactionService.updatePlugins is not available; cannot update plugins in degraded mode.',
+          };
+        }
+
+        const env = await deps.preflight.detectEnvironment(profile ? { profile } : undefined);
+        let report = state.getLatestReport(env.activeProfile);
+        if (!report) {
+          report = await deps.preflight.runPreflight({ profile: env.activeProfile });
+          state.recordReport(report);
+        }
+
+        const effectiveRespectPinned = respectPinned ?? all;
+        const pluginByName = new Map(
+          report.plugins.map((assessment) => [assessment.packageName, assessment]),
+        );
+
+        const plannedUpdates: Array<{
+          readonly packageName: string;
+          readonly fromVersion: string;
+          readonly toVersion: string;
+          readonly source: 'npm' | 'github';
+        }> = [];
+        const skippedPlugins: Array<{ readonly packageName: string; readonly reason: string }> = [];
+        const incompatiblePlugins: Array<{
+          readonly packageName: string;
+          readonly currentVersion: string;
+          readonly latestVersion: string | null;
+          readonly reason: string;
+        }> = [];
+
+        if (all) {
+          for (const plugin of report.plugins) {
+            if (plugin.quarantined) {
+              continue;
+            }
+            if (
+              plugin.source === 'home-readonly' ||
+              plugin.source === 'local-link' ||
+              plugin.source === 'tarball'
+            ) {
+              continue;
+            }
+            const available = plugin.availableUpdate;
+            if (!available) {
+              continue;
+            }
+            if (!available.compatibleWithCurrentDsh || !available.latestCompatibleVersion) {
+              skippedPlugins.push({
+                packageName: plugin.packageName,
+                reason:
+                  available.incompatibilityReason ??
+                  `Latest version requires a different DSH version (current DSH: ${env.dshVersion}).`,
+              });
+              continue;
+            }
+            if (effectiveRespectPinned && plugin.pinned) {
+              skippedPlugins.push({
+                packageName: plugin.packageName,
+                reason: 'Plugin is pinned; skipped because respectPinned is enabled.',
+              });
+              continue;
+            }
+            plannedUpdates.push({
+              packageName: plugin.packageName,
+              fromVersion: plugin.currentVersion,
+              toVersion: available.latestCompatibleVersion,
+              source: available.source,
+            });
+          }
+        } else {
+          for (const pkgName of requestedPlugins) {
+            const plugin = pluginByName.get(pkgName);
+            if (!plugin) {
+              skippedPlugins.push({
+                packageName: pkgName,
+                reason: `Plugin '${pkgName}' is not installed in profile '${env.activeProfile}'.`,
+              });
+              continue;
+            }
+            if (
+              plugin.source === 'home-readonly' ||
+              plugin.source === 'local-link' ||
+              plugin.source === 'tarball'
+            ) {
+              skippedPlugins.push({
+                packageName: pkgName,
+                reason: `Plugin source '${plugin.source}' does not support automatic updates.`,
+              });
+              continue;
+            }
+            if (plugin.quarantined) {
+              skippedPlugins.push({
+                packageName: pkgName,
+                reason: 'Plugin is currently quarantined; restore it before updating.',
+              });
+              continue;
+            }
+            if (effectiveRespectPinned && plugin.pinned) {
+              skippedPlugins.push({
+                packageName: pkgName,
+                reason: 'Plugin is pinned; skipped because respectPinned is enabled.',
+              });
+              continue;
+            }
+            const available = plugin.availableUpdate;
+            if (
+              available &&
+              (!available.compatibleWithCurrentDsh || !available.latestCompatibleVersion)
+            ) {
+              incompatiblePlugins.push({
+                packageName: pkgName,
+                currentVersion: plugin.currentVersion,
+                latestVersion: available.latestVersion ?? null,
+                reason:
+                  available.incompatibilityReason ??
+                  `Available update is incompatible with current DSH ${env.dshVersion}.`,
+              });
+              continue;
+            }
+            if (!available?.latestCompatibleVersion) {
+              skippedPlugins.push({
+                packageName: pkgName,
+                reason: 'Plugin is already at the latest compatible version.',
+              });
+              continue;
+            }
+            plannedUpdates.push({
+              packageName: pkgName,
+              fromVersion: plugin.currentVersion,
+              toVersion: available.latestCompatibleVersion,
+              source: available.source,
+            });
+          }
+        }
+
+        if (incompatiblePlugins.length > 0) {
+          return {
+            executed: false,
+            code: 'INCOMPATIBLE_PLUGIN_UPDATE',
+            profile: env.activeProfile,
+            incompatiblePlugins,
+            message:
+              'Refused to update plugin(s) whose newer release is incompatible with the current DeepSeek Harness version.',
+          };
+        }
+
+        if (plannedUpdates.length === 0) {
+          return {
+            executed: false,
+            ok: true,
+            code: 'NO_UPDATES_AVAILABLE',
+            profile: env.activeProfile,
+            updates: [],
+            skipped: skippedPlugins,
+            message: 'No compatible plugin updates are available for the current DSH version.',
+          };
+        }
+
+        const preview = {
+          action: 'update-plugins',
+          profile: env.activeProfile,
+          currentDshVersion: env.dshVersion,
+          createSnapshot,
+          autoRollback,
+          respectPinned: effectiveRespectPinned,
+          snapshotProtectionNotice: createSnapshot
+            ? 'An automatic zero-secret control-plane snapshot will be created before updating plugins, with automatic rollback on failure.'
+            : 'Automatic pre-update snapshot creation is disabled for this request.',
+          updates: plannedUpdates.map((item) => ({
+            packageName: item.packageName,
+            fromVersion: item.fromVersion,
+            toVersion: item.toVersion,
+            transition: `${item.fromVersion} → ${item.toVersion}`,
+            source: item.source,
+          })),
+          skipped: skippedPlugins,
+        };
+
+        const hasHostApprovalMechanism =
+          context?.approved !== undefined ||
+          typeof context?.requestApproval === 'function' ||
+          typeof context?.confirm === 'function' ||
+          typeof context?.askApproval === 'function' ||
+          typeof deps.approvalHook === 'function';
+
+        const approved = hasHostApprovalMechanism
+          ? await checkExplicitApproval(
+              context,
+              deps.approvalHook,
+              {
+                toolName: MODEL_TOOL_NAMES.UPDATE_PLUGINS,
+                summary: `Update ${plannedUpdates.length} plugin(s) in profile ${env.activeProfile}: ${plannedUpdates.map((u) => `${u.packageName} (${u.fromVersion} -> ${u.toVersion})`).join(', ')}`,
+                details: preview,
+              },
+              deps.logger,
+            )
+          : inputApproved === true;
+
+        if (!approved) {
+          return {
+            executed: false,
+            requiresApproval: true,
+            code: 'APPROVAL_REQUIRED',
+            preview,
+            message:
+              'Explicit user approval is required before updating plugins. Review the planned version transitions, skipped plugins, and snapshot protection notice with the user first.',
+          };
+        }
+
+        const result = await deps.tx.updatePlugins({
+          profile: env.activeProfile,
+          plugins: plannedUpdates.map((item) => ({
+            packageName: item.packageName,
+            targetVersion: item.toVersion,
+            source: item.source,
+          })),
+          createSnapshot,
+          autoRollback,
+          respectPinned: effectiveRespectPinned,
+          approvedByUser: true,
+        });
+        state.invalidateReports(env.activeProfile);
+        return {
+          executed: true,
+          result,
+        };
+      },
+    ),
+  });
+
+  return [
+    statusTool,
+    preflightTool,
+    explainIssueTool,
+    snapshotTool,
+    applyPlanTool,
+    rollbackTool,
+    updatePluginsTool,
+  ];
 }
 
 function invokeDisposable(disposable: unknown): void {
@@ -1261,7 +1633,7 @@ function tryResolveDshDefineToolSync(): DefineToolResolution {
 }
 
 /**
- * Registers all 6 `update_helper_*` Model Tools on a DSH tools service and returns a teardown handle.
+ * Registers all 7 `update_helper_*` Model Tools on a DSH tools service and returns a teardown handle.
  * - For real DSH `ctx.tools.register`, wraps tools with `@deepseek-ai/dsh-tools`'s `defineTool(...)`
  *   when installed (optional soft dependency, zero error when absent) and otherwise registers
  *   structurally `defineTool`-compatible definitions with `parameters`, `output.render`, and `execute`.

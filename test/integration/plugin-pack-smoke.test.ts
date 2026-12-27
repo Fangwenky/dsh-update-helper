@@ -250,8 +250,8 @@ describe('Build, Runtime & Distribution Packaging Smoke', () => {
 
       const handle = hostMod.apply(mockCtx, { autoResumeDesktopPlan: false });
       expect(handle.degraded).toBe(false);
-      expect(registeredRoutes).toHaveLength(11);
-      expect(registeredTools).toHaveLength(6);
+      expect(registeredRoutes).toHaveLength(12);
+      expect(registeredTools).toHaveLength(7);
       handle.dispose();
     } finally {
       if (prevDshHome === undefined) {
