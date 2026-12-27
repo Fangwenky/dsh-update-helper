@@ -12,11 +12,13 @@ import {
   type RestoreQuarantinedResult,
   type RollbackRequestDto,
   type StatusResponseDto,
+  type UpdatePluginsRequestDto,
 } from '../core/contracts.js';
 import type {
   PreflightReport,
   RollbackResult,
   SnapshotManifest,
+  UpdatePluginsResult,
   UpgradeExecutionState,
   UpgradePlan,
 } from '../core/types.js';
@@ -26,8 +28,12 @@ export interface ApiCallOptions {
   readonly signal?: AbortSignal;
 }
 
+export type ApiRequestOptions = ApiCallOptions;
+
 export interface UpdateHelperApiClient {
-  getStatus(options?: ApiCallOptions & { readonly profile?: string }): Promise<StatusResponseDto>;
+  getStatus(
+    options?: ApiCallOptions & { readonly profile?: string; readonly forceRefresh?: boolean },
+  ): Promise<StatusResponseDto>;
   runPreflight(input?: PreflightRequestDto, options?: ApiCallOptions): Promise<PreflightReport>;
   togglePlugin(
     input: PluginToggleRequestDto,
@@ -37,6 +43,10 @@ export interface UpdateHelperApiClient {
     input: PluginPinRequestDto,
     options?: ApiCallOptions,
   ): Promise<{ readonly packageName: string; readonly pinned: boolean }>;
+  updatePlugins(
+    input: UpdatePluginsRequestDto,
+    options?: ApiRequestOptions,
+  ): Promise<UpdatePluginsResult>;
   restoreQuarantined(
     input: QuarantineRestoreRequestDto,
     options?: ApiCallOptions,
@@ -357,6 +367,7 @@ export function createApiClient(options: CreateApiClientOptions = {}): UpdateHel
     getStatus(callOptions) {
       return requestJson<StatusResponseDto>('GET', API_ROUTES.STATUS, undefined, callOptions, {
         profile: callOptions?.profile,
+        forceRefresh: callOptions?.forceRefresh ? 'true' : undefined,
       });
     },
     runPreflight(input, callOptions) {
@@ -377,6 +388,9 @@ export function createApiClient(options: CreateApiClientOptions = {}): UpdateHel
         input,
         callOptions,
       );
+    },
+    updatePlugins(input, callOptions) {
+      return requestJson<UpdatePluginsResult>('POST', API_ROUTES.PLUGIN_UPDATE, input, callOptions);
     },
     restoreQuarantined(input, callOptions) {
       return requestJson<RestoreQuarantinedResult>(

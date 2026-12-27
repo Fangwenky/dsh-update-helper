@@ -383,7 +383,7 @@ describe('createApiClient & URL sanitizer', () => {
     });
   }
 
-  it('invokes all 11 API endpoints with same-origin credentials and AbortSignal', async () => {
+  it('invokes all 12 API endpoints with same-origin credentials and AbortSignal', async () => {
     const calls: Array<{ url: string; init: RequestInit | undefined }> = [];
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
@@ -404,6 +404,11 @@ describe('createApiClient & URL sanitizer', () => {
     await api.runPreflight({ targetDshVersion: '0.4.0' }, { signal: controller.signal });
     await api.togglePlugin({ packageName: 'demo-plugin', enabled: false });
     await api.setPluginPinned({ packageName: 'demo-plugin', pinned: true });
+    await api.updatePlugins({
+      plugins: [{ packageName: 'demo-plugin', targetVersion: '1.2.0', source: 'npm' }],
+      createSnapshot: true,
+      autoRollback: true,
+    });
     await api.restoreQuarantined({ packageNames: ['demo-plugin'], upgradeBeforeRestore: true });
     await api.listSnapshots({ profile: 'desktop' });
     await api.createSnapshot({ note: 'manual' });
@@ -417,7 +422,7 @@ describe('createApiClient & URL sanitizer', () => {
     const execState = await api.getExecutionState();
 
     expect(execState).toBeNull();
-    expect(calls).toHaveLength(11);
+    expect(calls).toHaveLength(12);
     expect(calls[0]?.url).toBe(`${API_ROUTES.STATUS}?profile=desktop`);
     expect(calls[0]?.init?.credentials).toBe('same-origin');
     expect(calls[0]?.init?.signal).toBe(controller.signal);
@@ -425,13 +430,14 @@ describe('createApiClient & URL sanitizer', () => {
     expect(calls[1]?.init?.method).toBe('POST');
     expect(calls[2]?.url).toBe(API_ROUTES.PLUGIN_TOGGLE);
     expect(calls[3]?.url).toBe(API_ROUTES.PLUGIN_PIN);
-    expect(calls[4]?.url).toBe(API_ROUTES.QUARANTINE_RESTORE);
-    expect(calls[5]?.url).toBe(`${API_ROUTES.SNAPSHOTS}?profile=desktop`);
-    expect(calls[6]?.url).toBe(API_ROUTES.SNAPSHOTS);
-    expect(calls[7]?.url).toBe(API_ROUTES.ROLLBACK);
-    expect(calls[8]?.url).toBe(API_ROUTES.PLAN);
-    expect(calls[9]?.url).toBe(API_ROUTES.APPLY);
-    expect(calls[10]?.url).toBe(API_ROUTES.EXECUTION_STATE);
+    expect(calls[4]?.url).toBe(API_ROUTES.PLUGIN_UPDATE);
+    expect(calls[5]?.url).toBe(API_ROUTES.QUARANTINE_RESTORE);
+    expect(calls[6]?.url).toBe(`${API_ROUTES.SNAPSHOTS}?profile=desktop`);
+    expect(calls[7]?.url).toBe(API_ROUTES.SNAPSHOTS);
+    expect(calls[8]?.url).toBe(API_ROUTES.ROLLBACK);
+    expect(calls[9]?.url).toBe(API_ROUTES.PLAN);
+    expect(calls[10]?.url).toBe(API_ROUTES.APPLY);
+    expect(calls[11]?.url).toBe(API_ROUTES.EXECUTION_STATE);
   });
 
   it('unwraps Lane C { executionState } and { snapshots } response envelopes alongside bare payloads', async () => {

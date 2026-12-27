@@ -61,7 +61,11 @@ export function SettingsPanel({
   const [isSubmittingUpgrade, setIsSubmittingUpgrade] = React.useState(false);
   const [isCreatingSnapshot, setIsCreatingSnapshot] = React.useState(false);
   const [isIsolatingFailed, setIsIsolatingFailed] = React.useState(false);
+  const [isBatchUpdatingPlugins, setIsBatchUpdatingPlugins] = React.useState(false);
   const [busyPackages, setBusyPackages] = React.useState<ReadonlySet<string>>(() => new Set());
+  const [updatingPackages, setUpdatingPackages] = React.useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
   const [busySnapshotId, setBusySnapshotId] = React.useState<string | null>(null);
   const [busyQuarantinePackages, setBusyQuarantinePackages] = React.useState<ReadonlySet<string>>(
     () => new Set(),
@@ -76,6 +80,7 @@ export function SettingsPanel({
   const statusSeqRef = React.useRef(0);
   const preflightAbortRef = React.useRef<AbortController | null>(null);
   const preflightSeqRef = React.useRef(0);
+  const pluginUpdateInFlightRef = React.useRef(false);
 
   const statusRef = React.useRef<StatusResponseDto | null>(status);
   statusRef.current = status;
@@ -92,7 +97,7 @@ export function SettingsPanel({
   }, []);
 
   const loadStatus = React.useCallback(
-    async (silent = false): Promise<StatusResponseDto | null> => {
+    async (silent = false, forceRefresh = false): Promise<StatusResponseDto | null> => {
       statusAbortRef.current?.abort();
       const controller = new AbortController();
       statusAbortRef.current = controller;
@@ -104,7 +109,10 @@ export function SettingsPanel({
       }
 
       try {
-        const nextStatus = await api.getStatus({ signal: controller.signal });
+        const nextStatus = await api.getStatus({
+          signal: controller.signal,
+          ...(forceRefresh ? { forceRefresh: true } : {}),
+        });
         if (!mountedRef.current || controller.signal.aborted || seq !== statusSeqRef.current) {
           return null;
         }
@@ -317,6 +325,160 @@ export function SettingsPanel({
 
   const handleUpdatePlugin = async (_plugin: PluginCompatibilityAssessment): Promise<void> => {
     await handleOpenPreflight({ forceRefresh: false });
+  };
+
+  const formatStandaloneUpdateNotice = (
+    updated: readonly {
+      readonly packageName: string;
+      readonly fromVersion: string;
+      readonly toVersion: string;
+    }[],
+    skipped: readonly { readonly packageName: string; readonly reason: string }[],
+    snapshotId?: string,
+    restartRecommended = false,
+  ): string => {
+    const parts: string[] = [];
+    if (updated.length > 0) {
+      const summary = updated
+        .map((item) => `${item.packageName} (v${item.fromVersion} → v${item.toVersion})`)
+        .join('、');
+      parts.push(`已安全更新 ${updated.length} 个插件：${summary}`);
+    } else {
+      parts.push('本次无可更新的插件');
+    }
+    if (skipped.length > 0) {
+      const skippedSummary = skipped
+        .map((item) => `${item.packageName}（${item.reason}）`)
+        .join('、');
+      parts.push(`已跳过 ${skipped.length} 个：${skippedSummary}`);
+    }
+    if (snapshotId) {
+      parts.push(`自动快照：${snapshotId}`);
+    }
+    if (restartRecommended) {
+      parts.push('建议重载或重启 DSH 使新版本插件生效');
+    }
+    return `${parts.join('；')}。`;
+  };
+
+  const handleSafeUpdatePlugin = async (plugin: PluginCompatibilityAssessment): Promise<void> => {
+    const targetVersion = plugin.availableUpdate?.latestCompatibleVersion;
+    if (!targetVersion || pluginUpdateInFlightRef.current) {
+      return;
+    }
+    pluginUpdateInFlightRef.current = true;
+    setUpdatingPackages(new Set([plugin.packageName]));
+    setErrorMessage(null);
+    setNoticeMessage(null);
+    try {
+      const result = await api.updatePlugins({
+        profile: statusRef.current?.env.activeProfile,
+        plugins: [
+          {
+            packageName: plugin.packageName,
+            targetVersion,
+            source: plugin.availableUpdate?.source,
+          },
+        ],
+        createSnapshot: true,
+        autoRollback: true,
+        respectPinned: false,
+      });
+      if (!mountedRef.current) {
+        return;
+      }
+      if (result.success) {
+        setNoticeMessage(
+          formatStandaloneUpdateNotice(
+            result.updated,
+            result.skipped,
+            result.snapshotId,
+            result.restartRecommended,
+          ),
+        );
+      } else {
+        const failDetail =
+          result.failed.map((item) => `${item.packageName}: ${item.error}`).join('；') ||
+          result.error ||
+          '插件更新失败';
+        const rollbackHint = result.rolledBack
+          ? `（已自动回滚至快照 ${result.snapshotId ?? ''}）`
+          : '';
+        setErrorMessage(`安全更新插件失败${rollbackHint}：${failDetail}`);
+      }
+      await loadStatus(true);
+    } catch (error) {
+      if (mountedRef.current) {
+        setErrorMessage(formatErrorMessage(error, `安全更新 ${plugin.packageName} 失败`));
+      }
+    } finally {
+      pluginUpdateInFlightRef.current = false;
+      if (mountedRef.current) {
+        setUpdatingPackages(new Set());
+      }
+    }
+  };
+
+  const handleBatchUpdatePlugins = async (
+    plugins: readonly PluginCompatibilityAssessment[],
+  ): Promise<void> => {
+    const candidates = plugins.filter((plugin) =>
+      Boolean(plugin.availableUpdate?.latestCompatibleVersion),
+    );
+    if (candidates.length === 0 || pluginUpdateInFlightRef.current) {
+      return;
+    }
+    pluginUpdateInFlightRef.current = true;
+    setIsBatchUpdatingPlugins(true);
+    setUpdatingPackages(new Set(candidates.map((plugin) => plugin.packageName)));
+    setErrorMessage(null);
+    setNoticeMessage(null);
+    try {
+      const result = await api.updatePlugins({
+        profile: statusRef.current?.env.activeProfile,
+        plugins: candidates.map((plugin) => ({
+          packageName: plugin.packageName,
+          targetVersion: plugin.availableUpdate?.latestCompatibleVersion,
+          source: plugin.availableUpdate?.source,
+        })),
+        createSnapshot: true,
+        autoRollback: true,
+        respectPinned: true,
+      });
+      if (!mountedRef.current) {
+        return;
+      }
+      if (result.success) {
+        setNoticeMessage(
+          formatStandaloneUpdateNotice(
+            result.updated,
+            result.skipped,
+            result.snapshotId,
+            result.restartRecommended,
+          ),
+        );
+      } else {
+        const failDetail =
+          result.failed.map((item) => `${item.packageName}: ${item.error}`).join('；') ||
+          result.error ||
+          '批量插件更新失败';
+        const rollbackHint = result.rolledBack
+          ? `（已自动回滚至快照 ${result.snapshotId ?? ''}）`
+          : '';
+        setErrorMessage(`批量安全更新插件失败${rollbackHint}：${failDetail}`);
+      }
+      await loadStatus(true);
+    } catch (error) {
+      if (mountedRef.current) {
+        setErrorMessage(formatErrorMessage(error, '批量安全更新插件失败'));
+      }
+    } finally {
+      pluginUpdateInFlightRef.current = false;
+      if (mountedRef.current) {
+        setIsBatchUpdatingPlugins(false);
+        setUpdatingPackages(new Set());
+      }
+    }
   };
 
   const handleCheckQuarantinedPlugin = async (
@@ -556,11 +718,13 @@ export function SettingsPanel({
             status={status}
             isRefreshing={isRefreshing}
             isRunningPreflight={isRunningPreflight}
+            isUpdatingPlugins={isBatchUpdatingPlugins}
             busyPackages={busyPackages}
+            updatingPackages={updatingPackages}
             busyQuarantinePackages={busyQuarantinePackages}
             errorMessage={errorMessage}
             onRefresh={() => {
-              void loadStatus(false);
+              void loadStatus(false, true);
             }}
             onOpenPreflight={() => {
               void handleOpenPreflight({ forceRefresh: false });
@@ -575,6 +739,12 @@ export function SettingsPanel({
             }}
             onUpdatePlugin={(plugin) => {
               void handleUpdatePlugin(plugin);
+            }}
+            onSafeUpdatePlugin={(plugin) => {
+              void handleSafeUpdatePlugin(plugin);
+            }}
+            onBatchUpdatePlugins={(plugins) => {
+              void handleBatchUpdatePlugins(plugins);
             }}
             onCheckQuarantinedPlugin={(plugin, record) => {
               void handleCheckQuarantinedPlugin(plugin, record);

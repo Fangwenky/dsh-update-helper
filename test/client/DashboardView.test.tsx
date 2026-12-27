@@ -404,4 +404,159 @@ describe('DashboardView', () => {
     await user.click(screen.getByRole('button', { name: '锁定 dsh-agent-compare 版本' }));
     expect(onTogglePin).toHaveBeenCalledTimes(1);
   });
+
+  it('displays daily standalone plugin updates when DSH is already up-to-date, blocks blind incompatible updates, and supports batch safe update excluding pinned plugins', async () => {
+    const user = userEvent.setup();
+    const onSafeUpdatePlugin = vi.fn();
+    const onBatchUpdatePlugins = vi.fn();
+    const onOpenPreflight = vi.fn();
+
+    const upToDateStatus = createMockStatus({
+      target: {
+        currentVersion: '0.3.2',
+        targetVersion: '0.3.2',
+        channel: 'latest',
+        isUpToDate: true,
+        isDowngrade: false,
+        breakingChangesCount: 0,
+        offlineDegraded: false,
+        lastCheckedAt: '2026-12-27T05:00:00.000Z',
+      },
+      plugins: [
+        {
+          id: 'daily-ok',
+          packageName: 'dsh-daily-ok',
+          displayName: 'Daily OK',
+          source: 'npm',
+          currentVersion: '1.0.0',
+          enabled: true,
+          pinned: false,
+          quarantined: false,
+          fiberState: 'active',
+          risk: 'compatible',
+          reasons: ['声明支持 dsh >=0.3.0 <0.5.0'],
+          evidenceBadges: ['契约: engines.dsh'],
+          declaredDshRange: '>=0.3.0 <0.5.0',
+          availableUpdate: {
+            latestCompatibleVersion: '1.2.0',
+            latestVersion: '1.2.0',
+            source: 'npm',
+            compatibleWithCurrentDsh: true,
+          },
+          staticHits: [],
+          warnings: {
+            hasNativeAddon: false,
+            hasDoubleMount: false,
+            shadowsCorePackages: [],
+            overridesPresetOrProjection: false,
+          },
+          recommendedAction: 'keep',
+        },
+        {
+          id: 'daily-pinned',
+          packageName: 'dsh-daily-pinned',
+          displayName: 'Daily Pinned',
+          source: 'npm',
+          currentVersion: '2.0.0',
+          enabled: true,
+          pinned: true,
+          quarantined: false,
+          fiberState: 'active',
+          risk: 'compatible',
+          reasons: ['声明支持 dsh >=0.3.0 <0.5.0'],
+          evidenceBadges: ['契约: engines.dsh'],
+          declaredDshRange: '>=0.3.0 <0.5.0',
+          availableUpdate: {
+            latestCompatibleVersion: '2.1.0',
+            latestVersion: '2.1.0',
+            source: 'npm',
+            compatibleWithCurrentDsh: true,
+          },
+          staticHits: [],
+          warnings: {
+            hasNativeAddon: false,
+            hasDoubleMount: false,
+            shadowsCorePackages: [],
+            overridesPresetOrProjection: false,
+          },
+          recommendedAction: 'keep',
+        },
+        {
+          id: 'daily-future',
+          packageName: 'dsh-daily-future',
+          displayName: 'Daily Future',
+          source: 'npm',
+          currentVersion: '1.0.0',
+          enabled: true,
+          pinned: false,
+          quarantined: false,
+          fiberState: 'active',
+          risk: 'compatible',
+          reasons: ['当前版本兼容 v0.3.2'],
+          evidenceBadges: ['契约: engines.dsh'],
+          declaredDshRange: '>=0.3.0 <0.4.0',
+          availableUpdate: {
+            latestVersion: '3.0.0',
+            source: 'npm',
+            compatibleWithCurrentDsh: false,
+            incompatibilityReason: 'v3.0.0 requires DSH >=0.5.0 (current DSH: 0.3.2).',
+          },
+          staticHits: [],
+          warnings: {
+            hasNativeAddon: false,
+            hasDoubleMount: false,
+            shadowsCorePackages: [],
+            overridesPresetOrProjection: false,
+          },
+          recommendedAction: 'keep',
+        },
+      ],
+    });
+
+    render(
+      <div className="du-root">
+        <DashboardView
+          status={upToDateStatus}
+          onRefresh={vi.fn()}
+          onOpenPreflight={onOpenPreflight}
+          onOpenSnapshots={vi.fn()}
+          onTogglePlugin={vi.fn()}
+          onTogglePin={vi.fn()}
+          onUpdatePlugin={vi.fn()}
+          onSafeUpdatePlugin={onSafeUpdatePlugin}
+          onBatchUpdatePlugins={onBatchUpdatePlugins}
+          onCheckQuarantinedPlugin={vi.fn()}
+        />
+      </div>,
+    );
+
+    // DSH is up-to-date, yet "有更新" filter tab shows 2 compatible updatable plugins
+    const updatableTab = screen.getByRole('tab', { name: /有更新/ });
+    expect(updatableTab.textContent).toContain('2');
+
+    // Batch button counts ONLY unpinned compatible plugins (1: dsh-daily-ok, excluding pinned dsh-daily-pinned)
+    const batchBtn = screen.getByRole('button', { name: '安全更新插件 (1)' });
+    await user.click(batchBtn);
+    expect(onBatchUpdatePlugins).toHaveBeenCalledWith([
+      expect.objectContaining({ packageName: 'dsh-daily-ok' }),
+    ]);
+
+    // Incompatible newer version shows amber badge with title and NO blind update button
+    const amberBadge = screen.getByText('新版 v3.0.0 需更高 DSH');
+    expect(amberBadge.getAttribute('title')).toContain('>=0.5.0');
+    const futureRow = screen.getByText('dsh-daily-future').closest('li');
+    expect(futureRow).toBeTruthy();
+    expect(within(futureRow as HTMLElement).queryByRole('button', { name: '安全更新' })).toBeNull();
+    expect(within(futureRow as HTMLElement).queryByRole('button', { name: '更新' })).toBeNull();
+
+    // Compatible standalone update row shows version arrow + 有新版可升 pill + 安全更新 button
+    const okRow = screen.getByText('dsh-daily-ok').closest('li') as HTMLElement;
+    expect(okRow.textContent).toContain('v1.0.0 → v1.2.0');
+    expect(within(okRow).getByText('有新版可升')).toBeTruthy();
+    await user.click(within(okRow).getByRole('button', { name: '安全更新' }));
+    expect(onSafeUpdatePlugin).toHaveBeenCalledWith(
+      expect.objectContaining({ packageName: 'dsh-daily-ok' }),
+    );
+    expect(onOpenPreflight).not.toHaveBeenCalled();
+  });
 });

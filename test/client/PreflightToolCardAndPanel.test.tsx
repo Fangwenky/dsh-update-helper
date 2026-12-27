@@ -384,6 +384,16 @@ describe('SettingsPanel lifecycle, zero-loop guard, and end-to-end flow', () => 
       runPreflight: vi.fn().mockResolvedValue(report),
       togglePlugin: vi.fn().mockResolvedValue({ packageName: 'demo', enabled: false }),
       setPluginPinned: vi.fn().mockResolvedValue({ packageName: 'demo', pinned: true }),
+      updatePlugins: vi.fn().mockResolvedValue({
+        success: true,
+        profile: 'web',
+        snapshotId: 'snap-auto-1',
+        updated: [],
+        skipped: [],
+        failed: [],
+        rolledBack: false,
+        restartRecommended: false,
+      }),
       restoreQuarantined: vi.fn().mockResolvedValue({ restored: [], failed: [] }),
       listSnapshots: vi.fn().mockResolvedValue([]),
       createSnapshot: vi.fn(),
@@ -424,6 +434,16 @@ describe('SettingsPanel lifecycle, zero-loop guard, and end-to-end flow', () => 
       runPreflight: vi.fn().mockResolvedValue(report),
       togglePlugin: vi.fn().mockResolvedValue({ packageName: 'demo', enabled: false }),
       setPluginPinned: vi.fn().mockResolvedValue({ packageName: 'demo', pinned: true }),
+      updatePlugins: vi.fn().mockResolvedValue({
+        success: true,
+        profile: 'web',
+        snapshotId: 'snap-auto-1',
+        updated: [],
+        skipped: [],
+        failed: [],
+        rolledBack: false,
+        restartRecommended: false,
+      }),
       restoreQuarantined: vi.fn().mockResolvedValue({ restored: [], failed: [] }),
       listSnapshots: vi.fn().mockResolvedValue([]),
       createSnapshot: vi.fn(),
@@ -473,6 +493,16 @@ describe('SettingsPanel lifecycle, zero-loop guard, and end-to-end flow', () => 
       runPreflight: vi.fn().mockResolvedValue(report),
       togglePlugin: vi.fn().mockResolvedValue({ packageName: 'demo', enabled: false }),
       setPluginPinned: vi.fn().mockResolvedValue({ packageName: 'demo', pinned: true }),
+      updatePlugins: vi.fn().mockResolvedValue({
+        success: true,
+        profile: 'web',
+        snapshotId: 'snap-auto-1',
+        updated: [],
+        skipped: [],
+        failed: [],
+        rolledBack: false,
+        restartRecommended: false,
+      }),
       restoreQuarantined: vi.fn().mockResolvedValue({ restored: [], failed: [] }),
       listSnapshots: vi.fn().mockResolvedValue([]),
       createSnapshot: vi.fn(),
@@ -506,6 +536,16 @@ describe('SettingsPanel lifecycle, zero-loop guard, and end-to-end flow', () => 
       runPreflight: vi.fn().mockResolvedValue(report),
       togglePlugin: vi.fn().mockResolvedValue({ packageName: 'demo', enabled: false }),
       setPluginPinned: vi.fn().mockResolvedValue({ packageName: 'demo', pinned: true }),
+      updatePlugins: vi.fn().mockResolvedValue({
+        success: true,
+        profile: 'web',
+        snapshotId: 'snap-auto-1',
+        updated: [],
+        skipped: [],
+        failed: [],
+        rolledBack: false,
+        restartRecommended: false,
+      }),
       restoreQuarantined: vi.fn().mockResolvedValue({ restored: [], failed: [] }),
       listSnapshots: vi.fn().mockResolvedValue([]),
       createSnapshot: vi.fn(),
@@ -562,5 +602,172 @@ describe('SettingsPanel lifecycle, zero-loop guard, and end-to-end flow', () => 
         /\.du-root\s+\.du-sticky-foot::after\s*\{[^}]*content:\s*'';[^}]*position:\s*absolute;[^}]*left:\s*-1px;[^}]*right:\s*-1px;[^}]*top:\s*100%;[^}]*height:\s*26px;[^}]*background:\s*var\(--dsw-alias-bg-layer-1\);[^}]*border-left:\s*1px solid var\(--dsw-alias-border-l2\);[^}]*border-right:\s*1px solid var\(--dsw-alias-border-l2\);[^}]*pointer-events:\s*none;/,
       );
     }
+  });
+
+  it('executes single-plugin 安全更新 and batch 安全更新插件 directly via api.updatePlugins (never opening Preflight) and renders snapshot success banner', async () => {
+    const user = userEvent.setup();
+    const { report, statusDto, plan, execState } = createPanelFixtures();
+
+    const upToDateStatus: StatusResponseDto = {
+      ...statusDto,
+      executionState: null,
+      target: {
+        ...statusDto.target,
+        currentVersion: '0.3.2',
+        targetVersion: '0.3.2',
+        isUpToDate: true,
+        breakingChangesCount: 0,
+      },
+      plugins: [
+        {
+          id: 'daily-ok',
+          packageName: 'dsh-daily-ok',
+          displayName: 'Daily OK',
+          source: 'npm',
+          currentVersion: '1.0.0',
+          enabled: true,
+          pinned: false,
+          quarantined: false,
+          fiberState: 'active',
+          risk: 'compatible',
+          reasons: ['已兼容 v0.3.2'],
+          evidenceBadges: ['契约: engines.dsh'],
+          declaredDshRange: '>=0.3.0 <0.5.0',
+          availableUpdate: {
+            latestCompatibleVersion: '1.2.0',
+            latestVersion: '1.2.0',
+            source: 'npm',
+            compatibleWithCurrentDsh: true,
+          },
+          staticHits: [],
+          warnings: {
+            hasNativeAddon: false,
+            hasDoubleMount: false,
+            shadowsCorePackages: [],
+            overridesPresetOrProjection: false,
+          },
+          recommendedAction: 'keep',
+        },
+        {
+          id: 'daily-pinned',
+          packageName: 'dsh-daily-pinned',
+          displayName: 'Daily Pinned',
+          source: 'npm',
+          currentVersion: '2.0.0',
+          enabled: true,
+          pinned: true,
+          quarantined: false,
+          fiberState: 'active',
+          risk: 'compatible',
+          reasons: ['已兼容 v0.3.2'],
+          evidenceBadges: ['契约: engines.dsh'],
+          declaredDshRange: '>=0.3.0 <0.5.0',
+          availableUpdate: {
+            latestCompatibleVersion: '2.2.0',
+            latestVersion: '2.2.0',
+            source: 'npm',
+            compatibleWithCurrentDsh: true,
+          },
+          staticHits: [],
+          warnings: {
+            hasNativeAddon: false,
+            hasDoubleMount: false,
+            shadowsCorePackages: [],
+            overridesPresetOrProjection: false,
+          },
+          recommendedAction: 'keep',
+        },
+      ],
+    };
+
+    const updatePluginsMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        success: true,
+        profile: 'web',
+        snapshotId: 'snap-single-1',
+        updated: [
+          {
+            packageName: 'dsh-daily-ok',
+            fromVersion: '1.0.0',
+            toVersion: '1.2.0',
+            source: 'npm',
+          },
+        ],
+        skipped: [],
+        failed: [],
+        rolledBack: false,
+        restartRecommended: true,
+      })
+      .mockResolvedValueOnce({
+        success: true,
+        profile: 'web',
+        snapshotId: 'snap-batch-2',
+        updated: [
+          {
+            packageName: 'dsh-daily-ok',
+            fromVersion: '1.0.0',
+            toVersion: '1.2.0',
+            source: 'npm',
+          },
+        ],
+        skipped: [{ packageName: 'dsh-daily-pinned', reason: '已锁定版本（Pin）' }],
+        failed: [],
+        rolledBack: false,
+        restartRecommended: true,
+      });
+
+    const mockApi: UpdateHelperApiClient = {
+      getStatus: vi.fn().mockResolvedValue(upToDateStatus),
+      runPreflight: vi.fn().mockResolvedValue(report),
+      togglePlugin: vi.fn().mockResolvedValue({ packageName: 'demo', enabled: false }),
+      setPluginPinned: vi.fn().mockResolvedValue({ packageName: 'demo', pinned: true }),
+      updatePlugins: updatePluginsMock,
+      restoreQuarantined: vi.fn().mockResolvedValue({ restored: [], failed: [] }),
+      listSnapshots: vi.fn().mockResolvedValue([]),
+      createSnapshot: vi.fn(),
+      rollback: vi.fn(),
+      createPlan: vi.fn().mockResolvedValue(plan),
+      applyPlan: vi.fn().mockResolvedValue(execState),
+      getExecutionState: vi.fn().mockResolvedValue(null),
+    };
+
+    render(<SettingsPanel api={mockApi} />);
+
+    await waitFor(() => {
+      expect(screen.getByText('dsh-daily-ok')).toBeTruthy();
+    });
+
+    // 1. Single-plugin 安全更新 calls api.updatePlugins directly (never runPreflight)
+    const singleBtns = screen.getAllByRole('button', { name: '安全更新' });
+    expect(singleBtns.length).toBeGreaterThanOrEqual(1);
+    await user.click(singleBtns[0] as HTMLElement);
+
+    await waitFor(() => {
+      expect(screen.getByText(/snap-single-1/)).toBeTruthy();
+    });
+    expect(updatePluginsMock).toHaveBeenNthCalledWith(1, {
+      profile: 'web',
+      plugins: [{ packageName: 'dsh-daily-ok', targetVersion: '1.2.0', source: 'npm' }],
+      createSnapshot: true,
+      autoRollback: true,
+      respectPinned: false,
+    });
+    expect(mockApi.runPreflight).not.toHaveBeenCalled();
+
+    // 2. Batch 安全更新插件 (1) calls api.updatePlugins with respectPinned: true & shows detailed banner
+    await user.click(screen.getByRole('button', { name: '安全更新插件 (1)' }));
+    await waitFor(() => {
+      expect(screen.getByText(/snap-batch-2/)).toBeTruthy();
+    });
+    expect(updatePluginsMock).toHaveBeenNthCalledWith(2, {
+      profile: 'web',
+      plugins: [{ packageName: 'dsh-daily-ok', targetVersion: '1.2.0', source: 'npm' }],
+      createSnapshot: true,
+      autoRollback: true,
+      respectPinned: true,
+    });
+    expect(screen.getByText(/snap-batch-2/).textContent).toContain('dsh-daily-pinned');
+    expect(mockApi.getStatus).toHaveBeenCalledTimes(3);
   });
 });
