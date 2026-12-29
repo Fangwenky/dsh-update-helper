@@ -9,12 +9,14 @@ import {
 } from '../../src/core/index.js';
 import {
   MAX_SNAPSHOT_FILE_BYTES,
+  MAX_SNAPSHOT_LOCKFILE_BYTES,
   SNAPSHOT_ALLOWLIST_PATHS,
   SnapshotStoreError,
   assertSnapshotIntegrity,
   createSnapshot,
   getSnapshot,
   listSnapshots,
+  readSnapshotFile,
   verifySnapshotIntegrity,
 } from '../../src/tx/snapshotStore.js';
 
@@ -141,12 +143,58 @@ describe('tx/snapshotStore', () => {
     expect(fetched?.snapshotId).toBe(manifest.snapshotId);
   });
 
-  it('rejects control-plane files exceeding 512 KB and snapshots exceeding 1 MB total, cleaning up partial dirs', async () => {
+  it('allows pnpm-lock.yaml > 512 KB (up to 4 MiB) while rejecting oversized control files and total snapshot cap, cleaning up partial dirs', async () => {
     await seedProfileControlFiles(tmpDir, 'web');
     const control = resolveProfileControlFiles(tmpDir, 'web');
 
-    // Case 1: single file > 512 KB.
-    await fs.promises.writeFile(control.pnpmLock, 'a'.repeat(MAX_SNAPSHOT_FILE_BYTES + 1), 'utf8');
+    // Case 0: large real-world pnpm-lock.yaml (700 KB > 512 KB, <= 4 MiB) succeeds & verifies cleanly!
+    const largeLockBytes = 700 * 1024;
+    await fs.promises.writeFile(
+      control.pnpmLock,
+      `lockfileVersion: '9.0'\n#${'x'.repeat(largeLockBytes)}\n`,
+      'utf8',
+    );
+    const largeSnap = await createSnapshot({
+      dshHomeDir: tmpDir,
+      profile: 'web',
+    });
+    const largeCheck = await verifySnapshotIntegrity(tmpDir, largeSnap.snapshotId);
+    expect(largeCheck.valid).toBe(true);
+    const readBack = await readSnapshotFile(tmpDir, largeSnap.snapshotId, 'profile-pnpm-lock.yaml');
+    expect(readBack.byteLength).toBeGreaterThan(MAX_SNAPSHOT_FILE_BYTES);
+
+    // Clean up snapshot so subsequent rejection assertions check empty list cleanly.
+    await fs.promises.rm(resolveSnapshotDir(tmpDir, largeSnap.snapshotId), {
+      recursive: true,
+      force: true,
+    });
+    await fs.promises.writeFile(control.pnpmLock, "lockfileVersion: '9.0'\n", 'utf8');
+
+    // Case 1a: standard control-plane file (cordis.patch.yml) > 512 KB is rejected.
+    await fs.promises.writeFile(
+      control.cordisPatch,
+      'a'.repeat(MAX_SNAPSHOT_FILE_BYTES + 1),
+      'utf8',
+    );
+    await expect(
+      createSnapshot({
+        dshHomeDir: tmpDir,
+        profile: 'web',
+      }),
+    ).rejects.toSatisfy((error: unknown) => {
+      expect(error).toBeInstanceOf(SnapshotStoreError);
+      expect((error as SnapshotStoreError).code).toBe('SNAPSHOT_FILE_TOO_LARGE');
+      return true;
+    });
+    expect(await listSnapshots(tmpDir)).toHaveLength(0);
+    await fs.promises.writeFile(control.cordisPatch, '- insert: []\n', 'utf8');
+
+    // Case 1b: pnpm-lock.yaml > 4 MiB is rejected.
+    await fs.promises.writeFile(
+      control.pnpmLock,
+      'a'.repeat(MAX_SNAPSHOT_LOCKFILE_BYTES + 1),
+      'utf8',
+    );
     await expect(
       createSnapshot({
         dshHomeDir: tmpDir,
@@ -159,7 +207,7 @@ describe('tx/snapshotStore', () => {
     });
     expect(await listSnapshots(tmpDir)).toHaveLength(0);
 
-    // Case 2: 3 files each ~400 KB -> each < 512 KB, but total > 1 MB!
+    // Case 2: files within individual caps whose combined payload exceeds maxTotalBytes!
     const chunk = 'b'.repeat(400 * 1024);
     await fs.promises.writeFile(control.pnpmLock, chunk, 'utf8');
     await fs.promises.writeFile(control.compatibilityJson, chunk, 'utf8');
@@ -169,6 +217,7 @@ describe('tx/snapshotStore', () => {
       createSnapshot({
         dshHomeDir: tmpDir,
         profile: 'web',
+        maxTotalBytes: 1024 * 1024,
       }),
     ).rejects.toSatisfy((error: unknown) => {
       expect(error).toBeInstanceOf(SnapshotStoreError);

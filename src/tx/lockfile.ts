@@ -387,8 +387,14 @@ async function publishLockfileAtomically(
         return false;
       }
 
-      // Filesystems without hardlink support (e.g., certain FAT/FUSE mounts): fallback to O_CREAT|O_EXCL.
-      if (code === 'EPERM' || code === 'EXDEV' || code === 'ENOTSUP' || code === 'ENOSYS') {
+      // Filesystems without hardlink support (e.g., certain FAT/FUSE/macOS SMB mounts): fallback to O_CREAT|O_EXCL.
+      if (
+        code === 'EPERM' ||
+        code === 'EXDEV' ||
+        code === 'ENOTSUP' ||
+        code === 'EOPNOTSUPP' ||
+        code === 'ENOSYS'
+      ) {
         const openFlags = fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY;
         let wxHandle: fs.promises.FileHandle | null = null;
         try {

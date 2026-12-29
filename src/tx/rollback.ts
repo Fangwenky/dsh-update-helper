@@ -48,6 +48,7 @@ import {
 
 export type TransactionServiceErrorCode =
   | 'PLAN_NOT_FOUND'
+  | 'INVALID_PLAN_ACTION'
   | 'PLUGIN_QUARANTINED'
   | 'USER_APPROVAL_REQUIRED'
   | 'HOST_BLOCKERS_NOT_ACKNOWLEDGED'

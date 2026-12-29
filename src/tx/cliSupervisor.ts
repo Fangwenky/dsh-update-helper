@@ -19,6 +19,7 @@ import {
   type UpgradeTrack,
   assertPathWithinRoot,
   atomicWriteFile,
+  deriveGitHubUpdateSpec,
   resolvePlanFile,
   resolveProfileControlFiles,
   resolveUpdateHelperPaths,
@@ -45,7 +46,11 @@ import {
   executeRollback,
   resolvePackageManagerInvocation,
 } from './rollback.js';
-import { MAX_SNAPSHOT_FILE_BYTES, createSnapshot } from './snapshotStore.js';
+import {
+  MAX_SNAPSHOT_FILE_BYTES,
+  MAX_SNAPSHOT_LOCKFILE_BYTES,
+  createSnapshot,
+} from './snapshotStore.js';
 import { type WatchdogProbeOptions, runWatchdog } from './watchdog.js';
 
 export const DEFAULT_WAIT_PID_TIMEOUT_MS = 15_000;
@@ -235,23 +240,36 @@ export async function waitForPidExit(
 export function validatePlanAction(action: UpgradePlanPluginAction): UpgradePlanPluginAction {
   const pkg = validateNpmPackageName(action.packageName);
   if (typeof action.id !== 'string' || action.id.length === 0) {
-    throw new Error(`Invalid plugin plan action id for ${pkg}.`);
+    throw new TransactionServiceError(
+      'INVALID_PLAN_ACTION',
+      `Invalid plugin plan action id for ${pkg}.`,
+    );
   }
   if (typeof action.currentVersion !== 'string' || action.currentVersion.length === 0) {
-    throw new Error(`Invalid plugin plan currentVersion for ${pkg}.`);
+    throw new TransactionServiceError(
+      'INVALID_PLAN_ACTION',
+      `Invalid plugin plan currentVersion for ${pkg}.`,
+    );
   }
   if (!VALID_DECISIONS.has(action.action)) {
-    throw new Error(`Invalid plugin plan action "${String(action.action)}" for ${pkg}.`);
+    throw new TransactionServiceError(
+      'INVALID_PLAN_ACTION',
+      `Invalid plugin plan action "${String(action.action)}" for ${pkg}.`,
+    );
   }
   if (action.source !== undefined && action.source !== 'npm' && action.source !== 'github') {
-    throw new Error(`Invalid plugin plan source "${String(action.source)}" for ${pkg}.`);
+    throw new TransactionServiceError(
+      'INVALID_PLAN_ACTION',
+      `Invalid plugin plan source "${String(action.source)}" for ${pkg}.`,
+    );
   }
   let targetVersion = action.targetVersion;
   if (action.action === 'co-upgrade') {
     if (action.source === 'github') {
       // [P2-5]: Require explicit `github:` prefix for github-sourced co-upgrades to prevent dependency confusion.
       if (!targetVersion || !targetVersion.startsWith('github:')) {
-        throw new Error(
+        throw new TransactionServiceError(
+          'INVALID_PLAN_ACTION',
           `GitHub co-upgrade for "${pkg}" must specify a validated "github:owner/repo#ref" targetVersion.`,
         );
       }
@@ -265,6 +283,39 @@ export function validatePlanAction(action: UpgradePlanPluginAction): UpgradePlan
     packageName: pkg,
     ...(targetVersion !== undefined ? { targetVersion } : {}),
   };
+}
+
+async function readProfileDependencySpecs(
+  dshHomeDir: string,
+  profile: string,
+): Promise<ReadonlyMap<string, string>> {
+  const deps = new Map<string, string>();
+  try {
+    const controlFiles = resolveProfileControlFiles(dshHomeDir, profile);
+    const raw = await safeReadRegularFileUtf8(controlFiles.packageJson, {
+      maxBytes: MAX_SNAPSHOT_FILE_BYTES,
+      allowMissing: true,
+    });
+    if (raw === null) {
+      return deps;
+    }
+    const parsed = JSON.parse(raw) as {
+      readonly dependencies?: Record<string, unknown>;
+      readonly optionalDependencies?: Record<string, unknown>;
+    };
+    for (const section of [parsed.dependencies, parsed.optionalDependencies]) {
+      if (section && typeof section === 'object' && !Array.isArray(section)) {
+        for (const [depName, depSpec] of Object.entries(section)) {
+          if (typeof depSpec === 'string') {
+            deps.set(depName, depSpec);
+          }
+        }
+      }
+    }
+  } catch {
+    // Missing or unreadable profile package.json falls back to strict explicit github: spec validation.
+  }
+  return deps;
 }
 
 /**
@@ -286,7 +337,43 @@ export async function createUpgradePlan(
     ? validateSemverVersion(env.dshVersion)
     : env.dshVersion;
 
-  const validatedActions = input.actions.map(validatePlanAction);
+  const needsGitHubSpecDerivation = input.actions.some(
+    (action) =>
+      action.action === 'co-upgrade' &&
+      action.source === 'github' &&
+      (!action.targetVersion || !action.targetVersion.startsWith('github:')),
+  );
+  const profileDeps = needsGitHubSpecDerivation
+    ? await readProfileDependencySpecs(dshHomeDir, safeProfile)
+    : null;
+
+  const normalizedActions = input.actions.map((action) => {
+    if (
+      action.action === 'co-upgrade' &&
+      action.source === 'github' &&
+      (!action.targetVersion || !action.targetVersion.startsWith('github:'))
+    ) {
+      const pkg = validateNpmPackageName(action.packageName);
+      const depSpec = profileDeps?.get(pkg);
+      if (depSpec !== undefined) {
+        const semverTarget =
+          action.targetVersion !== undefined
+            ? validateSemverVersion(action.targetVersion)
+            : undefined;
+        const derivedSpec = deriveGitHubUpdateSpec(depSpec, semverTarget);
+        if (derivedSpec !== null) {
+          return {
+            ...action,
+            packageName: pkg,
+            targetVersion: derivedSpec,
+          };
+        }
+      }
+    }
+    return action;
+  });
+
+  const validatedActions = normalizedActions.map(validatePlanAction);
 
   const track: UpgradeTrack =
     env.distribution === 'electron-desktop' ? 'electron-desktop' : 'cli-detached';
@@ -628,11 +715,11 @@ export async function runTransactionalPluginCoUpgrades(
       allowMissing: true,
     });
     prePnpmLock = await safeReadRegularFile(controlFiles.pnpmLock, {
-      maxBytes: MAX_SNAPSHOT_FILE_BYTES,
+      maxBytes: MAX_SNAPSHOT_LOCKFILE_BYTES,
       allowMissing: true,
     });
     prePackageLock = await safeReadRegularFile(packageLockPath, {
-      maxBytes: MAX_SNAPSHOT_FILE_BYTES,
+      maxBytes: MAX_SNAPSHOT_LOCKFILE_BYTES,
       allowMissing: true,
     });
   } catch (readErr) {

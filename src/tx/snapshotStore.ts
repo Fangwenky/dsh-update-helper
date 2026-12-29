@@ -19,9 +19,16 @@ import {
 import { SafeReadFileError, safeReadRegularFile, safeReadRegularFileUtf8 } from './lockfile.js';
 import { listCordisPatchEntries } from './yamlPatcher.js';
 
-export const MAX_SNAPSHOT_FILE_BYTES = 512 * 1024; // 512 KB hard cap per file
-export const MAX_SNAPSHOT_TOTAL_BYTES = 1024 * 1024; // 1 MB hard cap per snapshot directory
+export const MAX_SNAPSHOT_FILE_BYTES = 512 * 1024; // 512 KB hard cap per standard control-plane file
+export const MAX_SNAPSHOT_LOCKFILE_BYTES = 4 * 1024 * 1024; // 4 MiB hard cap for profile pnpm-lock.yaml
+export const MAX_SNAPSHOT_TOTAL_BYTES = 8 * 1024 * 1024; // 8 MiB hard cap per snapshot directory
 export const MAX_SNAPSHOT_MANIFEST_BYTES = 128 * 1024; // 128 KB hard cap for manifest.json
+
+export function getSnapshotFileMaxBytes(relativePath: SnapshotAllowlistRelativePath): number {
+  return relativePath === 'profile-pnpm-lock.yaml'
+    ? MAX_SNAPSHOT_LOCKFILE_BYTES
+    : MAX_SNAPSHOT_FILE_BYTES;
+}
 export const MAX_RETAINED_SNAPSHOTS = 10;
 
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
@@ -91,6 +98,8 @@ export interface CreateSnapshotParams {
   readonly maxRetained?: number;
   /** Additional snapshot IDs that must NEVER be pruned during rotation (e.g., active rollback target). */
   readonly protectedSnapshotIds?: readonly string[];
+  /** Optional tighter total byte limit (clamped to MAX_SNAPSHOT_TOTAL_BYTES). */
+  readonly maxTotalBytes?: number;
 }
 
 export interface SnapshotIntegrityResult {
@@ -369,6 +378,13 @@ export async function createSnapshot(params: CreateSnapshotParams): Promise<Snap
     await fs.promises.chmod(snapshotDir, 0o700).catch(() => undefined);
   }
 
+  const effectiveMaxTotalBytes =
+    params.maxTotalBytes !== undefined &&
+    Number.isFinite(params.maxTotalBytes) &&
+    params.maxTotalBytes > 0
+      ? Math.min(MAX_SNAPSHOT_TOTAL_BYTES, Math.floor(params.maxTotalBytes))
+      : MAX_SNAPSHOT_TOTAL_BYTES;
+
   let manifest: SnapshotManifest;
   try {
     const fileEntries: SnapshotFileEntry[] = [];
@@ -378,6 +394,7 @@ export async function createSnapshot(params: CreateSnapshotParams): Promise<Snap
 
     for (const relativePath of SNAPSHOT_ALLOWLIST_PATHS) {
       const sourcePath = sourceMap[relativePath];
+      const fileMaxBytes = getSnapshotFileMaxBytes(relativePath);
       // [P0-2]: First reject symlinks BEFORE assertPathWithinRoot/reading so even intra-root
       // symlinks pointing at `~/.dsh/.env` or `sessions/` are strictly blocked!
       let preLstat: fs.Stats | null = null;
@@ -401,7 +418,7 @@ export async function createSnapshot(params: CreateSnapshotParams): Promise<Snap
       let content: Buffer | null;
       try {
         content = await safeReadRegularFile(safeSource, {
-          maxBytes: MAX_SNAPSHOT_FILE_BYTES,
+          maxBytes: fileMaxBytes,
           allowMissing: true,
         });
       } catch (readError) {
@@ -409,7 +426,7 @@ export async function createSnapshot(params: CreateSnapshotParams): Promise<Snap
           if (readError.code === 'FILE_TOO_LARGE') {
             throw new SnapshotStoreError(
               'SNAPSHOT_FILE_TOO_LARGE',
-              `Control-plane file "${relativePath}" exceeds hard limit of ${MAX_SNAPSHOT_FILE_BYTES} bytes.`,
+              `Control-plane file "${relativePath}" exceeds hard limit of ${fileMaxBytes} bytes.`,
             );
           }
           throw new SnapshotStoreError(
@@ -425,10 +442,10 @@ export async function createSnapshot(params: CreateSnapshotParams): Promise<Snap
       }
 
       totalBytes += content.byteLength;
-      if (totalBytes > MAX_SNAPSHOT_TOTAL_BYTES) {
+      if (totalBytes > effectiveMaxTotalBytes) {
         throw new SnapshotStoreError(
           'SNAPSHOT_TOTAL_TOO_LARGE',
-          `Snapshot "${snapshotId}" total payload (${totalBytes} bytes) exceeds hard limit of ${MAX_SNAPSHOT_TOTAL_BYTES} bytes.`,
+          `Snapshot "${snapshotId}" total payload (${totalBytes} bytes) exceeds hard limit of ${effectiveMaxTotalBytes} bytes.`,
         );
       }
 
@@ -468,10 +485,10 @@ export async function createSnapshot(params: CreateSnapshotParams): Promise<Snap
 
     const manifestJson = `${JSON.stringify(manifest, null, 2)}\n`;
     const manifestByteLen = Buffer.byteLength(manifestJson, 'utf8');
-    if (totalBytes + manifestByteLen > MAX_SNAPSHOT_TOTAL_BYTES) {
+    if (totalBytes + manifestByteLen > effectiveMaxTotalBytes) {
       throw new SnapshotStoreError(
         'SNAPSHOT_TOTAL_TOO_LARGE',
-        `Snapshot "${snapshotId}" including manifest (${totalBytes + manifestByteLen} bytes) exceeds hard limit of ${MAX_SNAPSHOT_TOTAL_BYTES} bytes.`,
+        `Snapshot "${snapshotId}" including manifest (${totalBytes + manifestByteLen} bytes) exceeds hard limit of ${effectiveMaxTotalBytes} bytes.`,
       );
     }
 
@@ -715,7 +732,7 @@ export async function verifySnapshotIntegrity(
     let content: Buffer | null;
     try {
       content = await safeReadRegularFile(filePath, {
-        maxBytes: MAX_SNAPSHOT_FILE_BYTES,
+        maxBytes: getSnapshotFileMaxBytes(entry.relativePath),
         allowMissing: true,
       });
     } catch (readError) {
@@ -763,7 +780,7 @@ export async function verifySnapshotIntegrity(
   const manifestBytes = Buffer.byteLength(manifestRaw, 'utf8');
   if (computedTotalBytes + manifestBytes > MAX_SNAPSHOT_TOTAL_BYTES) {
     errors.push(
-      `Snapshot total size (${computedTotalBytes + manifestBytes} bytes) exceeds 1 MB hard cap.`,
+      `Snapshot total size (${computedTotalBytes + manifestBytes} bytes) exceeds ${MAX_SNAPSHOT_TOTAL_BYTES} bytes hard cap.`,
     );
   }
 
@@ -812,7 +829,7 @@ export async function readSnapshotFile(
   const snapshotDir = resolveSnapshotDir(dshHomeDir, snapshotId);
   const filePath = assertPathWithinRoot(snapshotDir, path.join(snapshotDir, relativePath));
   const buf = await safeReadRegularFile(filePath, {
-    maxBytes: MAX_SNAPSHOT_FILE_BYTES,
+    maxBytes: getSnapshotFileMaxBytes(relativePath),
     allowMissing: false,
   });
   return buf as Buffer;

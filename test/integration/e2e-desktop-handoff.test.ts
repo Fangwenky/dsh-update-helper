@@ -2,11 +2,21 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { DshHostContextLike } from '../../src/core/contracts.js';
+import {
+  API_ROUTES,
+  type DshHostContextLike,
+  type DshHttpRequestLike,
+} from '../../src/core/contracts.js';
 import { resolveProfileControlFiles, resolveUpdateHelperPaths } from '../../src/core/paths.js';
-import type { UpgradeExecutionState } from '../../src/core/types.js';
+import type { PreflightReport, UpgradeExecutionState, UpgradePlan } from '../../src/core/types.js';
 import { CommunityCatalogClient, type FetchLike, RegistryClient } from '../../src/engine/index.js';
-import { apply, createDefaultHostServices } from '../../src/host/index.js';
+import {
+  apply,
+  createDefaultHostServices,
+  createHostHttpRoutes,
+  createHostRuntimeState,
+  dispatchHostHttpRequest,
+} from '../../src/host/index.js';
 import { type CommandRunner, TransactionServiceError } from '../../src/tx/rollback.js';
 
 const tempDirs: string[] = [];
@@ -326,5 +336,295 @@ describe('E2E Electron Desktop Dual-Track Handoff & Post-Boot Resume', () => {
     expect(onSubsequentBoot).not.toHaveBeenCalled();
     expect(pmCalls).toHaveLength(1);
     secondBootHandle.dispose();
+  });
+
+  it('end-to-end GitHub co-upgrade (no #ref and commit-SHA #ref) flows through Preflight -> POST /api/plan (pure SemVer) -> POST /api/apply -> pending-plan.json -> Desktop resume with zero 500s', async () => {
+    const rootTmp = createTempDir('dsh-e2e-gh-desktop-');
+    const dshHomeDir = path.join(rootTmp, 'dsh-home');
+    const profileDir = path.join(dshHomeDir, 'profiles', 'desktop');
+
+    writeFile(
+      profileDir,
+      'package.json',
+      JSON.stringify(
+        {
+          name: 'dsh-profile-desktop',
+          private: true,
+          dependencies: {
+            '@anionex/dsh-vision-toolkit': 'github:Anionex/dsh-vision-toolkit',
+            '@nanmicoder/dsh-agent-teams':
+              'github:NanmiCoder/dsh-agent-teams#3331b90123456789abcdef0123456789abcdef01',
+            'plugin-incompatible': '1.0.0',
+          },
+        },
+        null,
+        2,
+      ),
+    );
+    writeFile(profileDir, 'pnpm-lock.yaml', "lockfileVersion: '9.0'\nimporters:\n  .:\n");
+    writeFile(
+      profileDir,
+      'cordis.patch.yml',
+      '- insert:\n    - id: plugin-incompatible\n      name: plugin-incompatible\n',
+    );
+    writeFile(
+      profileDir,
+      'node_modules/@anionex/dsh-vision-toolkit/package.json',
+      JSON.stringify({
+        name: '@anionex/dsh-vision-toolkit',
+        version: '0.1.50',
+        engines: { dsh: '^0.3.0' },
+      }),
+    );
+    writeFile(
+      profileDir,
+      'node_modules/@nanmicoder/dsh-agent-teams/package.json',
+      JSON.stringify({
+        name: '@nanmicoder/dsh-agent-teams',
+        version: '0.2.0',
+        engines: { dsh: '^0.3.0' },
+      }),
+    );
+    writeFile(
+      profileDir,
+      'node_modules/plugin-incompatible/package.json',
+      JSON.stringify({
+        name: 'plugin-incompatible',
+        version: '1.0.0',
+        engines: { dsh: '^0.3.0' },
+      }),
+    );
+
+    const registryFetch: FetchLike = async (url) => {
+      const href = String(url);
+      if (href.includes('@deepseek-ai%2Fdsh')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            name: '@deepseek-ai/dsh',
+            'dist-tags': { latest: '0.3.0-rc.5', next: '0.4.0-rc.2' },
+            versions: {
+              '0.3.0-rc.5': { version: '0.3.0-rc.5', engines: { node: '>=20.11.0' } },
+              '0.4.0-rc.2': { version: '0.4.0-rc.2', engines: { node: '>=20.11.0' } },
+            },
+          }),
+        };
+      }
+      if (href.includes('/repos/Anionex/dsh-vision-toolkit/releases/latest')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            tag_name: 'v0.1.56',
+            published_at: '2026-12-28T00:00:00.000Z',
+            name: 'v0.1.56',
+          }),
+        };
+      }
+      if (href.includes('/Anionex/dsh-vision-toolkit/v0.1.56/package.json')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            name: '@anionex/dsh-vision-toolkit',
+            version: '0.1.56',
+            engines: { dsh: '>=0.3.0 <0.5.0' },
+          }),
+        };
+      }
+      if (href.includes('/repos/NanmiCoder/dsh-agent-teams/releases/latest')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            tag_name: '0.2.3',
+            published_at: '2026-12-28T00:00:00.000Z',
+            name: '0.2.3',
+          }),
+        };
+      }
+      if (href.includes('/NanmiCoder/dsh-agent-teams/0.2.3/package.json')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            name: '@nanmicoder/dsh-agent-teams',
+            version: '0.2.3',
+            engines: { dsh: '>=0.3.0 <0.5.0' },
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    };
+
+    const pmCalls: string[][] = [];
+    const commandRunner: CommandRunner = vi.fn(async (bin, args) => {
+      pmCalls.push([bin, ...args]);
+      return { stdout: 'ok', stderr: '', exitCode: 0 };
+    });
+
+    let simulatedDesktopVersion = '0.3.0-rc.5';
+    const services = createDefaultHostServices({
+      dshHomeDir,
+      defaultProfile: 'desktop',
+      preflightOptions: {
+        registryClient: new RegistryClient({ fetchImpl: registryFetch }),
+        communityCatalog: new CommunityCatalogClient({
+          fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ plugins: [] }) }),
+        }),
+        hostDetectorDeps: {
+          platform: 'darwin',
+          arch: 'arm64',
+          versions: { node: '22.15.0', electron: '35.0.0' },
+          execPath: '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness',
+          probeNodeVersion: async () => '22.15.0',
+          hostDshVersion: simulatedDesktopVersion,
+        },
+      },
+      detectEnv: async (profile) => {
+        const base = await services.preflight.detectEnvironment(profile ? { profile } : undefined);
+        return { ...base, dshVersion: simulatedDesktopVersion };
+      },
+      txOptions: {
+        commandRunner,
+        platform: 'darwin',
+        watchdogProbe: { timeoutMs: 300, pollIntervalMs: 25 },
+      },
+    });
+
+    const state = createHostRuntimeState();
+    const routes = createHostHttpRoutes({
+      preflight: services.preflight,
+      tx: services.tx,
+      state,
+    });
+
+    const makeReq = (pathStr: string, body: unknown): DshHttpRequestLike => ({
+      method: 'POST',
+      path: pathStr,
+      headers: {
+        host: '127.0.0.1:3000',
+        origin: 'http://127.0.0.1:3000',
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+      },
+      body,
+    });
+
+    // 1. Run preflight via HTTP API
+    const preflightRes = await dispatchHostHttpRequest(
+      routes,
+      makeReq(API_ROUTES.PREFLIGHT, { profile: 'desktop', targetDshVersion: '0.4.0-rc.2' }),
+    );
+    expect(preflightRes.status).toBe(200);
+    const report = preflightRes.body as PreflightReport;
+    const vision = report.plugins.find((p) => p.packageName === '@anionex/dsh-vision-toolkit');
+    const teams = report.plugins.find((p) => p.packageName === '@nanmicoder/dsh-agent-teams');
+    expect(vision?.coUpgradeCandidate?.githubSpec).toBe(
+      'github:Anionex/dsh-vision-toolkit#v0.1.56',
+    );
+    expect(teams?.coUpgradeCandidate?.githubSpec).toBe('github:NanmiCoder/dsh-agent-teams#0.2.3');
+
+    // 2. Submit POST /api/plan with PURE SemVer targetVersion (legacy/older UI payload!)
+    const planRes = await dispatchHostHttpRequest(
+      routes,
+      makeReq(API_ROUTES.PLAN, {
+        reportId: report.reportId,
+        profile: 'desktop',
+        targetDshVersion: '0.4.0-rc.2',
+        createSnapshot: true,
+        autoRollback: true,
+        actions: report.plugins.map((plugin) => ({
+          id: plugin.id,
+          packageName: plugin.packageName,
+          action: plugin.recommendedAction,
+          currentVersion: plugin.currentVersion,
+          ...(plugin.recommendedAction === 'co-upgrade' && plugin.coUpgradeCandidate
+            ? {
+                targetVersion: plugin.coUpgradeCandidate.version,
+                source: plugin.coUpgradeCandidate.source,
+              }
+            : {}),
+        })),
+      }),
+    );
+    expect(planRes.status).toBe(201);
+    const plan = planRes.body as UpgradePlan;
+    expect(
+      plan.actions.find((a) => a.packageName === '@anionex/dsh-vision-toolkit')?.targetVersion,
+    ).toBe('github:Anionex/dsh-vision-toolkit#v0.1.56');
+    expect(
+      plan.actions.find((a) => a.packageName === '@nanmicoder/dsh-agent-teams')?.targetVersion,
+    ).toBe('github:NanmiCoder/dsh-agent-teams#0.2.3');
+
+    // 2b. Verify uncached pure-SemVer fallback (when state cache is empty, e.g. after restart)
+    // still derives valid github:owner/repo#v<semver> for both no-#ref and commit-SHA #ref!
+    state.clear();
+    const uncachedPlanRes = await dispatchHostHttpRequest(
+      routes,
+      makeReq(API_ROUTES.PLAN, {
+        reportId: 'rep-uncached-gh',
+        profile: 'desktop',
+        targetDshVersion: '0.4.0-rc.2',
+        createSnapshot: true,
+        autoRollback: true,
+        actions: [
+          {
+            id: '@anionex/dsh-vision-toolkit',
+            packageName: '@anionex/dsh-vision-toolkit',
+            action: 'co-upgrade',
+            currentVersion: '0.1.50',
+            targetVersion: '0.1.56',
+            source: 'github',
+          },
+          {
+            id: '@nanmicoder/dsh-agent-teams',
+            packageName: '@nanmicoder/dsh-agent-teams',
+            action: 'co-upgrade',
+            currentVersion: '0.2.0',
+            targetVersion: '0.2.3',
+            source: 'github',
+          },
+        ],
+      }),
+    );
+    expect(uncachedPlanRes.status).toBe(201);
+    const uncachedPlan = uncachedPlanRes.body as UpgradePlan;
+    expect(
+      uncachedPlan.actions.find((a) => a.packageName === '@anionex/dsh-vision-toolkit')
+        ?.targetVersion,
+    ).toBe('github:Anionex/dsh-vision-toolkit#v0.1.56');
+    expect(
+      uncachedPlan.actions.find((a) => a.packageName === '@nanmicoder/dsh-agent-teams')
+        ?.targetVersion,
+    ).toBe('github:NanmiCoder/dsh-agent-teams#v0.2.3');
+
+    // 3. Apply original plan via POST /api/apply -> Desktop handoff succeeds with HTTP 200
+    const applyRes = await dispatchHostHttpRequest(
+      routes,
+      makeReq(API_ROUTES.APPLY, { planId: plan.planId, autoRollback: true }),
+    );
+    expect(applyRes.status).toBe(200);
+    const execState = applyRes.body as UpgradeExecutionState;
+    expect(execState.phase).toBe('awaiting-desktop-restart');
+    expect(execState.track).toBe('electron-desktop');
+
+    const pending = await services.tx.checkPendingDesktopPlan();
+    expect(pending?.status).toBe('awaiting-desktop-restart');
+    expect(pending?.coUpgradePlugins.map((a) => a.targetVersion)).toEqual([
+      'github:Anionex/dsh-vision-toolkit#v0.1.56',
+      'github:NanmiCoder/dsh-agent-teams#0.2.3',
+    ]);
+    expect(pending?.quarantinedPlugins).toEqual(['plugin-incompatible']);
+
+    // 4. Simulate Desktop upgraded to 0.4.0-rc.2 and auto-resume pending plan
+    simulatedDesktopVersion = '0.4.0-rc.2';
+    const resumed = await services.tx.resumePendingDesktopPlan();
+    expect(resumed?.phase).toBe('committed');
+    expect(pmCalls).toEqual([
+      ['pnpm', 'add', 'github:Anionex/dsh-vision-toolkit#v0.1.56'],
+      ['pnpm', 'add', 'github:NanmiCoder/dsh-agent-teams#0.2.3'],
+    ]);
   });
 });

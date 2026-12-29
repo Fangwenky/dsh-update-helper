@@ -493,6 +493,12 @@ export function patchCordisYaml(
         const pluginsMap = new YAMLMap();
         pluginsPair = new Pair(new Scalar('plugins'), pluginsMap);
         rootInfo.map.add(pluginsPair);
+      } else if (
+        pluginsPair.value === null ||
+        pluginsPair.value === undefined ||
+        (isScalar(pluginsPair.value) && pluginsPair.value.value === null)
+      ) {
+        pluginsPair.value = new YAMLMap();
       }
 
       if (isSeq(pluginsPair.value)) {
@@ -601,11 +607,17 @@ export function applyQuarantineOverridesYaml(
       continue;
     }
 
-    // Root YAMLMap handling (`plugins: seq | map`).
+    // Root YAMLMap handling (`plugins: seq | map`, auto-initializing `plugins: null`).
     let pluginsPair = getPairByKey(rootInfo.map, 'plugins');
     if (!pluginsPair) {
       pluginsPair = new Pair(new Scalar('plugins'), new YAMLMap());
       rootInfo.map.add(pluginsPair);
+    } else if (
+      pluginsPair.value === null ||
+      pluginsPair.value === undefined ||
+      (isScalar(pluginsPair.value) && pluginsPair.value.value === null)
+    ) {
+      pluginsPair.value = new YAMLMap();
     }
 
     if (isSeq(pluginsPair.value)) {
@@ -1072,6 +1084,12 @@ export function mergeFatalRecoveryBackupYaml(
       if (!pluginsPair) {
         pluginsPair = new Pair(new Scalar('plugins'), new YAMLMap());
         rootInfo.map.add(pluginsPair);
+      } else if (
+        pluginsPair.value === null ||
+        pluginsPair.value === undefined ||
+        (isScalar(pluginsPair.value) && pluginsPair.value.value === null)
+      ) {
+        pluginsPair.value = new YAMLMap();
       }
       if (isSeq(pluginsPair.value)) {
         pluginsPair.value.add(clonedMap);

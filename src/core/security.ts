@@ -8,12 +8,16 @@ export {
   CONTROL_CHARS_RE,
   SecurityValidationError,
   type SecurityValidationErrorCode,
+  deriveGitHubUpdateSpec,
+  normalizeGitHubPluginSpec,
   sanitizeHttpsUrl,
   validateGitHubPluginSpec,
   validateNpmPackageName,
   validateSafeIdentifier,
   validateSemverVersion,
 } from './validators.js';
+
+const UNSUPPORTED_CHMOD_ERROR_CODES = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP']);
 
 const TRANSIENT_RENAME_ERROR_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 const ATOMIC_RENAME_BACKOFF_MS = [25, 75, 150] as const;
@@ -371,7 +375,14 @@ export async function atomicWriteFile(
       await handle.writeFile(content);
     }
     if (process.platform !== 'win32') {
-      await handle.chmod(fileMode);
+      try {
+        await handle.chmod(fileMode);
+      } catch (chmodError) {
+        const chmodCode = (chmodError as NodeJS.ErrnoException | null)?.code;
+        if (!chmodCode || !UNSUPPORTED_CHMOD_ERROR_CODES.has(chmodCode)) {
+          throw chmodError;
+        }
+      }
     }
     await handle.sync();
     await handle.close();

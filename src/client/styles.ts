@@ -833,9 +833,53 @@ export const DU_STYLES = `
   z-index: 10;
 }
 
-.du-root .du-sticky-inner {
+.du-root .du-sticky-stack {
   width: 100%;
   max-width: 860px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.du-root .du-sticky-err {
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--dsw-radius-sm, 8px);
+  background: var(--dsw-alias-state-error-tertiary);
+  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 45%, transparent);
+  color: var(--dsw-alias-state-error-primary);
+  font-size: 12px;
+  line-height: 17px;
+}
+
+.du-root .du-sticky-err-badge {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  flex: none;
+  margin-top: 1px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--dsw-alias-state-error-primary);
+  color: var(--dsw-alias-label-primary-inverted);
+}
+
+.du-root .du-sticky-err-text {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.du-root .du-sticky-inner {
+  width: 100%;
   min-width: 0;
   display: flex;
   align-items: center;
