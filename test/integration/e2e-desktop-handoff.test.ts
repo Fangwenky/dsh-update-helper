@@ -474,12 +474,22 @@ describe('E2E Electron Desktop Dual-Track Handoff & Post-Boot Resume', () => {
           fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ plugins: [] }) }),
         }),
         hostDetectorDeps: {
-          platform: 'darwin',
-          arch: 'arm64',
+          platform: process.platform,
+          arch: process.arch,
           versions: { node: '22.15.0', electron: '35.0.0' },
-          execPath: '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness',
+          execPath:
+            process.platform === 'win32'
+              ? 'C:\\Users\\test\\AppData\\Local\\Programs\\DeepSeek Harness\\DeepSeek Harness.exe'
+              : '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness',
+          installDir:
+            process.platform === 'win32'
+              ? 'C:\\Users\\test\\AppData\\Local\\Programs\\DeepSeek Harness'
+              : '/Applications/DeepSeek Harness.app',
+          env: { DSH_HOME: dshHomeDir, PATH: path.dirname(process.execPath) },
           probeNodeVersion: async () => '22.15.0',
-          hostDshVersion: simulatedDesktopVersion,
+          get hostDshVersion() {
+            return simulatedDesktopVersion;
+          },
         },
       },
       detectEnv: async (profile) => {
