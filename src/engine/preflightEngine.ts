@@ -35,6 +35,7 @@ import type {
   UserPreferences,
 } from '../core/types.js';
 import {
+  normalizeGitHubPluginSpec,
   sanitizeHttpsUrl,
   validateNpmPackageName,
   validateSemverVersion,
@@ -253,11 +254,12 @@ function parseCordisPatchSummary(patchFilePath: string): CordisPatchSummary {
         continue;
       }
       const opRec = op as Record<string, unknown>;
-      const isInsert = Array.isArray(opRec.insert);
-      const entries = isInsert
-        ? (opRec.insert as unknown[])
-        : Array.isArray(opRec.update)
-          ? (opRec.update as unknown[])
+      const isInsert = opRec.insert !== undefined;
+      const rawTargets = isInsert ? opRec.insert : opRec.update;
+      const entries = Array.isArray(rawTargets)
+        ? (rawTargets as unknown[])
+        : rawTargets && typeof rawTargets === 'object'
+          ? [rawTargets]
           : [];
       for (const entry of entries) {
         if (!entry || typeof entry !== 'object') {
@@ -459,10 +461,10 @@ async function defaultDiscoverPlugins(
       const enabled =
         !quarantined && !disabledInPatch && !disabledByProfileBundles && !disabledByHostInventory;
       const fiberState: PluginFiberState = invEntry?.state ?? (enabled ? 'unknown' : 'disabled');
+      const normalizedManifestVersion =
+        typeof manifest.version === 'string' ? semver.valid(manifest.version) : null;
       const currentVersion =
-        typeof manifest.version === 'string' && semver.valid(manifest.version)
-          ? manifest.version
-          : (semver.coerce(depSpec)?.version ?? '0.0.0');
+        normalizedManifestVersion ?? semver.coerce(depSpec)?.version ?? '0.0.0';
       const dshMeta = manifest.dsh;
       const displayName =
         (dshMeta && typeof dshMeta.displayName === 'string' && dshMeta.displayName.trim()) ||
@@ -479,7 +481,8 @@ async function defaultDiscoverPlugins(
         quarantined,
         fiberState,
         installPath,
-        githubSpec: depSpec.startsWith('github:') ? depSpec : undefined,
+        githubSpec:
+          source === 'github' ? (normalizeGitHubPluginSpec(depSpec) ?? undefined) : undefined,
         manifest,
         profileCordisMountCount: patchSummary.mountCountByPackage.get(packageName) ?? 0,
       });

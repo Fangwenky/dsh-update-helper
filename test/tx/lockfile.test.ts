@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CLI_EXIT_CODES, resolveUpdateHelperPaths } from '../../src/core/index.js';
 import {
   LockConflictError,
@@ -194,5 +194,29 @@ describe('tx/lockfile', () => {
     expect(defaultIsPidAlive(0)).toBe(false);
     expect(defaultIsPidAlive(-1)).toBe(false);
     expect(defaultIsPidAlive(1.5)).toBe(false);
+  });
+
+  it('falls back to O_CREAT|O_EXCL when fs.promises.link returns macOS EOPNOTSUPP', async () => {
+    const lockPath = resolveUpdateHelperPaths(tmpDir).lockFile;
+    const linkSpy = vi
+      .spyOn(fs.promises, 'link')
+      .mockRejectedValueOnce(
+        Object.assign(new Error('Operation not supported on socket'), { code: 'EOPNOTSUPP' }),
+      );
+    try {
+      const lock = await acquireLock({
+        dshHomeDir: tmpDir,
+        operation: 'desktop-handoff',
+        profile: 'desktop',
+        currentPid: 8811,
+      });
+      expect(linkSpy).toHaveBeenCalledTimes(1);
+      expect(fs.existsSync(lockPath)).toBe(true);
+      expect(lock.record.pid).toBe(8811);
+      await lock.release();
+      expect(fs.existsSync(lockPath)).toBe(false);
+    } finally {
+      linkSpy.mockRestore();
+    }
   });
 });

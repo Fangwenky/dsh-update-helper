@@ -713,6 +713,8 @@ export class RegistryClient {
   ): Promise<{
     readonly candidateVersion: string;
     readonly manifest: PluginPackageManifestLike;
+    readonly resolvedRef: string;
+    readonly githubSpec?: string;
     readonly publishedAt?: string;
     readonly changelogSummary?: string;
   } | null> {
@@ -786,9 +788,20 @@ export class RegistryClient {
       return null;
     }
 
+    let resolvedGithubSpec: string | undefined;
+    try {
+      resolvedGithubSpec = validateGitHubPluginSpec(
+        `github:${parsed.owner}/${parsed.repo}#${refToCheck}`,
+      );
+    } catch {
+      resolvedGithubSpec = undefined;
+    }
+
     return {
       candidateVersion,
       manifest,
+      resolvedRef: refToCheck,
+      ...(resolvedGithubSpec !== undefined ? { githubSpec: resolvedGithubSpec } : {}),
       publishedAt,
       changelogSummary,
     };
@@ -1016,6 +1029,8 @@ export class RegistryClient {
     return {
       version: fetched.candidateVersion,
       source: 'github',
+      ...(fetched.resolvedRef ? { githubRef: fetched.resolvedRef } : {}),
+      ...(fetched.githubSpec ? { githubSpec: fetched.githubSpec } : {}),
       publishedAt: fetched.publishedAt,
       changelogSummary: fetched.changelogSummary,
       requiresBuildScript: manifestRequiresBuildScript(fetched.manifest),

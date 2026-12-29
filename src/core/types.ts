@@ -124,6 +124,8 @@ export interface StaticScanHit {
 export interface PluginCoUpgradeCandidate {
   readonly version: string;
   readonly source: 'npm' | 'github';
+  readonly githubRef?: string;
+  readonly githubSpec?: string;
   readonly publishedAt?: string;
   readonly changelogSummary?: string;
   readonly requiresBuildScript?: boolean;

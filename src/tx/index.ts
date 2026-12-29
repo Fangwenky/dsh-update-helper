@@ -30,11 +30,11 @@ import {
   type UserPreferences,
   assertPathWithinRoot,
   atomicWriteFile,
+  deriveGitHubUpdateSpec,
   resolveDshHomeDir,
   resolveProfileControlFiles,
   resolveProfileDir,
   resolveUpdateHelperPaths,
-  validateGitHubPluginSpec,
   validateNpmPackageName,
   validateSafeIdentifier,
   validateSemverVersion,
@@ -214,66 +214,6 @@ function classifyProfileDepSpec(
     return 'tarball';
   }
   return 'npm';
-}
-
-function deriveGitHubUpdateSpec(depSpec: string, targetVersion?: string): string | null {
-  const trimmed = depSpec.trim();
-  let ownerRepo: string | null = null;
-  let existingRef: string | undefined;
-
-  if (trimmed.toLowerCase().startsWith('github:')) {
-    const body = trimmed.slice('github:'.length);
-    const hashIdx = body.indexOf('#');
-    ownerRepo = hashIdx >= 0 ? body.slice(0, hashIdx) : body;
-    existingRef = hashIdx >= 0 ? body.slice(hashIdx + 1) : undefined;
-  } else if (trimmed.toLowerCase().startsWith('git@github.com:')) {
-    const body = trimmed.slice('git@github.com:'.length).replace(/\.git(?=#|$)/i, '');
-    const hashIdx = body.indexOf('#');
-    ownerRepo = hashIdx >= 0 ? body.slice(0, hashIdx) : body;
-    existingRef = hashIdx >= 0 ? body.slice(hashIdx + 1) : undefined;
-  } else {
-    const candidateUrl = trimmed.toLowerCase().startsWith('git+') ? trimmed.slice(4) : trimmed;
-    try {
-      const parsed = new URL(candidateUrl);
-      const host = parsed.hostname.toLowerCase();
-      if (host === 'github.com' || host === 'codeload.github.com') {
-        const parts = parsed.pathname
-          .replace(/^\/+|\/+$/g, '')
-          .replace(/\.git$/i, '')
-          .split('/');
-        if (parts.length >= 2 && parts[0] && parts[1]) {
-          ownerRepo = `${parts[0]}/${parts[1]}`;
-          if (host === 'codeload.github.com') {
-            const trailingRef = parts.length >= 4 ? parts[parts.length - 1] : undefined;
-            existingRef = (parsed.hash ? parsed.hash.slice(1) : undefined) ?? trailingRef;
-          } else {
-            existingRef = parsed.hash ? parsed.hash.slice(1) : undefined;
-          }
-        }
-      }
-    } catch {
-      ownerRepo = null;
-    }
-  }
-
-  if (!ownerRepo) {
-    return null;
-  }
-
-  let candidateSpec: string;
-  if (targetVersion !== undefined) {
-    const useVPrefix = existingRef === undefined || existingRef.startsWith('v');
-    const nextRef = useVPrefix ? `v${targetVersion}` : targetVersion;
-    candidateSpec = `github:${ownerRepo}#${nextRef}`;
-  } else {
-    candidateSpec = `github:${ownerRepo}`;
-  }
-
-  try {
-    return validateGitHubPluginSpec(candidateSpec);
-  } catch {
-    return null;
-  }
 }
 
 async function readInstalledPluginVersion(

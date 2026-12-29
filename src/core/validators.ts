@@ -162,6 +162,137 @@ export function validateGitHubPluginSpec(spec: string): string {
   return spec;
 }
 
+function extractGitHubOwnerRepoRef(
+  depSpec: string,
+): { readonly ownerRepo: string; readonly existingRef?: string } | null {
+  const trimmed = depSpec.trim();
+  if (!trimmed) {
+    return null;
+  }
+
+  let ownerRepo: string | null = null;
+  let existingRef: string | undefined;
+  const lower = trimmed.toLowerCase();
+
+  if (lower.startsWith('github:')) {
+    const body = trimmed.slice('github:'.length);
+    const hashIdx = body.indexOf('#');
+    ownerRepo = hashIdx >= 0 ? body.slice(0, hashIdx) : body;
+    existingRef = hashIdx >= 0 ? body.slice(hashIdx + 1) : undefined;
+  } else if (lower.startsWith('git@github.com:')) {
+    const body = trimmed.slice('git@github.com:'.length).replace(/\.git(?=#|$)/i, '');
+    const hashIdx = body.indexOf('#');
+    ownerRepo = hashIdx >= 0 ? body.slice(0, hashIdx) : body;
+    existingRef = hashIdx >= 0 ? body.slice(hashIdx + 1) : undefined;
+  } else {
+    const candidateUrl = lower.startsWith('git+') ? trimmed.slice(4) : trimmed;
+    try {
+      const parsed = new URL(candidateUrl);
+      const host = parsed.hostname.toLowerCase();
+      if (host === 'github.com' || host === 'codeload.github.com') {
+        const parts = parsed.pathname
+          .replace(/^\/+|\/+$/g, '')
+          .replace(/\.git$/i, '')
+          .split('/');
+        if (parts.length >= 2 && parts[0] && parts[1]) {
+          ownerRepo = `${parts[0]}/${parts[1]}`;
+          if (host === 'codeload.github.com') {
+            const trailingRef = parts.length >= 4 ? parts[parts.length - 1] : undefined;
+            existingRef = (parsed.hash ? parsed.hash.slice(1) : undefined) ?? trailingRef;
+          } else {
+            existingRef = parsed.hash ? parsed.hash.slice(1) : undefined;
+          }
+        }
+      }
+    } catch {
+      ownerRepo = null;
+    }
+  }
+
+  if (!ownerRepo) {
+    return null;
+  }
+  const normalizedRef =
+    existingRef && existingRef.trim().length > 0 ? existingRef.trim() : undefined;
+  return {
+    ownerRepo,
+    ...(normalizedRef !== undefined ? { existingRef: normalizedRef } : {}),
+  };
+}
+
+/**
+ * Normalizes any supported GitHub dependency specifier (`github:owner/repo(#ref)?`,
+ * `git@github.com:owner/repo(.git)?(#ref)?`, `(git+)?https://github.com/owner/repo(.git)?(#ref)?`,
+ * or `https://codeload.github.com/owner/repo/.../<ref>`) into a validated `github:owner/repo(#ref)?` spec.
+ */
+export function normalizeGitHubPluginSpec(depSpec: string): string | null {
+  const parsed = extractGitHubOwnerRepoRef(depSpec);
+  if (!parsed) {
+    return null;
+  }
+  const candidate =
+    parsed.existingRef !== undefined
+      ? `github:${parsed.ownerRepo}#${parsed.existingRef}`
+      : `github:${parsed.ownerRepo}`;
+  try {
+    return validateGitHubPluginSpec(candidate);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Derives a strictly validated `github:owner/repo#ref` update specifier from an installed GitHub
+ * dependency spec and an optional SemVer `targetVersion` or explicit `preferredRef`.
+ *
+ * Ref selection priority:
+ * 1. Explicit `preferredRef` (e.g. exact upstream GitHub Release `tag_name` such as `v0.1.56` or `0.1.56`)
+ * 2. When `targetVersion` is provided: preserve bare numeric SemVer tag style ONLY when `existingRef`
+ *    itself is a bare numeric SemVer tag (e.g. `#1.0.0`); default to `#v<targetVersion>` when `depSpec`
+ *    has no `#ref`, uses a commit SHA (e.g. `#3331b90...`), uses a branch name, or already uses `#v...`.
+ * 3. When neither is provided: `github:owner/repo`.
+ */
+export function deriveGitHubUpdateSpec(
+  depSpec: string,
+  targetVersion?: string,
+  preferredRef?: string,
+): string | null {
+  const parsed = extractGitHubOwnerRepoRef(depSpec);
+  if (!parsed) {
+    return null;
+  }
+
+  let candidateSpec: string;
+  const trimmedPreferred = preferredRef?.trim();
+  if (trimmedPreferred) {
+    candidateSpec = `github:${parsed.ownerRepo}#${trimmedPreferred}`;
+  } else if (targetVersion !== undefined) {
+    let safeVersion: string;
+    try {
+      safeVersion = validateSemverVersion(targetVersion);
+    } catch {
+      return null;
+    }
+    const existingRef = parsed.existingRef;
+    const existingIsBareSemverTag =
+      existingRef !== undefined &&
+      !existingRef.startsWith('v') &&
+      !existingRef.startsWith('V') &&
+      semver.valid(existingRef) !== null &&
+      semver.valid(existingRef) === existingRef;
+    const nextRef = existingIsBareSemverTag ? safeVersion : `v${safeVersion}`;
+    candidateSpec = `github:${parsed.ownerRepo}#${nextRef}`;
+  } else {
+    candidateSpec = `github:${parsed.ownerRepo}`;
+  }
+
+  try {
+    return validateGitHubPluginSpec(candidateSpec);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Validates safe single-segment identifiers such as profile names, snapshot IDs, and plan IDs.
  * Rejects CLI flags (`-` prefix), leading/trailing dots, `..`, prototype-pollution keys,

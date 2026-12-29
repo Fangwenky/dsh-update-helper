@@ -16,6 +16,7 @@ import {
 import {
   CONTROL_CHARS_RE,
   SecurityValidationError,
+  validateGitHubPluginSpec,
   validateNpmPackageName,
   validateSafeIdentifier,
   validateSemverVersion,
@@ -401,19 +402,24 @@ function validateLoadedPlanObject(parsed: unknown, sourceLabel: string): Upgrade
       throw new CliUsageError(`Plan file actions[${idx}].currentVersion must be SemVer.`);
     }
     const currentVersion = validateSemverVersion(item.currentVersion);
-    let targetVersion: string | undefined;
-    if (item.targetVersion !== undefined) {
-      if (typeof item.targetVersion !== 'string') {
-        throw new CliUsageError(`Plan file actions[${idx}].targetVersion must be SemVer.`);
-      }
-      targetVersion = validateSemverVersion(item.targetVersion);
-    }
     let source: 'npm' | 'github' | undefined;
     if (item.source !== undefined) {
       if (typeof item.source !== 'string' || !VALID_SOURCES.has(item.source as 'npm' | 'github')) {
         throw new CliUsageError(`Plan file actions[${idx}].source is invalid.`);
       }
       source = item.source as 'npm' | 'github';
+    }
+    let targetVersion: string | undefined;
+    if (item.targetVersion !== undefined) {
+      if (typeof item.targetVersion !== 'string') {
+        throw new CliUsageError(
+          `Plan file actions[${idx}].targetVersion must be a valid version or GitHub spec.`,
+        );
+      }
+      targetVersion =
+        source === 'github' && item.targetVersion.startsWith('github:')
+          ? validateGitHubPluginSpec(item.targetVersion)
+          : validateSemverVersion(item.targetVersion);
     }
     let reason: string | undefined;
     if (item.reason !== undefined) {
@@ -618,7 +624,7 @@ async function handlePlan(
     currentVersion: plugin.currentVersion,
     ...(plugin.recommendedAction === 'co-upgrade' && plugin.coUpgradeCandidate
       ? {
-          targetVersion: plugin.coUpgradeCandidate.version,
+          targetVersion: plugin.coUpgradeCandidate.githubSpec ?? plugin.coUpgradeCandidate.version,
           source: plugin.coUpgradeCandidate.source,
         }
       : {}),

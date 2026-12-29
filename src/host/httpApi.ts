@@ -38,6 +38,7 @@ import {
   CONTROL_CHARS_RE,
   SecurityValidationError,
   sanitizeHttpsUrl,
+  validateGitHubPluginSpec,
   validateNpmPackageName,
   validateSafeIdentifier,
   validateSemverVersion,
@@ -982,17 +983,6 @@ function parsePlanActions(value: unknown): readonly UpgradePlanPluginAction[] {
       );
     }
     const currentVersion = validateSemverVersion(entry.currentVersion);
-    let targetVersion: string | undefined;
-    if (entry.targetVersion !== undefined) {
-      if (typeof entry.targetVersion !== 'string') {
-        throw new HttpApiError(
-          400,
-          'INVALID_SEMVER_VERSION',
-          `actions[${idx}].targetVersion must be a SemVer string.`,
-        );
-      }
-      targetVersion = validateSemverVersion(entry.targetVersion);
-    }
     let source: 'npm' | 'github' | undefined;
     if (entry.source !== undefined) {
       if (
@@ -1006,6 +996,20 @@ function parsePlanActions(value: unknown): readonly UpgradePlanPluginAction[] {
         );
       }
       source = entry.source as 'npm' | 'github';
+    }
+    let targetVersion: string | undefined;
+    if (entry.targetVersion !== undefined) {
+      if (typeof entry.targetVersion !== 'string') {
+        throw new HttpApiError(
+          400,
+          'INVALID_SEMVER_VERSION',
+          `actions[${idx}].targetVersion must be a SemVer string${source === 'github' ? ' or github:owner/repo#ref spec' : ''}.`,
+        );
+      }
+      targetVersion =
+        source === 'github' && entry.targetVersion.startsWith('github:')
+          ? validateGitHubPluginSpec(entry.targetVersion)
+          : validateSemverVersion(entry.targetVersion);
     }
     const reason = parseOptionalBoundedText(
       entry.reason,
@@ -1075,11 +1079,20 @@ function jsonError(
   };
 }
 
+interface ErrorLogContext {
+  readonly method?: string;
+  readonly path?: string;
+}
+
 /**
  * Strictly maps errors using structured error types and explicit domain error codes.
  * Downstream error messages are logged server-side only; clients receive static safe messages.
  */
-function mapErrorToResponse(error: unknown, logger?: DshLoggerLike): DshHttpResponseLike {
+function mapErrorToResponse(
+  error: unknown,
+  logger?: DshLoggerLike,
+  context?: ErrorLogContext,
+): DshHttpResponseLike {
   if (error instanceof HttpApiError) {
     return jsonError(error.status, error.code, sanitizeErrorMessage(error.message), error.details);
   }
@@ -1088,14 +1101,23 @@ function mapErrorToResponse(error: unknown, logger?: DshLoggerLike): DshHttpResp
   }
 
   const errObj = error as {
+    readonly name?: unknown;
     readonly code?: unknown;
     readonly status?: unknown;
     readonly statusCode?: unknown;
     readonly message?: unknown;
+    readonly stack?: unknown;
   } | null;
 
+  const rawName =
+    typeof errObj?.name === 'string' && errObj.name.length > 0 ? errObj.name : 'Error';
   const rawCode = typeof errObj?.code === 'string' ? errObj.code.toUpperCase() : '';
   const rawMessage = typeof errObj?.message === 'string' ? errObj.message : '';
+  const rawStack = typeof errObj?.stack === 'string' ? errObj.stack : undefined;
+  const routeLabel =
+    context?.method || context?.path
+      ? `${(context.method || 'UNKNOWN').toUpperCase()} ${sanitizeRouteDisplay(context.path || '/')}`
+      : 'unknown-route';
   const numericStatus =
     typeof errObj?.status === 'number'
       ? errObj.status
@@ -1104,12 +1126,25 @@ function mapErrorToResponse(error: unknown, logger?: DshLoggerLike): DshHttpResp
         : undefined;
 
   if (rawCode === 'PAYLOAD_TOO_LARGE' || numericStatus === 413) {
-    logger?.warn('[dsh-update-helper/httpApi] Payload too large:', rawMessage);
+    logger?.warn('[dsh-update-helper/httpApi] Payload too large:', routeLabel, rawMessage);
     return jsonError(413, 'PAYLOAD_TOO_LARGE', 'Request payload exceeds the allowed size limit.');
   }
 
+  if (rawCode === 'INVALID_PLAN_ACTION') {
+    logger?.warn('[dsh-update-helper/httpApi] Invalid plan action:', routeLabel, rawMessage);
+    return jsonError(
+      400,
+      'INVALID_PLAN_ACTION',
+      sanitizeErrorMessage(rawMessage) || 'Invalid upgrade plan action.',
+    );
+  }
+
   if (rawCode === 'HOST_BLOCKERS_NOT_ACKNOWLEDGED') {
-    logger?.warn('[dsh-update-helper/httpApi] Host blockers not acknowledged:', rawMessage);
+    logger?.warn(
+      '[dsh-update-helper/httpApi] Host blockers not acknowledged:',
+      routeLabel,
+      rawMessage,
+    );
     return jsonError(
       409,
       'HOST_BLOCKERS_NOT_ACKNOWLEDGED',
@@ -1118,7 +1153,7 @@ function mapErrorToResponse(error: unknown, logger?: DshLoggerLike): DshHttpResp
   }
 
   if (rawCode === 'USER_APPROVAL_REQUIRED') {
-    logger?.warn('[dsh-update-helper/httpApi] User approval required:', rawMessage);
+    logger?.warn('[dsh-update-helper/httpApi] User approval required:', routeLabel, rawMessage);
     return jsonError(
       403,
       'USER_APPROVAL_REQUIRED',
@@ -1127,7 +1162,11 @@ function mapErrorToResponse(error: unknown, logger?: DshLoggerLike): DshHttpResp
   }
 
   if (rawCode === 'DESKTOP_HOST_BINARY_FORBIDDEN') {
-    logger?.warn('[dsh-update-helper/httpApi] Desktop host binary forbidden:', rawMessage);
+    logger?.warn(
+      '[dsh-update-helper/httpApi] Desktop host binary forbidden:',
+      routeLabel,
+      rawMessage,
+    );
     return jsonError(
       409,
       'DESKTOP_HOST_BINARY_FORBIDDEN',
@@ -1135,8 +1174,26 @@ function mapErrorToResponse(error: unknown, logger?: DshLoggerLike): DshHttpResp
     );
   }
 
+  if (rawCode === 'NON_SELF_UPGRADABLE_HOST') {
+    logger?.warn('[dsh-update-helper/httpApi] Non-self-upgradable host:', routeLabel, rawMessage);
+    return jsonError(
+      409,
+      'NON_SELF_UPGRADABLE_HOST',
+      'Current DeepSeek Harness installation does not support automatic host binary self-upgrade.',
+    );
+  }
+
+  if (rawCode === 'PLUGIN_QUARANTINED') {
+    logger?.warn('[dsh-update-helper/httpApi] Plugin quarantined:', routeLabel, rawMessage);
+    return jsonError(
+      409,
+      'PLUGIN_QUARANTINED',
+      'Plugin is currently quarantined and cannot be enabled directly; restore it from quarantine or force-enable explicitly.',
+    );
+  }
+
   if (rawCode === 'INCOMPATIBLE_PLUGIN_UPDATE') {
-    logger?.warn('[dsh-update-helper/httpApi] Incompatible plugin update:', rawMessage);
+    logger?.warn('[dsh-update-helper/httpApi] Incompatible plugin update:', routeLabel, rawMessage);
     return jsonError(
       409,
       'INCOMPATIBLE_PLUGIN_UPDATE',
@@ -1145,12 +1202,169 @@ function mapErrorToResponse(error: unknown, logger?: DshLoggerLike): DshHttpResp
   }
 
   if (rawCode === 'INVALID_PLUGIN_UPDATE_REQUEST') {
-    logger?.warn('[dsh-update-helper/httpApi] Invalid plugin update request:', rawMessage);
+    logger?.warn(
+      '[dsh-update-helper/httpApi] Invalid plugin update request:',
+      routeLabel,
+      rawMessage,
+    );
     return jsonError(400, 'INVALID_REQUEST', 'Invalid plugin update request parameters.');
   }
 
+  if (rawCode === 'PREFERENCES_CORRUPT') {
+    logger?.warn('[dsh-update-helper/httpApi] Corrupt preferences file:', routeLabel, rawMessage);
+    return jsonError(
+      422,
+      'PREFERENCES_CORRUPT',
+      'User preferences file is corrupted and cannot be parsed safely.',
+    );
+  }
+
+  if (rawCode === 'QUARANTINE_STORE_CORRUPT') {
+    logger?.warn('[dsh-update-helper/httpApi] Corrupt quarantine store:', routeLabel, rawMessage);
+    return jsonError(
+      422,
+      'QUARANTINE_STORE_CORRUPT',
+      'Quarantine metadata file is corrupted and cannot be parsed safely.',
+    );
+  }
+
+  if (rawCode === 'SNAPSHOT_FILE_TOO_LARGE') {
+    logger?.warn('[dsh-update-helper/httpApi] Snapshot file too large:', routeLabel, rawMessage);
+    return jsonError(
+      422,
+      'SNAPSHOT_FILE_TOO_LARGE',
+      'A control-plane file exceeds the allowed snapshot file size limit.',
+    );
+  }
+
+  if (rawCode === 'SNAPSHOT_TOTAL_TOO_LARGE') {
+    logger?.warn('[dsh-update-helper/httpApi] Snapshot total too large:', routeLabel, rawMessage);
+    return jsonError(
+      422,
+      'SNAPSHOT_TOTAL_TOO_LARGE',
+      'Total snapshot payload exceeds the allowed size limit.',
+    );
+  }
+
+  if (rawCode === 'SNAPSHOT_UNSAFE_SOURCE') {
+    logger?.warn('[dsh-update-helper/httpApi] Unsafe snapshot source:', routeLabel, rawMessage);
+    return jsonError(
+      400,
+      'SNAPSHOT_UNSAFE_SOURCE',
+      'Snapshot source file was rejected because it is a symbolic link or non-regular file.',
+    );
+  }
+
+  if (rawCode === 'SNAPSHOT_INTEGRITY_FAILED') {
+    logger?.warn('[dsh-update-helper/httpApi] Snapshot integrity failed:', routeLabel, rawMessage);
+    return jsonError(422, 'SNAPSHOT_INTEGRITY_FAILED', 'Snapshot integrity verification failed.');
+  }
+
+  if (rawCode === 'INVALID_YAML_SYNTAX') {
+    logger?.warn(
+      '[dsh-update-helper/httpApi] Invalid cordis.patch.yml syntax:',
+      routeLabel,
+      rawMessage,
+    );
+    return jsonError(
+      422,
+      'INVALID_YAML_SYNTAX',
+      'cordis.patch.yml contains invalid YAML syntax and cannot be patched safely.',
+    );
+  }
+
+  if (rawCode === 'UNSUPPORTED_YAML_ROOT') {
+    logger?.warn(
+      '[dsh-update-helper/httpApi] Unsupported cordis.patch.yml root:',
+      routeLabel,
+      rawMessage,
+    );
+    return jsonError(
+      422,
+      'UNSUPPORTED_YAML_ROOT',
+      'cordis.patch.yml has an unsupported YAML root structure.',
+    );
+  }
+
+  if (rawCode === 'SYMLINK_REJECTED' || rawCode === 'ELOOP') {
+    logger?.warn('[dsh-update-helper/httpApi] Symlink rejected:', routeLabel, rawCode, rawMessage);
+    return jsonError(
+      400,
+      'SYMLINK_REJECTED',
+      'Refused to read a symbolic link where a regular control-plane file is required.',
+    );
+  }
+
+  if (rawCode === 'NOT_REGULAR_FILE') {
+    logger?.warn('[dsh-update-helper/httpApi] Non-regular file rejected:', routeLabel, rawMessage);
+    return jsonError(
+      400,
+      'NOT_REGULAR_FILE',
+      'Refused to read a non-regular file where a regular control-plane file is required.',
+    );
+  }
+
+  if (rawCode === 'FILE_TOO_LARGE') {
+    logger?.warn(
+      '[dsh-update-helper/httpApi] Control-plane file too large:',
+      routeLabel,
+      rawMessage,
+    );
+    return jsonError(
+      422,
+      'FILE_TOO_LARGE',
+      'A required control-plane file exceeds the safe size limit.',
+    );
+  }
+
+  if (rawCode === 'WAIT_PID_TIMEOUT') {
+    logger?.warn('[dsh-update-helper/httpApi] Host exit wait timed out:', routeLabel, rawMessage);
+    return jsonError(
+      503,
+      'WAIT_PID_TIMEOUT',
+      'Timed out waiting for the previous host process to exit.',
+    );
+  }
+
+  if (rawCode === 'EACCES' || rawCode === 'EPERM') {
+    logger?.error(
+      '[dsh-update-helper/httpApi] Filesystem permission denied:',
+      routeLabel,
+      rawCode,
+      rawMessage,
+    );
+    return jsonError(
+      403,
+      'FS_PERMISSION_DENIED',
+      'Insufficient filesystem permissions to access the DeepSeek Harness data directory.',
+    );
+  }
+
+  if (rawCode === 'EROFS') {
+    logger?.error('[dsh-update-helper/httpApi] Read-only filesystem:', routeLabel, rawMessage);
+    return jsonError(
+      403,
+      'FS_READ_ONLY',
+      'The DeepSeek Harness data directory resides on a read-only filesystem.',
+    );
+  }
+
+  if (rawCode === 'ENOSPC') {
+    logger?.error('[dsh-update-helper/httpApi] No disk space left:', routeLabel, rawMessage);
+    return jsonError(
+      507,
+      'FS_NO_SPACE',
+      'Insufficient disk space available to complete the operation.',
+    );
+  }
+
   if (LOCK_ERROR_CODES.has(rawCode) || numericStatus === 409) {
-    logger?.warn('[dsh-update-helper/httpApi] Lock conflict:', rawCode || '409', rawMessage);
+    logger?.warn(
+      '[dsh-update-helper/httpApi] Lock conflict:',
+      routeLabel,
+      rawCode || '409',
+      rawMessage,
+    );
     return jsonError(
       409,
       'LOCK_CONFLICT',
@@ -1161,25 +1375,33 @@ function mapErrorToResponse(error: unknown, logger?: DshLoggerLike): DshHttpResp
   if (NOT_FOUND_ERROR_CODES.has(rawCode) || numericStatus === 404) {
     const code =
       rawCode === 'PLAN_NOT_FOUND' || rawCode === 'SNAPSHOT_NOT_FOUND' ? rawCode : 'NOT_FOUND';
-    logger?.warn('[dsh-update-helper/httpApi] Resource not found:', code, rawMessage);
+    logger?.warn('[dsh-update-helper/httpApi] Resource not found:', routeLabel, code, rawMessage);
     return jsonError(404, code, 'The requested resource was not found.');
   }
 
   if (numericStatus === 403) {
-    logger?.warn('[dsh-update-helper/httpApi] Forbidden:', rawMessage);
+    logger?.warn('[dsh-update-helper/httpApi] Forbidden:', routeLabel, rawMessage);
     return jsonError(403, 'FORBIDDEN', 'Access to this operation is forbidden.');
   }
 
   if (numericStatus === 400) {
-    logger?.warn('[dsh-update-helper/httpApi] Bad request:', rawMessage);
+    logger?.warn('[dsh-update-helper/httpApi] Bad request:', routeLabel, rawMessage);
     return jsonError(400, 'INVALID_REQUEST', 'Invalid request parameters.');
   }
 
-  logger?.error(
+  const logArgs: unknown[] = [
     '[dsh-update-helper/httpApi] Unhandled route error:',
+    routeLabel,
+    rawName,
     rawCode || 'INTERNAL_ERROR',
-    rawMessage,
-  );
+    rawMessage || String(error),
+    ...(rawStack ? [rawStack] : []),
+  ];
+  if (logger) {
+    logger.error(...logArgs);
+  } else {
+    console.error(...logArgs);
+  }
   return jsonError(500, 'INTERNAL_ERROR', 'An unexpected internal error occurred.');
 }
 
@@ -1241,7 +1463,7 @@ function wrapRouteHandler(
       assertValidContentLength(req);
       return await handler(req);
     } catch (error) {
-      return mapErrorToResponse(error, deps.logger);
+      return mapErrorToResponse(error, deps.logger, { method: req.method, path: req.path });
     }
   };
 }
@@ -1849,7 +2071,31 @@ export function createHostHttpRoutes(
           targetDshVersion = validateSemverVersion(cachedReport.targetDshVersion);
         }
 
-        const actions = parsePlanActions(body.actions);
+        const parsedActions = parsePlanActions(body.actions);
+        const cachedPluginByName = cachedReport
+          ? new Map(cachedReport.plugins.map((plugin) => [plugin.packageName, plugin]))
+          : null;
+        const actions = parsedActions.map((action) => {
+          if (
+            action.action === 'co-upgrade' &&
+            action.source === 'github' &&
+            action.targetVersion !== undefined &&
+            !action.targetVersion.startsWith('github:')
+          ) {
+            const candidate = cachedPluginByName?.get(action.packageName)?.coUpgradeCandidate;
+            if (
+              candidate?.source === 'github' &&
+              candidate.version === action.targetVersion &&
+              candidate.githubSpec
+            ) {
+              return {
+                ...action,
+                targetVersion: validateGitHubPluginSpec(candidate.githubSpec),
+              };
+            }
+          }
+          return action;
+        });
         const createSnapshot = parseOptionalBoolean(body.createSnapshot, 'createSnapshot');
         const autoRollback = parseOptionalBoolean(body.autoRollback, 'autoRollback');
         const requestedHostBlockersAcknowledged = parseOptionalBoolean(
@@ -2431,7 +2677,13 @@ export function registerHostHttpApi(
           );
           writeNodeHttpJsonResponse(nodeRes, response);
         } catch (error) {
-          writeNodeHttpJsonResponse(nodeRes, mapErrorToResponse(error, deps.logger));
+          writeNodeHttpJsonResponse(
+            nodeRes,
+            mapErrorToResponse(error, deps.logger, {
+              method: nodeReq.method,
+              path: nodeReq.url,
+            }),
+          );
         }
       },
     });
@@ -2539,7 +2791,7 @@ export async function dispatchHostHttpRequest(
       admittedPeer: options?.admittedPeer,
     });
   } catch (error) {
-    return mapErrorToResponse(error);
+    return mapErrorToResponse(error, undefined, { method: normalizedMethod, path: rawPath });
   }
 
   return jsonError(

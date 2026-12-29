@@ -10,6 +10,7 @@ import {
   restoreQuarantinedPlugins,
 } from '../../src/tx/quarantineStore.js';
 import {
+  applyQuarantineOverridesYaml,
   findFatalRecoveryBakFiles,
   listCordisPatchEntries,
   mergeFatalRecoveryBackupYaml,
@@ -176,5 +177,30 @@ describe('tx/yamlPatcher & tx/quarantineStore', () => {
       listCordisPatchEntries(afterRestoreYaml).find((e) => e.name === 'legacy-plugin')?.disabled,
     ).toBe(false);
     expect(afterRestoreYaml).toContain('disabled: !!js');
+  });
+
+  it('auto-initializes null `plugins:` mapping on root YAMLMap for both patchCordisYaml and applyQuarantineOverridesYaml', () => {
+    const nullPluginsRoot = '# Profile root map with empty plugins\nplugins:\n';
+
+    const patched = patchCordisYaml(nullPluginsRoot, [
+      { packageName: '@anionex/dsh-vision-toolkit', enabled: false },
+    ]);
+    expect(patched.insertedOverrides).toEqual(['@anionex/dsh-vision-toolkit']);
+    expect(
+      listCordisPatchEntries(patched.yaml).find(
+        (entry) => entry.name === '@anionex/dsh-vision-toolkit',
+      )?.disabled,
+    ).toBe(true);
+
+    const quarantined = applyQuarantineOverridesYaml(nullPluginsRoot, [
+      { packageName: '@nanmicoder/dsh-agent-teams', id: 'agent-teams' },
+    ]);
+    expect(quarantined.insertedOverrides).toEqual(['@nanmicoder/dsh-agent-teams']);
+    expect(quarantined.yaml).toContain('dsh-update-helper:quarantine:@nanmicoder/dsh-agent-teams');
+    expect(
+      listCordisPatchEntries(quarantined.yaml).find(
+        (entry) => entry.name === '@nanmicoder/dsh-agent-teams',
+      )?.disabled,
+    ).toBe(true);
   });
 });

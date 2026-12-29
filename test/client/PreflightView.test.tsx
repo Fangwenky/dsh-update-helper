@@ -543,4 +543,106 @@ describe('PreflightView', () => {
     expect(blockingGroup.textContent).toContain('dsh-legacy-theme-bridge');
     expect(blockingGroup.textContent).not.toContain('dsh-historical-quarantined');
   });
+
+  it('scrolls top error banner into view and renders compact inline error inside sticky footer when errorMessage is set', () => {
+    const scrollIntoViewMock = vi.fn();
+    const originalScrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = scrollIntoViewMock;
+
+    try {
+      const { rerender } = render(
+        <div className="du-root">
+          <PreflightView
+            report={createMockReport()}
+            errorMessage={null}
+            onBack={vi.fn()}
+            onSubmitUpgrade={vi.fn()}
+          />
+        </div>,
+      );
+
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(document.querySelector('[data-du-sticky-error="true"]')).toBeNull();
+      expect(scrollIntoViewMock).not.toHaveBeenCalled();
+
+      rerender(
+        <div className="du-root">
+          <PreflightView
+            report={createMockReport()}
+            errorMessage="启动安全升级失败：检测到计划动作异常"
+            onBack={vi.fn()}
+            onSubmitUpgrade={vi.fn()}
+          />
+        </div>,
+      );
+
+      const topAlert = screen.getByRole('alert');
+      expect(topAlert.textContent).toContain('启动安全升级失败：检测到计划动作异常');
+      expect(scrollIntoViewMock).toHaveBeenCalledTimes(1);
+      expect(scrollIntoViewMock).toHaveBeenCalledWith({
+        behavior: 'smooth',
+        block: 'nearest',
+      });
+
+      const stickyErr = document.querySelector('[data-du-sticky-error="true"]');
+      expect(stickyErr).not.toBeNull();
+      expect(stickyErr?.textContent).toContain('启动安全升级失败：检测到计划动作异常');
+    } finally {
+      Element.prototype.scrollIntoView = originalScrollIntoView;
+    }
+  });
+
+  it('truncates action reasons longer than 500 characters and forwards githubSpec for GitHub co-upgrade candidates', async () => {
+    const user = userEvent.setup();
+    const onSubmitUpgrade = vi.fn();
+    const longReason = `原因说明：${'A'.repeat(620)}`;
+    const report = createMockReport({
+      plugins: [
+        {
+          id: '@anionex/dsh-vision-toolkit',
+          packageName: '@anionex/dsh-vision-toolkit',
+          displayName: 'Vision Toolkit',
+          source: 'github',
+          currentVersion: '0.1.50',
+          enabled: true,
+          pinned: false,
+          quarantined: false,
+          fiberState: 'active',
+          risk: 'co-upgrade-available',
+          reasons: [longReason],
+          evidenceBadges: ['契约: engines.dsh'],
+          declaredDshRange: '^0.3.0',
+          coUpgradeCandidate: {
+            version: '0.1.56',
+            source: 'github',
+            githubRef: 'v0.1.56',
+            githubSpec: 'github:Anionex/dsh-vision-toolkit#v0.1.56',
+          },
+          staticHits: [],
+          warnings: {
+            hasNativeAddon: false,
+            hasDoubleMount: false,
+            shadowsCorePackages: [],
+            overridesPresetOrProjection: false,
+          },
+          recommendedAction: 'co-upgrade',
+        },
+      ],
+    });
+
+    render(
+      <div className="du-root">
+        <PreflightView report={report} onBack={vi.fn()} onSubmitUpgrade={onSubmitUpgrade} />
+      </div>,
+    );
+
+    await user.click(screen.getByRole('button', { name: '安全升级（协同更新 1 个）' }));
+    expect(onSubmitUpgrade).toHaveBeenCalledTimes(1);
+    const payload = onSubmitUpgrade.mock.calls[0]?.[0] as {
+      actions: Array<{ targetVersion?: string; source?: string; reason?: string }>;
+    };
+    expect(payload.actions[0]?.source).toBe('github');
+    expect(payload.actions[0]?.targetVersion).toBe('github:Anionex/dsh-vision-toolkit#v0.1.56');
+    expect(payload.actions[0]?.reason?.length).toBeLessThanOrEqual(500);
+  });
 });

@@ -2423,4 +2423,269 @@ describe('Host HTTP API routes & auth contract', () => {
       approvedByUser: true,
     });
   });
+
+  it('maps domain and filesystem errors cleanly without falling back to HTTP 500 and logs stacks via console.error when logger is absent', async () => {
+    const cases: ReadonlyArray<{
+      readonly label: string;
+      readonly error: unknown;
+      readonly expectedStatus: number;
+      readonly expectedCode: string;
+    }> = [
+      {
+        label: 'INVALID_PLAN_ACTION',
+        error: Object.assign(new Error('GitHub co-upgrade invalid for /Users/secret/pkg'), {
+          code: 'INVALID_PLAN_ACTION',
+        }),
+        expectedStatus: 400,
+        expectedCode: 'INVALID_PLAN_ACTION',
+      },
+      {
+        label: 'NON_SELF_UPGRADABLE_HOST',
+        error: Object.assign(new Error('git-source cannot self-upgrade'), {
+          code: 'NON_SELF_UPGRADABLE_HOST',
+        }),
+        expectedStatus: 409,
+        expectedCode: 'NON_SELF_UPGRADABLE_HOST',
+      },
+      {
+        label: 'PLUGIN_QUARANTINED',
+        error: Object.assign(new Error('plugin is quarantined'), { code: 'PLUGIN_QUARANTINED' }),
+        expectedStatus: 409,
+        expectedCode: 'PLUGIN_QUARANTINED',
+      },
+      {
+        label: 'PREFERENCES_CORRUPT',
+        error: Object.assign(new Error('bad json /Users/alice/.dsh/prefs'), {
+          code: 'PREFERENCES_CORRUPT',
+        }),
+        expectedStatus: 422,
+        expectedCode: 'PREFERENCES_CORRUPT',
+      },
+      {
+        label: 'QUARANTINE_STORE_CORRUPT',
+        error: Object.assign(new Error('bad quarantine json'), {
+          code: 'QUARANTINE_STORE_CORRUPT',
+        }),
+        expectedStatus: 422,
+        expectedCode: 'QUARANTINE_STORE_CORRUPT',
+      },
+      {
+        label: 'SNAPSHOT_FILE_TOO_LARGE',
+        error: Object.assign(new Error('file too large'), { code: 'SNAPSHOT_FILE_TOO_LARGE' }),
+        expectedStatus: 422,
+        expectedCode: 'SNAPSHOT_FILE_TOO_LARGE',
+      },
+      {
+        label: 'SNAPSHOT_TOTAL_TOO_LARGE',
+        error: Object.assign(new Error('total too large'), { code: 'SNAPSHOT_TOTAL_TOO_LARGE' }),
+        expectedStatus: 422,
+        expectedCode: 'SNAPSHOT_TOTAL_TOO_LARGE',
+      },
+      {
+        label: 'SNAPSHOT_UNSAFE_SOURCE',
+        error: Object.assign(new Error('symlink'), { code: 'SNAPSHOT_UNSAFE_SOURCE' }),
+        expectedStatus: 400,
+        expectedCode: 'SNAPSHOT_UNSAFE_SOURCE',
+      },
+      {
+        label: 'SNAPSHOT_INTEGRITY_FAILED',
+        error: Object.assign(new Error('sha mismatch'), { code: 'SNAPSHOT_INTEGRITY_FAILED' }),
+        expectedStatus: 422,
+        expectedCode: 'SNAPSHOT_INTEGRITY_FAILED',
+      },
+      {
+        label: 'INVALID_YAML_SYNTAX',
+        error: Object.assign(new Error('bad yaml'), { code: 'INVALID_YAML_SYNTAX' }),
+        expectedStatus: 422,
+        expectedCode: 'INVALID_YAML_SYNTAX',
+      },
+      {
+        label: 'UNSUPPORTED_YAML_ROOT',
+        error: Object.assign(new Error('bad root'), { code: 'UNSUPPORTED_YAML_ROOT' }),
+        expectedStatus: 422,
+        expectedCode: 'UNSUPPORTED_YAML_ROOT',
+      },
+      {
+        label: 'SYMLINK_REJECTED',
+        error: Object.assign(new Error('symlink rejected'), { code: 'SYMLINK_REJECTED' }),
+        expectedStatus: 400,
+        expectedCode: 'SYMLINK_REJECTED',
+      },
+      {
+        label: 'NOT_REGULAR_FILE',
+        error: Object.assign(new Error('dir not file'), { code: 'NOT_REGULAR_FILE' }),
+        expectedStatus: 400,
+        expectedCode: 'NOT_REGULAR_FILE',
+      },
+      {
+        label: 'FILE_TOO_LARGE',
+        error: Object.assign(new Error('control file huge'), { code: 'FILE_TOO_LARGE' }),
+        expectedStatus: 422,
+        expectedCode: 'FILE_TOO_LARGE',
+      },
+      {
+        label: 'WAIT_PID_TIMEOUT',
+        error: Object.assign(new Error('pid timeout'), { code: 'WAIT_PID_TIMEOUT' }),
+        expectedStatus: 503,
+        expectedCode: 'WAIT_PID_TIMEOUT',
+      },
+      {
+        label: 'EACCES',
+        error: Object.assign(new Error('EACCES /Users/alice/.dsh'), { code: 'EACCES' }),
+        expectedStatus: 403,
+        expectedCode: 'FS_PERMISSION_DENIED',
+      },
+      {
+        label: 'EROFS',
+        error: Object.assign(new Error('EROFS /Volumes/ro'), { code: 'EROFS' }),
+        expectedStatus: 403,
+        expectedCode: 'FS_READ_ONLY',
+      },
+      {
+        label: 'ENOSPC',
+        error: Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' }),
+        expectedStatus: 507,
+        expectedCode: 'FS_NO_SPACE',
+      },
+      {
+        label: 'ELOOP',
+        error: Object.assign(new Error('ELOOP'), { code: 'ELOOP' }),
+        expectedStatus: 400,
+        expectedCode: 'SYMLINK_REJECTED',
+      },
+    ];
+
+    for (const testCase of cases) {
+      const { preflight, tx } = createMockServices();
+      vi.mocked(tx.createSnapshot).mockRejectedValueOnce(testCase.error);
+      const routes = createHostHttpRoutes({ preflight, tx });
+      const res = await dispatchHostHttpRequest(
+        routes,
+        sameOriginReq('POST', API_ROUTES.SNAPSHOTS, { profile: 'web' }),
+      );
+      expect(res.status, testCase.label).toBe(testCase.expectedStatus);
+      const body = res.body as { ok: boolean; error: { code: string; message: string } };
+      expect(body.ok).toBe(false);
+      expect(body.error.code).toBe(testCase.expectedCode);
+      expect(body.error.message).not.toContain('/Users/');
+      expect(body.error.message).not.toContain('/Volumes/');
+    }
+
+    // Verify unrecognized 500 error falls back to console.error with route + stack when logger is absent
+    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const { preflight, tx } = createMockServices();
+      vi.mocked(tx.createSnapshot).mockRejectedValueOnce(new TypeError('Unexpected null deref'));
+      const routesNoLogger = createHostHttpRoutes({ preflight, tx });
+      const res500 = await dispatchHostHttpRequest(
+        routesNoLogger,
+        sameOriginReq('POST', API_ROUTES.SNAPSHOTS, { profile: 'web' }),
+      );
+      expect(res500.status).toBe(500);
+      expect(consoleSpy).toHaveBeenCalledTimes(1);
+      const logged = consoleSpy.mock.calls[0]?.map(String).join(' ') ?? '';
+      expect(logged).toContain('POST /dsh-update-helper/api/snapshots');
+      expect(logged).toContain('TypeError');
+      expect(logged).toContain('Unexpected null deref');
+    } finally {
+      consoleSpy.mockRestore();
+    }
+  });
+
+  it('POST /api/plan accepts both SemVer and github:owner/repo#ref for source: github and rejects github: spec for source: npm', async () => {
+    const { preflight, tx } = createMockServices();
+    const state = createHostRuntimeState();
+    const cached = createMockReport('desktop');
+    const basePlugin = cached.plugins[0];
+    if (!basePlugin) {
+      throw new Error('Expected mock plugin in report');
+    }
+    state.recordReport({
+      ...cached,
+      reportId: 'rep-gh-plan',
+      plugins: [
+        {
+          ...basePlugin,
+          packageName: '@anionex/dsh-vision-toolkit',
+          source: 'github',
+          coUpgradeCandidate: {
+            version: '0.1.56',
+            source: 'github',
+            githubRef: 'v0.1.56',
+            githubSpec: 'github:Anionex/dsh-vision-toolkit#v0.1.56',
+          },
+        },
+      ],
+    });
+    const routes = createHostHttpRoutes({ preflight, tx, state });
+
+    // 1. Explicit github:owner/repo#ref accepted for source: 'github'
+    const explicitRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.PLAN, {
+        reportId: 'rep-gh-plan',
+        profile: 'desktop',
+        targetDshVersion: '0.4.0-rc.2',
+        actions: [
+          {
+            id: '@anionex/dsh-vision-toolkit',
+            packageName: '@anionex/dsh-vision-toolkit',
+            action: 'co-upgrade',
+            currentVersion: '0.1.50',
+            targetVersion: 'github:Anionex/dsh-vision-toolkit#v0.1.56',
+            source: 'github',
+          },
+        ],
+      }),
+    );
+    expect(explicitRes.status).toBe(201);
+    expect(vi.mocked(tx.createPlan).mock.calls[0]?.[0]?.actions[0]?.targetVersion).toBe(
+      'github:Anionex/dsh-vision-toolkit#v0.1.56',
+    );
+
+    // 2. Pure SemVer accepted for source: 'github' and enriched from cachedReport's exact githubSpec
+    const semverRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.PLAN, {
+        reportId: 'rep-gh-plan',
+        profile: 'desktop',
+        targetDshVersion: '0.4.0-rc.2',
+        actions: [
+          {
+            id: '@anionex/dsh-vision-toolkit',
+            packageName: '@anionex/dsh-vision-toolkit',
+            action: 'co-upgrade',
+            currentVersion: '0.1.50',
+            targetVersion: '0.1.56',
+            source: 'github',
+          },
+        ],
+      }),
+    );
+    expect(semverRes.status).toBe(201);
+    expect(vi.mocked(tx.createPlan).mock.calls[1]?.[0]?.actions[0]?.targetVersion).toBe(
+      'github:Anionex/dsh-vision-toolkit#v0.1.56',
+    );
+
+    // 3. github: spec rejected with 400 when source is 'npm'
+    const badNpmRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.PLAN, {
+        reportId: 'rep-gh-plan',
+        profile: 'desktop',
+        targetDshVersion: '0.4.0-rc.2',
+        actions: [
+          {
+            id: 'npm-pkg',
+            packageName: 'npm-pkg',
+            action: 'co-upgrade',
+            currentVersion: '1.0.0',
+            targetVersion: 'github:owner/repo#v2.0.0',
+            source: 'npm',
+          },
+        ],
+      }),
+    );
+    expect(badNpmRes.status).toBe(400);
+  });
 });

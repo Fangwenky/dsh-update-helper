@@ -8,7 +8,24 @@ import type {
   UpgradePlanPluginAction,
   UpgradePluginDecision,
 } from '../../core/types.js';
+import { CONTROL_CHARS_RE } from '../../core/validators.js';
 import { toSafeHttpsUrl } from '../api.js';
+
+const MAX_ACTION_REASON_LENGTH = 500;
+
+function truncateActionReason(raw: string | undefined): string | undefined {
+  if (typeof raw !== 'string') {
+    return undefined;
+  }
+  const cleaned = raw.replace(new RegExp(CONTROL_CHARS_RE.source, 'g'), ' ').trim();
+  if (cleaned.length === 0) {
+    return undefined;
+  }
+  if (cleaned.length <= MAX_ACTION_REASON_LENGTH) {
+    return cleaned;
+  }
+  return `${cleaned.slice(0, MAX_ACTION_REASON_LENGTH - 1)}…`;
+}
 
 export interface PreflightViewProps {
   readonly report: PreflightReport;
@@ -146,6 +163,7 @@ export function PreflightView({
   const [createSnapshot, setCreateSnapshot] = React.useState(true);
   const [expandedHits, setExpandedHits] = React.useState<ReadonlySet<string>>(() => new Set());
   const [compatibleExpanded, setCompatibleExpanded] = React.useState(false);
+  const errorBannerRef = React.useRef<HTMLDivElement | null>(null);
 
   React.useEffect(() => {
     setDecisions(buildInitialDecisions(report));
@@ -153,6 +171,12 @@ export function PreflightView({
     setCompatibleExpanded(false);
     setCreateSnapshot(true);
   }, [report]);
+
+  React.useEffect(() => {
+    if (errorMessage && typeof errorBannerRef.current?.scrollIntoView === 'function') {
+      errorBannerRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }, [errorMessage]);
 
   const hasHardBlocker = React.useMemo(
     () => report.hasHardHostBlocker || report.hostGates.some((gate) => gate.severity === 'blocker'),
@@ -253,14 +277,18 @@ export function PreflightView({
       const decision: UpgradePluginDecision =
         rawDecision === 'co-upgrade' && !canCoUpgradePlugin(plugin) ? 'keep' : rawDecision;
 
+      const safeReason = truncateActionReason(plugin.reasons[0]);
       actions.push({
         id: plugin.id,
         packageName: plugin.packageName,
         action: decision,
         currentVersion: plugin.currentVersion,
-        targetVersion: decision === 'co-upgrade' ? plugin.coUpgradeCandidate?.version : undefined,
+        targetVersion:
+          decision === 'co-upgrade'
+            ? (plugin.coUpgradeCandidate?.githubSpec ?? plugin.coUpgradeCandidate?.version)
+            : undefined,
         source: decision === 'co-upgrade' ? plugin.coUpgradeCandidate?.source : undefined,
-        reason: plugin.reasons[0],
+        ...(safeReason !== undefined ? { reason: safeReason } : {}),
       });
     }
 
@@ -319,7 +347,7 @@ export function PreflightView({
           </header>
 
           {errorMessage && (
-            <div className="du-banner du-banner--err" role="alert">
+            <div ref={errorBannerRef} className="du-banner du-banner--err" role="alert">
               <div className="du-banner-body">{errorMessage}</div>
             </div>
           )}
@@ -843,37 +871,47 @@ export function PreflightView({
       </div>
 
       <footer className="du-sticky-foot">
-        <div className="du-sticky-inner">
-          <label className="du-snap-opt">
-            <input
-              type="checkbox"
-              className="du-checkbox"
-              checked={createSnapshot}
-              disabled={isSubmitting}
-              onChange={(event) => setCreateSnapshot(event.target.checked)}
-            />
-            <span>
-              <span className="du-snap-opt-title">升级前自动创建回滚快照</span>
-              {' · '}保存 DSH 版本、插件清单与 <code className="du-code">cordis.patch.yml</code>
-              {!createSnapshot && <div className="du-snap-warn">未创建快照将无法一键回滚</div>}
-            </span>
-          </label>
+        <div className="du-sticky-stack">
+          {errorMessage && (
+            <div className="du-sticky-err" data-du-sticky-error="true">
+              <span className="du-sticky-err-badge" aria-hidden="true">
+                !
+              </span>
+              <span className="du-sticky-err-text">{errorMessage}</span>
+            </div>
+          )}
+          <div className="du-sticky-inner">
+            <label className="du-snap-opt">
+              <input
+                type="checkbox"
+                className="du-checkbox"
+                checked={createSnapshot}
+                disabled={isSubmitting}
+                onChange={(event) => setCreateSnapshot(event.target.checked)}
+              />
+              <span>
+                <span className="du-snap-opt-title">升级前自动创建回滚快照</span>
+                {' · '}保存 DSH 版本、插件清单与 <code className="du-code">cordis.patch.yml</code>
+                {!createSnapshot && <div className="du-snap-warn">未创建快照将无法一键回滚</div>}
+              </span>
+            </label>
 
-          <div className="du-status-acts du-sticky-actions">
-            {hasHardBlocker && (
-              <span className="du-chip du-chip--err">已拦截一键升级：请先修复主机阻塞项</span>
-            )}
-            <button type="button" className="du-btn" onClick={onBack} disabled={isSubmitting}>
-              暂缓升级
-            </button>
-            <button
-              type="button"
-              className="du-btn du-btn--primary"
-              disabled={hasHardBlocker || isSubmitting}
-              onClick={handleSubmit}
-            >
-              {ctaLabel}
-            </button>
+            <div className="du-status-acts du-sticky-actions">
+              {hasHardBlocker && (
+                <span className="du-chip du-chip--err">已拦截一键升级：请先修复主机阻塞项</span>
+              )}
+              <button type="button" className="du-btn" onClick={onBack} disabled={isSubmitting}>
+                暂缓升级
+              </button>
+              <button
+                type="button"
+                className="du-btn du-btn--primary"
+                disabled={hasHardBlocker || isSubmitting}
+                onClick={handleSubmit}
+              >
+                {ctaLabel}
+              </button>
+            </div>
           </div>
         </div>
       </footer>
