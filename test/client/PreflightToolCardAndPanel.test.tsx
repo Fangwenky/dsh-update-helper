@@ -12,7 +12,7 @@ import {
 } from '../../src/client/api.js';
 import { PreflightToolCard } from '../../src/client/components/PreflightToolCard.js';
 import { SettingsPanel } from '../../src/client/SettingsPanel.js';
-import { DU_STYLE_ATTRIBUTE } from '../../src/client/styles.js';
+import { DU_STYLES, DU_STYLE_ATTRIBUTE } from '../../src/client/styles.js';
 
 afterEach(() => {
   cleanup();
@@ -1108,5 +1108,59 @@ describe('SettingsPanel lifecycle, zero-loop guard, and end-to-end flow', () => 
       expect(screen.queryByRole('alert')).toBeNull();
     });
     expect(getStatusMock).toHaveBeenLastCalledWith(expect.objectContaining({ forceRefresh: true }));
+  });
+
+  it('[v0.2.3] preserves narrow-width banner and plugin-card flex rules and keeps direct banner buttons unstretched', async () => {
+    // Zero hardcoded colors in DU_STYLES
+    expect(DU_STYLES).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+    expect(DU_STYLES).not.toMatch(/\b(?:rgba?|hsla?)\s*\(/i);
+
+    // Plugin card body & actions wrap cleanly before squeezing text in narrow panes
+    expect(DU_STYLES).toMatch(
+      /\.du-root\s+\.du-pbody\s*\{[^}]*flex:\s*1 1 200px;[^}]*min-width:\s*0;/,
+    );
+    expect(DU_STYLES).toMatch(/\.du-root\s+\.du-pacts\s*\{[^}]*flex-wrap:\s*wrap;/);
+
+    // Banner base + narrow container query rules
+    expect(DU_STYLES).toMatch(/\.du-root\s+\.du-banner\s*\{[^}]*flex-wrap:\s*wrap;/);
+    expect(DU_STYLES).toMatch(/\.du-root\s+\.du-banner-body\s*\{[^}]*flex:\s*1 1 240px;/);
+    const container720 = DU_STYLES.slice(
+      DU_STYLES.indexOf('@container du-panel (max-width: 720px)'),
+      DU_STYLES.indexOf('@container du-panel (max-width: 640px)'),
+    );
+    expect(container720).toMatch(
+      /\.du-root\s+\.du-banner\s*\{[^}]*flex-direction:\s*column;[^}]*align-items:\s*stretch;/,
+    );
+    expect(container720).toMatch(
+      /\.du-root\s+\.du-banner\s*>\s*\.du-btn\s*\{[^}]*align-self:\s*flex-start;/,
+    );
+
+    // Error fallback banner renders direct child .du-btn ("重试") matching `.du-banner > .du-btn`
+    const { report, plan, execState } = createPanelFixtures();
+    const mockApi: UpdateHelperApiClient = {
+      getStatus: vi.fn().mockRejectedValueOnce(new Error('host offline')),
+      runPreflight: vi.fn().mockResolvedValue(report),
+      togglePlugin: vi.fn(),
+      setPluginPinned: vi.fn(),
+      updatePlugins: vi.fn(),
+      restoreQuarantined: vi.fn(),
+      listSnapshots: vi.fn().mockResolvedValue([]),
+      createSnapshot: vi.fn(),
+      rollback: vi.fn(),
+      createPlan: vi.fn().mockResolvedValue(plan),
+      applyPlan: vi.fn().mockResolvedValue(execState),
+      getExecutionState: vi.fn().mockResolvedValue(null),
+    };
+
+    render(<SettingsPanel api={mockApi} />);
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toBeTruthy();
+    });
+
+    const alertBanner = screen.getByRole('alert');
+    expect(alertBanner.classList.contains('du-banner')).toBe(true);
+    expect(alertBanner.querySelector(':scope > .du-banner-body')).toBeTruthy();
+    const retryBtn = alertBanner.querySelector(':scope > .du-btn');
+    expect(retryBtn?.textContent).toBe('重试');
   });
 });

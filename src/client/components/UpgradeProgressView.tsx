@@ -21,6 +21,144 @@ export interface UpgradeProgressViewProps {
   readonly onIsolateFailedPlugins?: (packageNames: readonly string[]) => void;
 }
 
+type DesktopUpdatePhase =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'downloading'
+  | 'verifying'
+  | 'installing'
+  | 'ready'
+  | 'error';
+
+interface DshDesktopUpdatePresentation {
+  readonly phase: DesktopUpdatePhase;
+  readonly version?: string;
+  readonly percent?: number;
+  readonly failure?: string;
+  readonly configurationError?: string;
+}
+
+interface DshDesktopUpdateBridge {
+  readonly status?: () => Promise<unknown>;
+  readonly open: () => Promise<void>;
+  readonly subscribe?: (listener: (state: unknown) => void) => () => void;
+}
+
+const VALID_DESKTOP_UPDATE_PHASES = new Set<DesktopUpdatePhase>([
+  'idle',
+  'checking',
+  'available',
+  'downloading',
+  'verifying',
+  'installing',
+  'ready',
+  'error',
+]);
+
+function normalizeDesktopUpdatePresentation(value: unknown): DshDesktopUpdatePresentation | null {
+  if (!value || typeof value !== 'object') {
+    return null;
+  }
+  const obj = value as Record<string, unknown>;
+  if (
+    typeof obj.phase !== 'string' ||
+    !VALID_DESKTOP_UPDATE_PHASES.has(obj.phase as DesktopUpdatePhase)
+  ) {
+    return null;
+  }
+  const percent =
+    typeof obj.percent === 'number' && Number.isFinite(obj.percent)
+      ? Math.max(0, Math.min(100, Math.round(obj.percent)))
+      : undefined;
+  return {
+    phase: obj.phase as DesktopUpdatePhase,
+    ...(typeof obj.version === 'string' && obj.version.trim().length > 0
+      ? { version: obj.version.trim() }
+      : {}),
+    ...(percent !== undefined ? { percent } : {}),
+    ...(typeof obj.failure === 'string' && obj.failure.trim().length > 0
+      ? { failure: obj.failure.trim() }
+      : {}),
+    ...(typeof obj.configurationError === 'string' && obj.configurationError.trim().length > 0
+      ? { configurationError: obj.configurationError.trim() }
+      : {}),
+  };
+}
+
+function getDesktopUpdateBridge(): DshDesktopUpdateBridge | undefined {
+  try {
+    const g = globalThis as {
+      readonly dshDesktop?: {
+        readonly protocolVersion?: unknown;
+        readonly updates?: unknown;
+      };
+    };
+    const desktop = g.dshDesktop;
+    if (!desktop || typeof desktop !== 'object' || desktop.protocolVersion !== 1) {
+      return undefined;
+    }
+    const updates = desktop.updates;
+    if (!updates || typeof updates !== 'object') {
+      return undefined;
+    }
+    const candidate = updates as Record<string, unknown>;
+    if (typeof candidate.open !== 'function') {
+      return undefined;
+    }
+    const openFn = candidate.open as () => unknown;
+    const statusFn =
+      typeof candidate.status === 'function' ? (candidate.status as () => unknown) : undefined;
+    const subscribeFn =
+      typeof candidate.subscribe === 'function'
+        ? (candidate.subscribe as (listener: (state: unknown) => void) => unknown)
+        : undefined;
+
+    return {
+      open: () => Promise.resolve(openFn.call(updates)).then(() => undefined),
+      ...(statusFn ? { status: () => Promise.resolve(statusFn.call(updates)) } : {}),
+      ...(subscribeFn
+        ? {
+            subscribe: (listener: (state: unknown) => void) => {
+              const unsub = subscribeFn.call(updates, listener);
+              return typeof unsub === 'function' ? (unsub as () => void) : () => {};
+            },
+          }
+        : {}),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function getDesktopUpdaterButtonLabel(
+  presentation: DshDesktopUpdatePresentation | null,
+  targetDshVersion: string,
+  isOpening: boolean,
+): string {
+  if (isOpening) {
+    return '正在拉起官方更新器…';
+  }
+  switch (presentation?.phase) {
+    case 'checking':
+      return '正在检查更新…';
+    case 'downloading':
+      return typeof presentation.percent === 'number'
+        ? `正在下载更新（${presentation.percent}%）…`
+        : '正在下载更新…';
+    case 'verifying':
+      return '正在校验安装包…';
+    case 'installing':
+      return '正在安装并准备重启…';
+    case 'ready':
+      return '更新已就绪 · 立即重启安装';
+    case 'error':
+      return '重试官方更新器';
+    default:
+      return `立即启动官方更新器升级 ${formatVersion(targetDshVersion)}`;
+  }
+}
+
 const CANONICAL_STEP_IDS: readonly UpgradeStepId[] = [
   'snapshot',
   'quarantine',
@@ -63,7 +201,7 @@ function defaultStepTitle(stepId: UpgradeStepId, isDesktop: boolean): string {
   }
 }
 
-function formatStepMeta(step: UpgradeStepState): string {
+function formatStepMeta(step: UpgradeStepState, isDesktopHandoff: boolean): string {
   const dur = formatDuration(step.durationMs);
   switch (step.status) {
     case 'completed':
@@ -77,6 +215,9 @@ function formatStepMeta(step: UpgradeStepState): string {
     case 'skipped':
       return '已跳过';
     case 'pending':
+      if (isDesktopHandoff && step.id === 'co-upgrade' && Boolean(step.summary)) {
+        return '重启后自动执行';
+      }
       return '等待执行';
   }
 }
@@ -134,11 +275,16 @@ export function UpgradeProgressView({
   const [showDetailedLog, setShowDetailedLog] = React.useState(false);
   const [reconnecting, setReconnecting] = React.useState(false);
   const [isManualChecking, setIsManualChecking] = React.useState(false);
+  const [desktopUpdateState, setDesktopUpdateState] =
+    React.useState<DshDesktopUpdatePresentation | null>(null);
+  const [isOpeningDesktopUpdater, setIsOpeningDesktopUpdater] = React.useState(false);
+  const [desktopUpdaterError, setDesktopUpdaterError] = React.useState<string | null>(null);
 
   const onStateChangeRef = React.useRef(onStateChange);
   onStateChangeRef.current = onStateChange;
   const pollSeqRef = React.useRef(0);
   const manualControllerRef = React.useRef<AbortController | null>(null);
+  const openingDesktopUpdaterRef = React.useRef(false);
   const mountedRef = React.useRef(true);
 
   React.useEffect(() => {
@@ -306,6 +452,17 @@ export function UpgradeProgressView({
     return lines.length > 0 ? lines.join('\n') : '暂无详细日志输出。';
   }, [steps, state.currentLogLine]);
 
+  const primaryActiveStepId = React.useMemo<UpgradeStepId | undefined>(() => {
+    if (state.currentStepId && steps.some((step) => step.id === state.currentStepId)) {
+      return state.currentStepId;
+    }
+    const activeStep = steps.find(
+      (step) =>
+        step.status === 'running' || step.status === 'waiting-user' || step.status === 'failed',
+    );
+    return activeStep?.id;
+  }, [state.currentStepId, steps]);
+
   const isDesktopHandoff =
     state.phase === 'awaiting-desktop-restart' ||
     (state.track === 'electron-desktop' &&
@@ -316,6 +473,111 @@ export function UpgradeProgressView({
   const failedPlugins = state.failedPlugins ?? [];
   const hasSnapshotProtection =
     typeof state.snapshotId === 'string' && state.snapshotId.trim().length > 0;
+
+  const desktopUpdateBridge = React.useMemo(
+    () => (isDesktopHandoff ? getDesktopUpdateBridge() : undefined),
+    [isDesktopHandoff],
+  );
+
+  React.useEffect(() => {
+    if (!isDesktopHandoff || !desktopUpdateBridge) {
+      setDesktopUpdateState(null);
+      setDesktopUpdaterError(null);
+      return;
+    }
+
+    let disposed = false;
+    let unsubscribe: (() => void) | undefined;
+
+    try {
+      unsubscribe = desktopUpdateBridge.subscribe?.((nextRaw) => {
+        if (disposed) {
+          return;
+        }
+        const normalized = normalizeDesktopUpdatePresentation(nextRaw);
+        if (normalized) {
+          setDesktopUpdateState(normalized);
+          if (normalized.phase !== 'error') {
+            setDesktopUpdaterError(null);
+          }
+        }
+      });
+    } catch {
+      // Non-fatal: manual open() still works even if subscribe throws.
+    }
+
+    if (desktopUpdateBridge.status) {
+      void desktopUpdateBridge
+        .status()
+        .then((initialRaw) => {
+          if (disposed) {
+            return;
+          }
+          const normalized = normalizeDesktopUpdatePresentation(initialRaw);
+          if (normalized) {
+            setDesktopUpdateState(normalized);
+          }
+        })
+        .catch(() => {
+          // Non-fatal: user can still click open() directly.
+        });
+    }
+
+    return () => {
+      disposed = true;
+      try {
+        unsubscribe?.();
+      } catch {
+        // Ignore bridge cleanup exceptions.
+      }
+    };
+  }, [isDesktopHandoff, desktopUpdateBridge]);
+
+  const handleOpenDesktopUpdater = async (): Promise<void> => {
+    if (!desktopUpdateBridge || openingDesktopUpdaterRef.current) {
+      return;
+    }
+    openingDesktopUpdaterRef.current = true;
+    setIsOpeningDesktopUpdater(true);
+    setDesktopUpdaterError(null);
+    try {
+      await desktopUpdateBridge.open();
+    } catch (error) {
+      if (mountedRef.current) {
+        const msg =
+          error instanceof Error && error.message.trim().length > 0
+            ? error.message.trim()
+            : '无法拉起官方更新器，请通过左下角「新版本」按钮手动触发。';
+        setDesktopUpdaterError(msg);
+      }
+    } finally {
+      openingDesktopUpdaterRef.current = false;
+      if (mountedRef.current) {
+        setIsOpeningDesktopUpdater(false);
+      }
+    }
+  };
+
+  const isDesktopUpdaterBusy =
+    isOpeningDesktopUpdater ||
+    desktopUpdateState?.phase === 'checking' ||
+    desktopUpdateState?.phase === 'downloading' ||
+    desktopUpdateState?.phase === 'verifying' ||
+    desktopUpdateState?.phase === 'installing';
+
+  const desktopUpdaterButtonLabel = getDesktopUpdaterButtonLabel(
+    desktopUpdateState,
+    state.targetDshVersion,
+    isOpeningDesktopUpdater,
+  );
+
+  const desktopBridgeErrorText =
+    desktopUpdaterError ??
+    (desktopUpdateState?.phase === 'error'
+      ? (desktopUpdateState.failure ??
+        desktopUpdateState.configurationError ??
+        '官方更新器返回异常，请重试或通过左下角「新版本」按钮手动触发。')
+      : null);
 
   const breadcrumbText = isCommitted
     ? '安全升级已完成'
@@ -407,23 +669,43 @@ export function UpgradeProgressView({
               </span>
               <span>
                 为保护 Electron 代码签名完整，本插件不会覆写 Desktop
-                应用二进制。请先关闭占用重启的长连接，再点击 DeepSeek Harness 官方更新弹窗安装{' '}
-                {formatVersion(state.targetDshVersion)}；新版首启后将自动读取{' '}
-                <code className="du-code">pending-plan.json</code> 续跑插件协同升级与健康自检。
+                应用二进制。请先关闭占用重启的长连接，
+                {desktopUpdateBridge
+                  ? `点击下方主按钮即可直接拉起官方更新器安装 ${formatVersion(state.targetDshVersion)}`
+                  : `再点击 DeepSeek Harness 官方更新弹窗安装 ${formatVersion(state.targetDshVersion)}`}
+                ；新版首启后将自动读取 <code className="du-code">pending-plan.json</code>{' '}
+                续跑插件协同升级与健康自检。
               </span>
+              {desktopBridgeErrorText && (
+                <div className="du-pdesc du-pdesc--err">{desktopBridgeErrorText}</div>
+              )}
             </div>
-            {api && (
+            {(desktopUpdateBridge || api) && (
               <div className="du-status-acts">
-                <button
-                  type="button"
-                  className="du-btn du-btn--sm"
-                  disabled={isManualChecking}
-                  onClick={() => {
-                    void handleManualCheckState();
-                  }}
-                >
-                  {isManualChecking ? '检查中…' : '重新检查状态'}
-                </button>
+                {desktopUpdateBridge && (
+                  <button
+                    type="button"
+                    className="du-btn du-btn--sm du-btn--primary"
+                    disabled={isDesktopUpdaterBusy}
+                    onClick={() => {
+                      void handleOpenDesktopUpdater();
+                    }}
+                  >
+                    {desktopUpdaterButtonLabel}
+                  </button>
+                )}
+                {api && (
+                  <button
+                    type="button"
+                    className="du-btn du-btn--sm"
+                    disabled={isManualChecking}
+                    onClick={() => {
+                      void handleManualCheckState();
+                    }}
+                  >
+                    {isManualChecking ? '检查中…' : '重新检查状态'}
+                  </button>
+                )}
               </div>
             )}
           </output>
@@ -519,11 +801,10 @@ export function UpgradeProgressView({
 
         <section className="du-timeline" aria-label="五步安全升级流水">
           {steps.map((step, index) => {
-            const isActiveStep =
-              step.status === 'running' ||
-              step.status === 'waiting-user' ||
-              step.id === state.currentStepId;
-            const inlineLog = isActiveStep ? (state.currentLogLine ?? step.detailLog) : undefined;
+            const isPrimaryActive = step.id === primaryActiveStepId;
+            const inlineLog = isPrimaryActive
+              ? (state.currentLogLine ?? step.detailLog)
+              : undefined;
 
             return (
               <div key={step.id} className={`du-tstep du-tstep--${step.status}`}>
@@ -536,7 +817,7 @@ export function UpgradeProgressView({
                       {index + 1}.{' '}
                       {step.title || defaultStepTitle(step.id, state.track === 'electron-desktop')}
                     </span>
-                    <span className="du-tmeta">{formatStepMeta(step)}</span>
+                    <span className="du-tmeta">{formatStepMeta(step, isDesktopHandoff)}</span>
                   </div>
                   {step.summary && <div className="du-tdesc">{step.summary}</div>}
                   {step.error && <div className="du-pdesc du-pdesc--err">{step.error}</div>}
@@ -556,7 +837,7 @@ export function UpgradeProgressView({
           ) : (
             <span className="du-chip du-chip--neutral">未创建回滚快照</span>
           )}
-          <span className="du-tdesc" style={{ flex: 1 }}>
+          <span className="du-tdesc" style={{ flex: '1 1 220px', minWidth: 0 }}>
             {hasSnapshotProtection
               ? `快照 ${state.snapshotId} · 即使重启失败或插件异常，也可随时通过快照一键回滚到 ${formatVersion(state.fromDshVersion)}，不丢失任何会话。`
               : '本次升级未启用自动快照；您仍可在历史快照抽屉中查看或恢复既有快照。'}

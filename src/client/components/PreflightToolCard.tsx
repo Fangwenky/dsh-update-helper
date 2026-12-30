@@ -748,7 +748,7 @@ export function PreflightToolCard(props: PreflightToolCardProps): React.ReactEle
           <div className="du-shield-box du-shield-box--sm">
             <ShieldSmallIcon />
           </div>
-          <div style={{ flex: 1, minWidth: 0 }}>
+          <div style={{ flex: '1 1 200px', minWidth: 0 }}>
             <div className="du-status-top">
               <span className="du-status-name">安全更新体检摘要</span>
               <span className="du-ver-pill">
