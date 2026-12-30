@@ -17,10 +17,13 @@ import {
 } from '../core/contracts.js';
 import type {
   DshReleaseChannel,
+  FailedPluginOutcome,
   PluginCompatibilityAssessment,
   PreflightReport,
+  SkippedPluginOutcome,
   SnapshotManifest,
   StaticScanHit,
+  UpdatePluginsResult,
 } from '../core/types.js';
 import {
   CONTROL_CHARS_RE,
@@ -1470,7 +1473,7 @@ export function createModelTools(deps: ModelToolsDependencies): readonly DshMode
           }
         }
 
-        if (incompatiblePlugins.length > 0) {
+        if (incompatiblePlugins.length > 0 && plannedUpdates.length === 0) {
           return {
             executed: false,
             code: 'INCOMPATIBLE_PLUGIN_UPDATE',
@@ -1511,6 +1514,7 @@ export function createModelTools(deps: ModelToolsDependencies): readonly DshMode
             source: item.source,
           })),
           skipped: skippedPlugins,
+          ...(incompatiblePlugins.length > 0 ? { incompatible: incompatiblePlugins } : {}),
         };
 
         const approved = await checkExplicitApproval(
@@ -1535,7 +1539,7 @@ export function createModelTools(deps: ModelToolsDependencies): readonly DshMode
           };
         }
 
-        const result = await deps.tx.updatePlugins({
+        const rawResult = await deps.tx.updatePlugins({
           profile: env.activeProfile,
           plugins: plannedUpdates.map((item) => ({
             packageName: item.packageName,
@@ -1548,9 +1552,69 @@ export function createModelTools(deps: ModelToolsDependencies): readonly DshMode
           approvedByUser: true,
         });
         state.invalidateReports(env.activeProfile);
+
+        const preRejectedFailed: FailedPluginOutcome[] = incompatiblePlugins.map((item) => ({
+          packageName: item.packageName,
+          error: item.reason,
+        }));
+        const mergedFailed: FailedPluginOutcome[] = [...rawResult.failed, ...preRejectedFailed];
+        const mergedSkippedByPkg = new Map<string, SkippedPluginOutcome>();
+        for (const item of skippedPlugins) {
+          mergedSkippedByPkg.set(item.packageName, item);
+        }
+        for (const item of rawResult.skipped) {
+          mergedSkippedByPkg.set(item.packageName, item);
+        }
+        const mergedSkipped: SkippedPluginOutcome[] = [...mergedSkippedByPkg.values()];
+
+        let finalResult: UpdatePluginsResult = rawResult;
+        if (preRejectedFailed.length > 0) {
+          const preRejectSummary = preRejectedFailed
+            .map((item) => `${item.packageName}: ${item.error}`)
+            .join('; ');
+          const mergedError = rawResult.error
+            ? `${rawResult.error}; ${preRejectSummary}`
+            : preRejectSummary;
+          finalResult = {
+            ...rawResult,
+            success: rawResult.updated.length > 0,
+            failed: mergedFailed,
+            error: mergedError,
+          };
+        }
+
+        const partialSuccess = finalResult.updated.length > 0 && finalResult.failed.length > 0;
+        const updatedList = finalResult.updated
+          .map((item) => `${item.packageName} (${item.fromVersion} -> ${item.toVersion})`)
+          .join(', ');
+        const failedList = finalResult.failed
+          .map((item) => `${item.packageName}: ${item.error}`)
+          .join('; ');
+        const snapshotPart = finalResult.snapshotId ? ` (snapshot: ${finalResult.snapshotId})` : '';
+
+        let summary: string;
+        if (partialSuccess) {
+          summary = `Updated ${finalResult.updated.length} plugin(s) (${updatedList}); ${finalResult.failed.length} plugin(s) failed without affecting other updates (${failedList})${snapshotPart}.`;
+        } else if (finalResult.updated.length > 0) {
+          const skippedPart = mergedSkipped.length > 0 ? `; ${mergedSkipped.length} skipped` : '';
+          summary = `Updated ${finalResult.updated.length} plugin(s) (${updatedList})${skippedPart}${snapshotPart}.`;
+        } else if (finalResult.failed.length > 0) {
+          const rollbackPart = finalResult.rolledBack
+            ? ` (automatically rolled back to snapshot ${finalResult.snapshotId ?? ''})`
+            : '';
+          summary = `Failed to update ${finalResult.failed.length} plugin(s) (${failedList})${rollbackPart}.`;
+        } else {
+          summary = `No plugins were updated (${mergedSkipped.length} skipped).`;
+        }
+
         return {
           executed: true,
-          result,
+          partialSuccess,
+          summary,
+          updated: finalResult.updated,
+          failed: finalResult.failed,
+          skipped: mergedSkipped,
+          result: finalResult,
         };
       },
     ),

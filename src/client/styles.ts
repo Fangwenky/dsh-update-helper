@@ -436,6 +436,7 @@ export const DU_STYLES = `
   display: flex;
   flex-direction: column;
   gap: 4px;
+  word-break: break-word;
 }
 
 .du-root .du-banner-title {

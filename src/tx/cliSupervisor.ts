@@ -140,6 +140,7 @@ export interface TransactionalCoUpgradeOptions {
   readonly nodeExecPath?: string;
   readonly platform?: NodeJS.Platform;
   readonly isElectronRuntime?: boolean;
+  readonly restoreOnFailure?: boolean;
   readonly onLog?: (line: string) => void;
 }
 
@@ -807,6 +808,7 @@ export async function runTransactionalPluginCoUpgrades(
 
   const updatedPlugins: string[] = [];
   const failedPlugins: string[] = [];
+  const shouldRestoreOnFailure = options.restoreOnFailure !== false;
 
   for (const { action, spec } of specs) {
     options.onLog?.(`Co-upgrading plugin ${spec} via ${pmKind}...`);
@@ -826,7 +828,7 @@ export async function runTransactionalPluginCoUpgrades(
         const detail =
           result.stderr.trim() || result.stdout.trim() || `exit code ${result.exitCode}`;
         options.onLog?.(`Plugin co-upgrade failed for ${spec} (${detail}); restoring manifests...`);
-        const restored = await restoreManifests();
+        const restored = shouldRestoreOnFailure ? await restoreManifests() : false;
         return {
           success: false,
           updatedPlugins,
@@ -840,7 +842,7 @@ export async function runTransactionalPluginCoUpgrades(
       failedPlugins.push(action.packageName);
       const message = error instanceof Error ? error.message : String(error);
       options.onLog?.(`Plugin co-upgrade threw for ${spec} (${message}); restoring manifests...`);
-      const restored = await restoreManifests();
+      const restored = shouldRestoreOnFailure ? await restoreManifests() : false;
       return {
         success: false,
         updatedPlugins,

@@ -438,7 +438,7 @@ export function DashboardView({
               onClick={onRefresh}
               disabled={isRefreshing}
             >
-              重试
+              {isRefreshing ? '刷新中…' : '重试'}
             </button>
           </div>
         )}
