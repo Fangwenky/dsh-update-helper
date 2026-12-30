@@ -108,10 +108,15 @@ describe('tx/desktopHandoff', () => {
     });
 
     expect(handoffState.phase).toBe('awaiting-desktop-restart');
+    expect(handoffState.currentStepId).toBe('host-upgrade');
     expect(handoffState.snapshotId).toBeTruthy();
     expect(handoffState.currentLogLine).toContain('long connections');
     expect(handoffState.currentLogLine).toContain('official Desktop updater');
+    const coUpgradeStep = handoffState.steps.find((s) => s.id === 'co-upgrade');
+    expect(coUpgradeStep?.status).toBe('pending');
+    expect(coUpgradeStep?.summary).toContain('no manual action needed');
     expect(handoffState.steps.find((s) => s.id === 'host-upgrade')?.status).toBe('waiting-user');
+    expect(handoffState.steps.filter((s) => s.status === 'waiting-user')).toHaveLength(1);
 
     // Blocking plugin is pre-quarantined and pending-plan.json is written.
     const quarantined = await listQuarantined(tmpDir, 'desktop');

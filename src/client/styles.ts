@@ -404,6 +404,7 @@ export const DU_STYLES = `
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 12px;
   border: 1px solid var(--dsw-alias-border-l2);
   background: var(--dsw-alias-bg-layer-2);
@@ -431,12 +432,16 @@ export const DU_STYLES = `
 }
 
 .du-root .du-banner-body {
-  flex: 1;
+  flex: 1 1 240px;
   min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 4px;
   word-break: break-word;
+}
+
+.du-root .du-banner > .du-btn {
+  flex: none;
 }
 
 .du-root .du-banner-title {
@@ -557,7 +562,7 @@ export const DU_STYLES = `
 }
 
 .du-root .du-pbody {
-  flex: 1;
+  flex: 1 1 200px;
   min-width: 0;
   display: flex;
   flex-direction: column;
@@ -615,6 +620,8 @@ export const DU_STYLES = `
   align-items: center;
   gap: 8px;
   flex: none;
+  flex-wrap: wrap;
+  max-width: 100%;
 }
 
 /* Toggle Switch */
@@ -1048,6 +1055,7 @@ export const DU_STYLES = `
 .du-root .du-tdesc {
   font-size: 12px;
   color: var(--dsw-alias-label-secondary);
+  word-break: break-word;
 }
 
 .du-root .du-log-line {
@@ -1149,6 +1157,7 @@ export const DU_STYLES = `
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap;
 }
 
 .du-root .du-qcard {
@@ -1300,6 +1309,7 @@ export const DU_STYLES = `
   font-size: 12.5px;
   line-height: 18px;
   color: var(--dsw-alias-label-secondary);
+  word-break: break-word;
 }
 
 .du-root .du-cc-foot {
@@ -1397,6 +1407,16 @@ export const DU_STYLES = `
     width: 100%;
     justify-content: flex-start;
   }
+  .du-root .du-banner {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .du-root .du-banner-body {
+    flex: 0 1 auto;
+  }
+  .du-root .du-banner > .du-btn {
+    align-self: flex-start;
+  }
   .du-root .du-drawer {
     width: 100%;
   }
@@ -1449,6 +1469,16 @@ export const DU_STYLES = `
   .du-root .du-status-acts {
     width: 100%;
     justify-content: flex-start;
+  }
+  .du-root .du-banner {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .du-root .du-banner-body {
+    flex: 0 1 auto;
+  }
+  .du-root .du-banner > .du-btn {
+    align-self: flex-start;
   }
 }
 

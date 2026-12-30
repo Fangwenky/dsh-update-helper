@@ -9,10 +9,12 @@ import type {
 } from '../../src/core/types.js';
 import { SnapshotDrawer } from '../../src/client/components/SnapshotDrawer.js';
 import { UpgradeProgressView } from '../../src/client/components/UpgradeProgressView.js';
+import { DU_STYLES } from '../../src/client/styles.js';
 
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+  Reflect.deleteProperty(globalThis, 'dshDesktop');
 });
 
 function createWebExecutionState(
@@ -284,6 +286,286 @@ describe('UpgradeProgressView', () => {
     );
     expect(screen.getByText('已自动回滚至 v0.3.2')).toBeTruthy();
     expect(screen.queryByRole('button', { name: /一键回滚/ })).toBeNull();
+  });
+
+  it('[v0.2.3] protects .du-banner and snapshot protection card against narrow-width (564px) vertical squeeze', () => {
+    // Base banner rules: wrap enabled + flex-basis 240px on body + non-shrinking direct button
+    expect(DU_STYLES).toMatch(/\.du-root\s+\.du-banner\s*\{[^}]*flex-wrap:\s*wrap;/);
+    expect(DU_STYLES).toMatch(
+      /\.du-root\s+\.du-banner-body\s*\{[^}]*flex:\s*1 1 240px;[^}]*min-width:\s*0;/,
+    );
+    expect(DU_STYLES).toMatch(/\.du-root\s+\.du-banner\s*>\s*\.du-btn\s*\{[^}]*flex:\s*none;/);
+
+    // Narrow-width blocks (@media <= 900px and @container du-panel <= 720px) must stack banners
+    // vertically, reset body flex-basis to auto (preventing 240px vertical inflation), and keep
+    // direct child buttons left-aligned instead of stretching to 100% width.
+    const mediaStart = DU_STYLES.indexOf('@media (max-width: 900px)');
+    const containerStart = DU_STYLES.indexOf('@container du-panel (max-width: 720px)');
+    const container640Start = DU_STYLES.indexOf('@container du-panel (max-width: 640px)');
+    expect(mediaStart).toBeGreaterThan(-1);
+    expect(containerStart).toBeGreaterThan(mediaStart);
+    expect(container640Start).toBeGreaterThan(containerStart);
+
+    const mediaBlock = DU_STYLES.slice(mediaStart, containerStart);
+    const containerBlock = DU_STYLES.slice(containerStart, container640Start);
+
+    for (const block of [mediaBlock, containerBlock]) {
+      expect(block).toMatch(
+        /\.du-root\s+\.du-banner\s*\{[^}]*flex-direction:\s*column;[^}]*align-items:\s*stretch;/,
+      );
+      expect(block).toMatch(/\.du-root\s+\.du-banner-body\s*\{[^}]*flex:\s*0 1 auto;/);
+      expect(block).toMatch(
+        /\.du-root\s+\.du-banner\s*>\s*\.du-btn\s*\{[^}]*align-self:\s*flex-start;/,
+      );
+      // Preserve v0.1.5 2x2 stat grid and 26px sticky-footer skirt with zero regressions
+      expect(block).toContain('grid-template-columns: repeat(2, minmax(0, 1fr));');
+      expect(block).toContain('height: 26px;');
+    }
+
+    // Rendered Desktop handoff banner & bottom snapshot card protect text width against .du-status-acts
+    const desktopState = createWebExecutionState({
+      track: 'electron-desktop',
+      profile: 'desktop',
+      phase: 'awaiting-desktop-restart',
+      progressPercent: 40,
+      snapshotId: 'snap-20261230-0640',
+      currentStepId: 'host-upgrade',
+    });
+
+    const { container } = render(
+      <div className="du-root">
+        <UpgradeProgressView
+          executionState={desktopState}
+          api={{ getExecutionState: vi.fn().mockResolvedValue(desktopState) }}
+          onBack={vi.fn()}
+          onOpenSnapshots={vi.fn()}
+        />
+      </div>,
+    );
+
+    const handoffBanner = container.querySelector('.du-banner.du-banner--warn');
+    expect(handoffBanner).toBeTruthy();
+    expect(handoffBanner?.querySelector('.du-banner-body')).toBeTruthy();
+    expect(handoffBanner?.querySelector('.du-status-acts')).toBeTruthy();
+
+    const protectionCard = screen.getByRole('region', { name: '快照保护与日志操作' });
+    const protectionDesc = protectionCard.querySelector<HTMLElement>('.du-tdesc');
+    expect(protectionDesc).toBeTruthy();
+    expect(protectionDesc?.style.flex).toBe('1 1 220px');
+    expect(protectionDesc?.style.minWidth).toBe('0');
+  });
+
+  it('[v0.2.3] renders single waiting-user step (Step 4 only), labels Step 3 as automatic on restart, and renders currentLogLine only once', () => {
+    const sharedLog =
+      'Handoff ready for DeepSeek Harness Desktop v0.4.0. Trigger the official Desktop updater.';
+
+    // 1. Canonical v0.2.3 Desktop handoff state: Step 3 pending + Step 4 waiting-user
+    const canonicalDesktopState = createWebExecutionState({
+      track: 'electron-desktop',
+      profile: 'desktop',
+      phase: 'awaiting-desktop-restart',
+      progressPercent: 55,
+      currentStepId: 'host-upgrade',
+      currentLogLine: sharedLog,
+      steps: [
+        { id: 'snapshot', title: '创建配置与版本快照', status: 'completed', durationMs: 300 },
+        { id: 'quarantine', title: '临时隔离不兼容插件', status: 'completed', durationMs: 120 },
+        {
+          id: 'co-upgrade',
+          title: '协同更新适配插件',
+          status: 'pending',
+          summary:
+            'Queued 1 plugin co-upgrade(s) for automatic first-boot resume (no manual action needed).',
+        },
+        {
+          id: 'host-upgrade',
+          title: '移交 Desktop 官方签名更新器',
+          status: 'waiting-user',
+          summary: '请通过官方签名更新器安装 v0.4.0',
+        },
+        { id: 'watchdog', title: '首启健康自检', status: 'pending' },
+      ],
+    });
+
+    const { container, rerender } = render(
+      <div className="du-root">
+        <UpgradeProgressView
+          executionState={canonicalDesktopState}
+          onBack={vi.fn()}
+          onOpenSnapshots={vi.fn()}
+        />
+      </div>,
+    );
+
+    expect(screen.getAllByText('等待用户操作')).toHaveLength(1);
+    expect(screen.getByText('重启后自动执行')).toBeTruthy();
+    const logLines = container.querySelectorAll('.du-log-line');
+    expect(logLines).toHaveLength(1);
+    expect(logLines[0]?.textContent).toBe(sharedLog);
+
+    // 2. Even if a legacy persisted state had BOTH Step 3 and Step 4 as waiting-user,
+    // primaryActiveStepId MUST still render currentLogLine only ONCE (under Step 4).
+    const legacyDuplicateWaitingState = createWebExecutionState({
+      ...canonicalDesktopState,
+      steps: canonicalDesktopState.steps.map((step) =>
+        step.id === 'co-upgrade' ? { ...step, status: 'waiting-user' as const } : step,
+      ),
+    });
+
+    rerender(
+      <div className="du-root">
+        <UpgradeProgressView
+          executionState={legacyDuplicateWaitingState}
+          onBack={vi.fn()}
+          onOpenSnapshots={vi.fn()}
+        />
+      </div>,
+    );
+
+    expect(container.querySelectorAll('.du-log-line')).toHaveLength(1);
+  });
+
+  it('[v0.2.3] integrates globalThis.dshDesktop.updates bridge for one-click launch, live phase updates, error recovery, and unmount cleanup', async () => {
+    const user = userEvent.setup();
+    let listener: ((state: unknown) => void) | undefined;
+    const unsubscribe = vi.fn();
+    const statusMock = vi.fn().mockResolvedValue({ phase: 'available', version: '0.4.0' });
+    const openMock = vi
+      .fn()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error('updater window busy'));
+    const subscribeMock = vi.fn((cb: (state: unknown) => void) => {
+      listener = cb;
+      return unsubscribe;
+    });
+
+    (globalThis as Record<string, unknown>).dshDesktop = {
+      protocolVersion: 1,
+      updates: {
+        status: statusMock,
+        open: openMock,
+        subscribe: subscribeMock,
+      },
+    };
+
+    const desktopState = createWebExecutionState({
+      track: 'electron-desktop',
+      profile: 'desktop',
+      phase: 'awaiting-desktop-restart',
+      progressPercent: 55,
+      currentStepId: 'host-upgrade',
+    });
+
+    const getExecutionState = vi.fn().mockResolvedValue(desktopState);
+
+    const { unmount } = render(
+      <div className="du-root">
+        <UpgradeProgressView
+          executionState={desktopState}
+          api={{ getExecutionState }}
+          onBack={vi.fn()}
+          onOpenSnapshots={vi.fn()}
+        />
+      </div>,
+    );
+
+    expect(subscribeMock).toHaveBeenCalledTimes(1);
+    expect(statusMock).toHaveBeenCalledTimes(1);
+
+    // Primary official updater button + secondary manual recheck button both render
+    const launchBtn = screen.getByRole('button', {
+      name: '立即启动官方更新器升级 v0.4.0',
+    }) as HTMLButtonElement;
+    expect(launchBtn.disabled).toBe(false);
+    expect(screen.getByRole('button', { name: '重新检查状态' })).toBeTruthy();
+
+    // Clicking primary button calls globalThis.dshDesktop.updates.open()
+    await user.click(launchBtn);
+    expect(openMock).toHaveBeenCalledTimes(1);
+
+    // Live progress events via subscribe()
+    await act(async () => {
+      listener?.({ phase: 'checking' });
+    });
+    expect(
+      (screen.getByRole('button', { name: '正在检查更新…' }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    await act(async () => {
+      listener?.({ phase: 'downloading', percent: 62.4 });
+    });
+    expect(
+      (screen.getByRole('button', { name: '正在下载更新（62%）…' }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    await act(async () => {
+      listener?.({ phase: 'verifying' });
+    });
+    expect(
+      (screen.getByRole('button', { name: '正在校验安装包…' }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    await act(async () => {
+      listener?.({ phase: 'installing' });
+    });
+    expect(
+      (screen.getByRole('button', { name: '正在安装并准备重启…' }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    await act(async () => {
+      listener?.({ phase: 'ready', version: '0.4.0' });
+    });
+    const readyBtn = screen.getByRole('button', {
+      name: '更新已就绪 · 立即重启安装',
+    }) as HTMLButtonElement;
+    expect(readyBtn.disabled).toBe(false);
+
+    // Error phase from bridge displays failure and exposes retry button
+    await act(async () => {
+      listener?.({ phase: 'error', failure: '签名校验失败' });
+    });
+    expect(screen.getByText('签名校验失败')).toBeTruthy();
+    const retryBtn = screen.getByRole('button', { name: '重试官方更新器' }) as HTMLButtonElement;
+    expect(retryBtn.disabled).toBe(false);
+
+    // Clicking open() when it rejects surfaces friendly error without throwing
+    await user.click(retryBtn);
+    expect(openMock).toHaveBeenCalledTimes(2);
+    expect(screen.getByText('updater window busy')).toBeTruthy();
+
+    // Unmount cleans up subscription to prevent memory leaks
+    unmount();
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+  });
+
+  it('[v0.2.3] degrades gracefully when dshDesktop bridge is absent or protocolVersion mismatches', () => {
+    (globalThis as Record<string, unknown>).dshDesktop = {
+      protocolVersion: 99,
+      updates: { open: vi.fn() },
+    };
+
+    const desktopState = createWebExecutionState({
+      track: 'electron-desktop',
+      profile: 'desktop',
+      phase: 'awaiting-desktop-restart',
+      progressPercent: 55,
+      currentStepId: 'host-upgrade',
+    });
+
+    render(
+      <div className="du-root">
+        <UpgradeProgressView
+          executionState={desktopState}
+          api={{ getExecutionState: vi.fn().mockResolvedValue(desktopState) }}
+          onBack={vi.fn()}
+          onOpenSnapshots={vi.fn()}
+        />
+      </div>,
+    );
+
+    expect(screen.queryByRole('button', { name: /立即启动官方更新器/ })).toBeNull();
+    expect(screen.getByText(/再点击 DeepSeek Harness 官方更新弹窗安装/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: '重新检查状态' })).toBeTruthy();
   });
 });
 

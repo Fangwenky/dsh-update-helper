@@ -429,10 +429,10 @@ export async function executeDesktopHandoff(
       const handoffGuidance = `Handoff ready for DeepSeek Harness Desktop v${plan.targetDshVersion}. Close active long connections (MCP/SSE/terminal sessions), then trigger the official Desktop updater to restart. Co-upgrades will resume automatically on first boot.`;
 
       steps = updateStepInList(steps, 'co-upgrade', {
-        status: coUpgradePlugins.length > 0 ? 'waiting-user' : 'skipped',
+        status: coUpgradePlugins.length > 0 ? 'pending' : 'skipped',
         summary:
           coUpgradePlugins.length > 0
-            ? `Queued ${coUpgradePlugins.length} plugin co-upgrade(s) for automatic first-boot resume.`
+            ? `Queued ${coUpgradePlugins.length} plugin co-upgrade(s) for automatic first-boot resume (no manual action needed).`
             : 'No plugin co-upgrades queued.',
       });
       steps = updateStepInList(steps, 'host-upgrade', {
