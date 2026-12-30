@@ -363,3 +363,31 @@ export function sanitizeHttpsUrl(rawUrl: string): string {
 
   return parsed.toString();
 }
+
+/**
+ * Strips absolute POSIX/Windows/UNC/home filesystem paths (including spaces and `@scope` segments)
+ * and stack-like lines from error messages so host internals are never leaked.
+ */
+export function sanitizeErrorMessage(message: string): string {
+  const firstLine = message.split(/\r?\n/, 1)[0] ?? '';
+  return (
+    firstLine
+      // UNC paths: \\server\share\... (including spaces inside quoted/unquoted segments)
+      .replace(/\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9.$_-]+(?:\\[^'",;)}\]\r\n]+)*/g, '<path>')
+      // Windows drive paths with backslashes or forward slashes (including spaces and @scope)
+      .replace(/[A-Za-z]:[\\/](?:[^'",;)}\]\r\n]+)/g, '<path>')
+      // Home-relative paths: ~/... or ~\...
+      .replace(/(?:^|[\s(:['"])~[\\/](?:[^\s'",;)}\]]+)/g, (match) => {
+        const prefix = match.startsWith('~') ? '' : match.slice(0, 1);
+        return `${prefix}<path>`;
+      })
+      // Quoted POSIX absolute paths (may contain spaces and @scope)
+      .replace(/(['"])\/(?:[^'"\r\n]+)\1/g, '$1<path>$1')
+      // Unquoted POSIX absolute paths with >= 2 segments (supports @scope)
+      .replace(/(?:^|[\s(:['"])\/(?:[@A-Za-z0-9._-]+\/)+[@A-Za-z0-9._-]*/g, (match) => {
+        const prefix = match.startsWith('/') ? '' : match.slice(0, 1);
+        return `${prefix}<path>`;
+      })
+      .trim()
+  );
+}

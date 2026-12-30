@@ -35,11 +35,13 @@ import {
   resolveProfileControlFiles,
   resolveProfileDir,
   resolveUpdateHelperPaths,
+  sanitizeErrorMessage,
   validateNpmPackageName,
   validateSafeIdentifier,
   validateSemverVersion,
 } from '../core/index.js';
 import {
+  type CoUpgradeResult,
   type SpawnDetachedFn,
   createUpgradePlan,
   executeCliUpgrade,
@@ -52,7 +54,12 @@ import {
   executeDesktopHandoff,
   resumePendingDesktopPlan,
 } from './desktopHandoff.js';
-import { type LockfileDeps, safeReadRegularFileUtf8, withLock } from './lockfile.js';
+import {
+  type LockfileDeps,
+  safeReadRegularFile,
+  safeReadRegularFileUtf8,
+  withLock,
+} from './lockfile.js';
 import {
   listQuarantined,
   removeQuarantineRecord,
@@ -67,6 +74,7 @@ import {
 } from './rollback.js';
 import {
   MAX_SNAPSHOT_FILE_BYTES,
+  MAX_SNAPSHOT_LOCKFILE_BYTES,
   createSnapshot,
   getSnapshot,
   listSnapshots,
@@ -241,6 +249,52 @@ async function readInstalledPluginVersion(
     // Fallback to requested target version or dependency spec coercion below.
   }
   return fallbackVersion ?? semver.coerce(depSpec)?.version ?? '0.0.0';
+}
+
+interface StepControlFileBackup {
+  readonly packageJson: Buffer | null;
+  readonly pnpmLock: Buffer | null;
+  readonly packageLock: Buffer | null;
+  readonly cordisPatch: Buffer | null;
+}
+
+async function captureStepControlFiles(
+  controlFiles: ReturnType<typeof resolveProfileControlFiles>,
+  packageLockPath: string,
+): Promise<StepControlFileBackup> {
+  const [packageJson, pnpmLock, packageLock, cordisPatch] = await Promise.all([
+    safeReadRegularFile(controlFiles.packageJson, {
+      maxBytes: MAX_SNAPSHOT_FILE_BYTES,
+      allowMissing: true,
+    }),
+    safeReadRegularFile(controlFiles.pnpmLock, {
+      maxBytes: MAX_SNAPSHOT_LOCKFILE_BYTES,
+      allowMissing: true,
+    }),
+    safeReadRegularFile(packageLockPath, {
+      maxBytes: MAX_SNAPSHOT_LOCKFILE_BYTES,
+      allowMissing: true,
+    }),
+    safeReadRegularFile(controlFiles.cordisPatch, {
+      maxBytes: MAX_SNAPSHOT_FILE_BYTES,
+      allowMissing: true,
+    }),
+  ]);
+  return { packageJson, pnpmLock, packageLock, cordisPatch };
+}
+
+async function restoreControlFileFromBackup(
+  filePath: string,
+  backup: Buffer | null,
+): Promise<void> {
+  if (backup !== null) {
+    await atomicWriteFile(filePath, backup, {
+      dirMode: 0o700,
+      fileMode: 0o600,
+    });
+  } else if (fs.existsSync(filePath)) {
+    await fs.promises.unlink(filePath).catch(() => undefined);
+  }
 }
 
 function buildFallbackEnvironment(
@@ -912,32 +966,105 @@ export function createTransactionService(
             }
           }
 
-          const coUpgradeResult = await runTransactionalPluginCoUpgrades({
-            dshHomeDir,
-            profile,
-            distribution: env.distribution,
-            actions: actionable.map((entry) => entry.action),
-            commandRunner: options.commandRunner,
-            nodeExecPath: options.nodeExecPath ?? env.nodeRuntime.executablePath,
-            platform: options.platform,
-            isElectronRuntime: options.isElectronRuntime,
-          });
+          const packageLockPath = assertPathWithinRoot(
+            controlFiles.profileDir,
+            path.join(controlFiles.profileDir, 'package-lock.json'),
+          );
+          const updated: UpdatedPluginOutcome[] = [];
+          const failed: FailedPluginOutcome[] = [];
 
-          if (!coUpgradeResult.success) {
-            const failureMessage =
-              coUpgradeResult.error ??
+          for (const entry of actionable) {
+            let preStepBackup: StepControlFileBackup | null = null;
+            try {
+              preStepBackup = await captureStepControlFiles(controlFiles, packageLockPath);
+            } catch (captureErr) {
+              const rawMsg = captureErr instanceof Error ? captureErr.message : String(captureErr);
+              failed.push({
+                packageName: entry.packageName,
+                error:
+                  sanitizeErrorMessage(rawMsg) ||
+                  'Failed to capture pre-step control-plane files before plugin update.',
+              });
+              continue;
+            }
+
+            let stepResult: CoUpgradeResult | null = null;
+            let stepError: string | undefined;
+            try {
+              stepResult = await runTransactionalPluginCoUpgrades({
+                dshHomeDir,
+                profile,
+                distribution: env.distribution,
+                actions: [entry.action],
+                commandRunner: options.commandRunner,
+                nodeExecPath: options.nodeExecPath ?? env.nodeRuntime.executablePath,
+                platform: options.platform,
+                isElectronRuntime: options.isElectronRuntime,
+                restoreOnFailure: shouldAutoRollback,
+              });
+              if (!stepResult.success || !stepResult.updatedPlugins.includes(entry.packageName)) {
+                stepError =
+                  stepResult.error ??
+                  `Standalone plugin update failed for ${entry.packageName} during package installation.`;
+              }
+            } catch (execErr) {
+              stepError = execErr instanceof Error ? execErr.message : String(execErr);
+            }
+
+            if (stepError === undefined) {
+              const installedAfter = await readInstalledPluginVersion(
+                controlFiles.nodeModulesDir,
+                entry.packageName,
+                profileDeps.get(entry.packageName) ?? '',
+                entry.requestedTargetVersion,
+              );
+              updated.push({
+                packageName: entry.packageName,
+                fromVersion: entry.fromVersion,
+                toVersion: installedAfter,
+                source: entry.outcomeSource,
+              });
+              continue;
+            }
+
+            const sanitizedErr =
+              sanitizeErrorMessage(stepError) ||
               'Standalone plugin update failed during package installation.';
-            const failedNames =
-              coUpgradeResult.failedPlugins.length > 0
-                ? coUpgradeResult.failedPlugins
-                : actionable.map((entry) => entry.packageName);
-            const failed: FailedPluginOutcome[] = failedNames.map((pkgName) => ({
-              packageName: pkgName,
-              error: failureMessage,
-            }));
+            failed.push({
+              packageName: entry.packageName,
+              error: sanitizedErr,
+            });
 
+            if (shouldAutoRollback && preStepBackup !== null) {
+              try {
+                // Always restore cordis.patch.yml back to the pre-step state so a failing plugin
+                // never leaves half-mutated patch overrides behind while keeping earlier successes.
+                await restoreControlFileFromBackup(
+                  controlFiles.cordisPatch,
+                  preStepBackup.cordisPatch,
+                );
+                // If runTransactionalPluginCoUpgrades threw or returned before restoring manifests,
+                // restore package.json / lockfiles to the pre-step state here.
+                if (!stepResult?.restoredManifests) {
+                  await restoreControlFileFromBackup(
+                    controlFiles.packageJson,
+                    preStepBackup.packageJson,
+                  );
+                  await restoreControlFileFromBackup(controlFiles.pnpmLock, preStepBackup.pnpmLock);
+                  await restoreControlFileFromBackup(packageLockPath, preStepBackup.packageLock);
+                }
+              } catch {
+                // Best-effort single-step restore; preserve already-updated plugins and continue batch.
+              }
+            }
+          }
+
+          if (updated.length === 0 && failed.length > 0) {
+            const failureSummary = failed
+              .map((item) => `${item.packageName}: ${item.error}`)
+              .join('; ');
             let rolledBack = false;
-            let finalError = failureMessage;
+            let finalError = failureSummary;
 
             if (shouldAutoRollback && snapshotId) {
               try {
@@ -959,10 +1086,10 @@ export function createTransactionService(
                 if (rb.success) {
                   rolledBack = true;
                 } else {
-                  finalError = `${failureMessage} | Automatic rollback failed: ${rb.error ?? 'unknown error'}`;
+                  finalError = `${failureSummary} | Automatic rollback failed: ${rb.error ?? 'unknown error'}`;
                 }
               } catch (rbError) {
-                finalError = `${failureMessage} | Automatic rollback threw: ${rbError instanceof Error ? rbError.message : String(rbError)}`;
+                finalError = `${failureSummary} | Automatic rollback threw: ${rbError instanceof Error ? rbError.message : String(rbError)}`;
               }
             }
 
@@ -979,24 +1106,21 @@ export function createTransactionService(
             };
           }
 
-          const updatedSet = new Set(coUpgradeResult.updatedPlugins);
-          const updated: UpdatedPluginOutcome[] = [];
-          for (const entry of actionable) {
-            if (!updatedSet.has(entry.packageName)) {
-              continue;
-            }
-            const installedAfter = await readInstalledPluginVersion(
-              controlFiles.nodeModulesDir,
-              entry.packageName,
-              profileDeps.get(entry.packageName) ?? '',
-              entry.requestedTargetVersion,
-            );
-            updated.push({
-              packageName: entry.packageName,
-              fromVersion: entry.fromVersion,
-              toVersion: installedAfter,
-              source: entry.outcomeSource,
-            });
+          if (failed.length > 0) {
+            const partialError = failed
+              .map((item) => `${item.packageName}: ${item.error}`)
+              .join('; ');
+            return {
+              success: true,
+              profile,
+              ...(snapshotId !== undefined ? { snapshotId } : {}),
+              updated,
+              skipped,
+              failed,
+              rolledBack: false,
+              restartRecommended: updated.length > 0,
+              error: partialError,
+            };
           }
 
           return {

@@ -279,28 +279,20 @@ describe('TransactionService.updatePlugins standalone safe plugin updater', () =
     expect(await tx.listSnapshots({ profile: 'desktop' })).toHaveLength(0);
   });
 
-  it('automatically rolls back from pre-snapshot inside active lock WITHOUT deadlocking when plugin install fails', async () => {
+  it('automatically rolls back from pre-snapshot inside active lock WITHOUT deadlocking when all plugin installs fail (single or batch)', async () => {
     const dshHomeDir = createTempHome();
-    seedProfile(
-      dshHomeDir,
-      'desktop',
-      { 'plugin-ok': '^1.0.0', 'plugin-boom': '^1.0.0' },
-      { 'plugin-ok': '1.0.0', 'plugin-boom': '1.0.0' },
-    );
+    seedProfile(dshHomeDir, 'desktop', { 'plugin-boom': '^1.0.0' }, { 'plugin-boom': '1.0.0' });
     const controlFiles = resolveProfileControlFiles(dshHomeDir, 'desktop');
     const originalPkgJson = fs.readFileSync(controlFiles.packageJson, 'utf8');
 
     const commandRunner: CommandRunner = vi.fn(async (_bin, args) => {
-      if (args.includes('plugin-ok@1.1.0')) {
-        // Simulate partial mutation to package.json before second plugin fails
+      if (args.includes('plugin-boom@1.2.0')) {
+        // Simulate partial mutation to package.json before install exits non-zero
         fs.writeFileSync(
           controlFiles.packageJson,
           JSON.stringify({ name: 'corrupted-mid-flight', dependencies: {} }),
           'utf8',
         );
-        return { stdout: 'installed plugin-ok', stderr: '', exitCode: 0 };
-      }
-      if (args.includes('plugin-boom@1.2.0')) {
         return { stdout: '', stderr: 'ERR_PNPM_IGNORED_BUILDS', exitCode: 1 };
       }
       // Offline restore sync during rollback
@@ -315,10 +307,7 @@ describe('TransactionService.updatePlugins standalone safe plugin updater', () =
     });
 
     const result = await tx.updatePlugins?.({
-      plugins: [
-        { packageName: 'plugin-ok', targetVersion: '1.1.0', source: 'npm' },
-        { packageName: 'plugin-boom', targetVersion: '1.2.0', source: 'npm' },
-      ],
+      plugins: [{ packageName: 'plugin-boom', targetVersion: '1.2.0', source: 'npm' }],
       createSnapshot: true,
       autoRollback: true,
       approvedByUser: true,
@@ -334,6 +323,135 @@ describe('TransactionService.updatePlugins standalone safe plugin updater', () =
 
     // package.json was cleanly restored to original bytes & lock was released (zero deadlock)
     expect(fs.readFileSync(controlFiles.packageJson, 'utf8')).toBe(originalPkgJson);
+    const lockInspection = await inspectLockfile(dshHomeDir);
+    expect(lockInspection.exists).toBe(false);
+  });
+
+  it('[v0.2.2] isolates per-plugin failures in a 3-plugin batch: restores only the failing step control files while preserving succeeded plugins 1 & 3', async () => {
+    const dshHomeDir = createTempHome();
+    seedProfile(
+      dshHomeDir,
+      'desktop',
+      {
+        'plugin-one': '^1.0.0',
+        'plugin-two-fail': '^1.0.0',
+        'plugin-three': '^1.0.0',
+      },
+      {
+        'plugin-one': '1.0.0',
+        'plugin-two-fail': '1.0.0',
+        'plugin-three': '1.0.0',
+      },
+    );
+    const controlFiles = resolveProfileControlFiles(dshHomeDir, 'desktop');
+    const originalPatchYml = 'plugins:\n  plugin-one: {}\n';
+    fs.writeFileSync(controlFiles.cordisPatch, originalPatchYml, 'utf8');
+
+    const executedCommands: Array<{ bin: string; args: readonly string[] }> = [];
+    const commandRunner: CommandRunner = vi.fn(async (bin, args) => {
+      executedCommands.push({ bin, args });
+      if (args.includes('plugin-one@1.1.0')) {
+        const pkg = JSON.parse(fs.readFileSync(controlFiles.packageJson, 'utf8')) as {
+          dependencies: Record<string, string>;
+        };
+        pkg.dependencies['plugin-one'] = '^1.1.0';
+        fs.writeFileSync(controlFiles.packageJson, JSON.stringify(pkg, null, 2), 'utf8');
+        fs.writeFileSync(
+          path.join(controlFiles.nodeModulesDir, 'plugin-one', 'package.json'),
+          JSON.stringify({ name: 'plugin-one', version: '1.1.0' }, null, 2),
+          'utf8',
+        );
+        return { stdout: 'installed plugin-one', stderr: '', exitCode: 0 };
+      }
+      if (args.includes('plugin-two-fail@1.2.0')) {
+        // Simulate partial mid-flight corruption across package.json, pnpm-lock.yaml, and cordis.patch.yml
+        fs.writeFileSync(
+          controlFiles.packageJson,
+          JSON.stringify({ name: 'corrupted-by-plugin-two', dependencies: {} }),
+          'utf8',
+        );
+        fs.writeFileSync(controlFiles.pnpmLock, 'CORRUPTED_LOCKFILE\n', 'utf8');
+        fs.writeFileSync(controlFiles.cordisPatch, 'CORRUPTED_PATCH: true\n', 'utf8');
+        return {
+          stdout: '',
+          stderr: 'ERR_PNPM_FETCH_404 Failed at /Users/alice/.dsh/profiles/desktop/package.json',
+          exitCode: 1,
+        };
+      }
+      if (args.includes('plugin-three@1.3.0')) {
+        const pkg = JSON.parse(fs.readFileSync(controlFiles.packageJson, 'utf8')) as {
+          dependencies: Record<string, string>;
+        };
+        pkg.dependencies['plugin-three'] = '^1.3.0';
+        fs.writeFileSync(controlFiles.packageJson, JSON.stringify(pkg, null, 2), 'utf8');
+        fs.writeFileSync(
+          path.join(controlFiles.nodeModulesDir, 'plugin-three', 'package.json'),
+          JSON.stringify({ name: 'plugin-three', version: '1.3.0' }, null, 2),
+          'utf8',
+        );
+        return { stdout: 'installed plugin-three', stderr: '', exitCode: 0 };
+      }
+      // Offline sync after step-2 manifest restore
+      return { stdout: 'offline sync ok', stderr: '', exitCode: 0 };
+    });
+
+    const tx = createTransactionService({
+      dshHomeDir,
+      getEnvironment: () => makeEnv(dshHomeDir),
+      commandRunner,
+      platform: 'linux',
+    });
+
+    const result = await tx.updatePlugins?.({
+      plugins: [
+        { packageName: 'plugin-one', targetVersion: '1.1.0', source: 'npm' },
+        { packageName: 'plugin-two-fail', targetVersion: '1.2.0', source: 'npm' },
+        { packageName: 'plugin-three', targetVersion: '1.3.0', source: 'npm' },
+      ],
+      createSnapshot: true,
+      autoRollback: true,
+      approvedByUser: true,
+    });
+
+    // Partial success: plugin-one & plugin-three succeeded; plugin-two-fail recorded individually; batch NOT rolled back!
+    expect(result?.success).toBe(true);
+    expect(result?.rolledBack).toBe(false);
+    expect(result?.restartRecommended).toBe(true);
+    expect(result?.snapshotId).toMatch(/^snap-/);
+    expect(result?.updated).toEqual([
+      { packageName: 'plugin-one', fromVersion: '1.0.0', toVersion: '1.1.0', source: 'npm' },
+      { packageName: 'plugin-three', fromVersion: '1.0.0', toVersion: '1.3.0', source: 'npm' },
+    ]);
+    expect(result?.failed).toHaveLength(1);
+    expect(result?.failed[0]?.packageName).toBe('plugin-two-fail');
+    expect(result?.failed[0]?.error).toContain('ERR_PNPM_FETCH_404');
+    expect(result?.failed[0]?.error).not.toContain('/Users/alice');
+
+    // Only 1 pre-batch snapshot was created
+    expect(await tx.listSnapshots({ profile: 'desktop' })).toHaveLength(1);
+
+    // Final on-disk package.json preserves BOTH plugin-one (^1.1.0) & plugin-three (^1.3.0) and original plugin-two-fail (^1.0.0)
+    const finalPkg = JSON.parse(fs.readFileSync(controlFiles.packageJson, 'utf8')) as {
+      dependencies: Record<string, string>;
+    };
+    expect(finalPkg.dependencies).toEqual({
+      'plugin-one': '^1.1.0',
+      'plugin-two-fail': '^1.0.0',
+      'plugin-three': '^1.3.0',
+    });
+    // cordis.patch.yml & pnpm-lock.yaml were restored from plugin-two-fail's corruption
+    expect(fs.readFileSync(controlFiles.cordisPatch, 'utf8')).toBe(originalPatchYml);
+    expect(fs.readFileSync(controlFiles.pnpmLock, 'utf8')).toBe('lockfileVersion: 9.0\n');
+
+    // Verify per-plugin sequential execution + offline restore between step 2 & step 3
+    expect(executedCommands).toEqual([
+      { bin: 'pnpm', args: ['add', 'plugin-one@1.1.0'] },
+      { bin: 'pnpm', args: ['add', 'plugin-two-fail@1.2.0'] },
+      { bin: 'pnpm', args: ['install', '--offline', '--frozen-lockfile'] },
+      { bin: 'pnpm', args: ['add', 'plugin-three@1.3.0'] },
+    ]);
+
+    // Lock cleanly released
     const lockInspection = await inspectLockfile(dshHomeDir);
     expect(lockInspection.exists).toBe(false);
   });

@@ -2688,4 +2688,232 @@ describe('Host HTTP API routes & auth contract', () => {
     );
     expect(badNpmRes.status).toBe(400);
   });
+
+  it('[v0.2.2] promotes stale UI targetVersion (1.89.2 -> 1.89.3), preserves P0-2 ceiling/incompatibility rejection, and isolates per-plugin validation failures in batch updates', async () => {
+    const { preflight, tx } = createMockServices();
+    const updatePluginsSpy = vi.fn(async (input) => ({
+      success: true,
+      profile: input.profile ?? 'desktop',
+      snapshotId: 'snap-v022-1',
+      updated: input.plugins.map(
+        (p: { packageName: string; targetVersion?: string; source?: 'npm' | 'github' }) => ({
+          packageName: p.packageName,
+          fromVersion: p.packageName === 'dshmarket' ? '1.89.1' : '1.0.0',
+          toVersion: p.targetVersion ?? '1.0.0',
+          source: p.source ?? ('npm' as const),
+        }),
+      ),
+      skipped: [],
+      failed: [],
+      rolledBack: false,
+      restartRecommended: input.plugins.length > 0,
+    }));
+    tx.updatePlugins = updatePluginsSpy;
+
+    const baseReport = createMockReport('desktop');
+    const report: PreflightReport = {
+      ...baseReport,
+      targetDshVersion: '0.3.0-rc.5',
+      offlineDegraded: false,
+      plugins: [
+        {
+          id: 'dshmarket',
+          packageName: 'dshmarket',
+          displayName: 'DSH Market',
+          source: 'npm',
+          currentVersion: '1.89.1',
+          enabled: true,
+          pinned: false,
+          quarantined: false,
+          fiberState: 'active',
+          risk: 'compatible',
+          reasons: ['compatible'],
+          evidenceBadges: [],
+          declaredDshRange: '>=0.3.0-rc.1 <0.5.0',
+          availableUpdate: {
+            latestCompatibleVersion: '1.89.3',
+            latestVersion: '1.89.3',
+            source: 'npm',
+            compatibleWithCurrentDsh: true,
+          },
+          staticHits: [],
+          warnings: {
+            hasNativeAddon: false,
+            hasDoubleMount: false,
+            shadowsCorePackages: [],
+            overridesPresetOrProjection: false,
+          },
+          recommendedAction: 'keep',
+        },
+        {
+          id: 'pkg-ok',
+          packageName: 'pkg-ok',
+          displayName: 'OK Plugin',
+          source: 'npm',
+          currentVersion: '1.0.0',
+          enabled: true,
+          pinned: false,
+          quarantined: false,
+          fiberState: 'active',
+          risk: 'compatible',
+          reasons: ['compatible'],
+          evidenceBadges: [],
+          declaredDshRange: '>=0.3.0-rc.1 <0.5.0',
+          availableUpdate: {
+            latestCompatibleVersion: '1.2.0',
+            latestVersion: '1.2.0',
+            source: 'npm',
+            compatibleWithCurrentDsh: true,
+          },
+          staticHits: [],
+          warnings: {
+            hasNativeAddon: false,
+            hasDoubleMount: false,
+            shadowsCorePackages: [],
+            overridesPresetOrProjection: false,
+          },
+          recommendedAction: 'keep',
+        },
+        {
+          id: 'pkg-future',
+          packageName: 'pkg-future',
+          displayName: 'Future Plugin',
+          source: 'npm',
+          currentVersion: '1.0.0',
+          enabled: true,
+          pinned: false,
+          quarantined: false,
+          fiberState: 'active',
+          risk: 'compatible',
+          reasons: ['compatible'],
+          evidenceBadges: [],
+          declaredDshRange: '>=0.3.0-rc.1 <0.4.0',
+          availableUpdate: {
+            latestVersion: '3.0.0',
+            source: 'npm',
+            compatibleWithCurrentDsh: false,
+            incompatibilityReason: 'v3.0.0 requires DSH >=0.5.0.',
+          },
+          staticHits: [],
+          warnings: {
+            hasNativeAddon: false,
+            hasDoubleMount: false,
+            shadowsCorePackages: [],
+            overridesPresetOrProjection: false,
+          },
+          recommendedAction: 'keep',
+        },
+      ],
+    };
+
+    const state = createHostRuntimeState();
+    state.recordReport(report);
+    const routes = createHostHttpRoutes({ preflight, tx, state });
+
+    // 1. Exact reproduction: stale UI sends dshmarket@1.89.2 when live latestCompatibleVersion is 1.89.3 -> promoted smoothly!
+    const promotedRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.PLUGIN_UPDATE, {
+        profile: 'desktop',
+        plugins: [{ packageName: 'dshmarket', targetVersion: '1.89.2', source: 'npm' }],
+      }),
+    );
+    expect(promotedRes.status).toBe(200);
+    expect(updatePluginsSpy).toHaveBeenLastCalledWith({
+      profile: 'desktop',
+      plugins: [{ packageName: 'dshmarket', targetVersion: '1.89.3', source: 'npm' }],
+      approvedByUser: true,
+    });
+
+    // Re-seed cached report for subsequent checks
+    state.recordReport(report);
+
+    // 2. P0-2 red-lines: higher-than-compatible (2.0.0), downgrade (1.89.0), or incompatible plugin STILL return 409!
+    const tooHighRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.PLUGIN_UPDATE, {
+        profile: 'desktop',
+        plugins: [{ packageName: 'dshmarket', targetVersion: '2.0.0', source: 'npm' }],
+      }),
+    );
+    expect(tooHighRes.status).toBe(409);
+    expect((tooHighRes.body as { error: { code: string } }).error.code).toBe(
+      'INCOMPATIBLE_PLUGIN_UPDATE',
+    );
+
+    const downgradeRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.PLUGIN_UPDATE, {
+        profile: 'desktop',
+        plugins: [{ packageName: 'dshmarket', targetVersion: '1.89.0', source: 'npm' }],
+      }),
+    );
+    expect(downgradeRes.status).toBe(409);
+
+    const incompatSingleRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.PLUGIN_UPDATE, {
+        profile: 'desktop',
+        plugins: [{ packageName: 'pkg-future', targetVersion: '3.0.0', source: 'npm' }],
+      }),
+    );
+    expect(incompatSingleRes.status).toBe(409);
+    expect(updatePluginsSpy).toHaveBeenCalledTimes(1);
+
+    // 3. Batch validation isolation: [dshmarket@1.89.2 (stale->1.89.3), pkg-ok@1.2.0, pkg-future@3.0.0 (incompatible)]
+    const batchRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.PLUGIN_UPDATE, {
+        profile: 'desktop',
+        plugins: [
+          { packageName: 'dshmarket', targetVersion: '1.89.2', source: 'npm' },
+          { packageName: 'pkg-ok', targetVersion: '1.2.0', source: 'npm' },
+          { packageName: 'pkg-future', targetVersion: '3.0.0', source: 'npm' },
+        ],
+      }),
+    );
+    expect(batchRes.status).toBe(200);
+    expect(updatePluginsSpy).toHaveBeenCalledTimes(2);
+    expect(updatePluginsSpy).toHaveBeenLastCalledWith({
+      profile: 'desktop',
+      plugins: [
+        { packageName: 'dshmarket', targetVersion: '1.89.3', source: 'npm' },
+        { packageName: 'pkg-ok', targetVersion: '1.2.0', source: 'npm' },
+      ],
+      approvedByUser: true,
+    });
+    const batchBody = batchRes.body as {
+      success: boolean;
+      updated: Array<{ packageName: string; toVersion: string }>;
+      failed: Array<{ packageName: string; error: string }>;
+      restartRecommended: boolean;
+    };
+    expect(batchBody.success).toBe(true);
+    expect(batchBody.restartRecommended).toBe(true);
+    expect(batchBody.updated).toEqual([
+      expect.objectContaining({ packageName: 'dshmarket', toVersion: '1.89.3' }),
+      expect.objectContaining({ packageName: 'pkg-ok', toVersion: '1.2.0' }),
+    ]);
+    expect(batchBody.failed).toEqual([
+      { packageName: 'pkg-future', error: 'v3.0.0 requires DSH >=0.5.0.' },
+    ]);
+
+    // 4. All-rejected batch still returns 409 INCOMPATIBLE_PLUGIN_UPDATE without invoking tx.updatePlugins
+    state.recordReport(report);
+    const allRejectedBatch = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.PLUGIN_UPDATE, {
+        profile: 'desktop',
+        plugins: [
+          { packageName: 'pkg-future', targetVersion: '3.0.0', source: 'npm' },
+          { packageName: 'dshmarket', targetVersion: '2.0.0', source: 'npm' },
+        ],
+      }),
+    );
+    expect(allRejectedBatch.status).toBe(409);
+    expect((allRejectedBatch.body as { error: { code: string } }).error.code).toBe(
+      'INCOMPATIBLE_PLUGIN_UPDATE',
+    );
+    expect(updatePluginsSpy).toHaveBeenCalledTimes(2);
+  });
 });

@@ -8,6 +8,7 @@ import type {
   PluginCompatibilityAssessment,
   PreflightReport,
   QuarantineRecord,
+  UpdatePluginsResult,
   UpgradeExecutionState,
 } from '../core/types.js';
 import {
@@ -107,7 +108,11 @@ export function SettingsPanel({
   }, []);
 
   const loadStatus = React.useCallback(
-    async (silent = false, forceRefresh = false): Promise<StatusResponseDto | null> => {
+    async (
+      silent = false,
+      forceRefresh = false,
+      options?: { readonly preserveError?: boolean },
+    ): Promise<StatusResponseDto | null> => {
       statusAbortRef.current?.abort();
       const controller = new AbortController();
       statusAbortRef.current = controller;
@@ -128,7 +133,9 @@ export function SettingsPanel({
         }
         setStatus(nextStatus);
         setExecutionState(nextStatus.executionState ?? null);
-        setErrorMessage(null);
+        if (!options?.preserveError) {
+          setErrorMessage(null);
+        }
         return nextStatus;
       } catch (error) {
         if (
@@ -381,6 +388,69 @@ export function SettingsPanel({
     return `${parts.join('；')}。`;
   };
 
+  const applyPluginUpdateResult = async (
+    result: UpdatePluginsResult,
+    isBatch: boolean,
+  ): Promise<void> => {
+    const hasUpdated = result.updated.length > 0;
+    const hasFailed = result.failed.length > 0;
+
+    if (hasUpdated && !hasFailed) {
+      setNoticeMessage(
+        formatStandaloneUpdateNotice(
+          result.updated,
+          result.skipped,
+          result.snapshotId,
+          result.restartRecommended,
+        ),
+      );
+      setErrorMessage(null);
+      await loadStatus(true);
+      return;
+    }
+
+    if (hasUpdated && hasFailed) {
+      setNoticeMessage(
+        formatStandaloneUpdateNotice(
+          result.updated,
+          result.skipped,
+          result.snapshotId,
+          result.restartRecommended,
+        ),
+      );
+      const failList = result.failed.map((item) => `${item.packageName}: ${item.error}`).join('；');
+      setErrorMessage(`以下 ${result.failed.length} 个插件更新失败（不影响其余插件）：${failList}`);
+      await loadStatus(true, false, { preserveError: true });
+      return;
+    }
+
+    if (hasFailed || !result.success) {
+      const failDetail =
+        result.failed.map((item) => `${item.packageName}: ${item.error}`).join('；') ||
+        result.error ||
+        (isBatch ? '批量插件更新失败' : '插件更新失败');
+      const rollbackHint = result.rolledBack
+        ? `（已自动回滚至快照 ${result.snapshotId ?? ''}）`
+        : '';
+      const prefix = isBatch ? '批量安全更新插件失败' : '安全更新插件失败';
+      setNoticeMessage(null);
+      setErrorMessage(`${prefix}${rollbackHint}：${failDetail}`);
+      await loadStatus(true, false, { preserveError: true });
+      return;
+    }
+
+    setNoticeMessage(
+      formatStandaloneUpdateNotice(
+        result.updated,
+        result.skipped,
+        result.snapshotId,
+        result.restartRecommended,
+      ),
+    );
+    setErrorMessage(null);
+    await loadStatus(true);
+  };
+
   const handleSafeUpdatePlugin = async (plugin: PluginCompatibilityAssessment): Promise<void> => {
     const targetVersion = plugin.availableUpdate?.latestCompatibleVersion;
     if (!targetVersion || anyWriteInFlight || writeInFlightRef.current) {
@@ -407,26 +477,7 @@ export function SettingsPanel({
       if (!mountedRef.current) {
         return;
       }
-      if (result.success) {
-        setNoticeMessage(
-          formatStandaloneUpdateNotice(
-            result.updated,
-            result.skipped,
-            result.snapshotId,
-            result.restartRecommended,
-          ),
-        );
-      } else {
-        const failDetail =
-          result.failed.map((item) => `${item.packageName}: ${item.error}`).join('；') ||
-          result.error ||
-          '插件更新失败';
-        const rollbackHint = result.rolledBack
-          ? `（已自动回滚至快照 ${result.snapshotId ?? ''}）`
-          : '';
-        setErrorMessage(`安全更新插件失败${rollbackHint}：${failDetail}`);
-      }
-      await loadStatus(true);
+      await applyPluginUpdateResult(result, false);
     } catch (error) {
       if (mountedRef.current) {
         setErrorMessage(formatErrorMessage(error, `安全更新 ${plugin.packageName} 失败`));
@@ -468,26 +519,7 @@ export function SettingsPanel({
       if (!mountedRef.current) {
         return;
       }
-      if (result.success) {
-        setNoticeMessage(
-          formatStandaloneUpdateNotice(
-            result.updated,
-            result.skipped,
-            result.snapshotId,
-            result.restartRecommended,
-          ),
-        );
-      } else {
-        const failDetail =
-          result.failed.map((item) => `${item.packageName}: ${item.error}`).join('；') ||
-          result.error ||
-          '批量插件更新失败';
-        const rollbackHint = result.rolledBack
-          ? `（已自动回滚至快照 ${result.snapshotId ?? ''}）`
-          : '';
-        setErrorMessage(`批量安全更新插件失败${rollbackHint}：${failDetail}`);
-      }
-      await loadStatus(true);
+      await applyPluginUpdateResult(result, true);
     } catch (error) {
       if (mountedRef.current) {
         setErrorMessage(formatErrorMessage(error, '批量安全更新插件失败'));
@@ -644,10 +676,13 @@ export function SettingsPanel({
       if (result.failed.length > 0) {
         const failText = result.failed.map((f) => `${f.packageName}: ${f.error}`).join('；');
         setErrorMessage(`部分隔离插件恢复失败：${failText}`);
-      } else if (result.restored.length > 0) {
-        setNoticeMessage(`已恢复启用 ${result.restored.join('、')}`);
+        await loadStatus(true, false, { preserveError: true });
+      } else {
+        if (result.restored.length > 0) {
+          setNoticeMessage(`已恢复启用 ${result.restored.join('、')}`);
+        }
+        await loadStatus(true);
       }
-      await loadStatus(true);
     } catch (error) {
       if (mountedRef.current) {
         setErrorMessage(formatErrorMessage(error, '恢复已隔离插件失败'));

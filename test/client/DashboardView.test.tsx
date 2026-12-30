@@ -669,4 +669,56 @@ describe('DashboardView', () => {
       true,
     );
   });
+
+  it('[v0.2.2] renders isolated failure banner with Retry button that invokes onRefresh and disables while refreshing', async () => {
+    const user = userEvent.setup();
+    const onRefresh = vi.fn();
+
+    const { rerender } = render(
+      <div className="du-root">
+        <DashboardView
+          status={createMockStatus()}
+          errorMessage="以下 1 个插件更新失败（不影响其余插件）：dshmarket: ERR_PNPM_FETCH_404"
+          isRefreshing={false}
+          onRefresh={onRefresh}
+          onOpenPreflight={vi.fn()}
+          onOpenSnapshots={vi.fn()}
+          onTogglePlugin={vi.fn()}
+          onTogglePin={vi.fn()}
+          onUpdatePlugin={vi.fn()}
+          onCheckQuarantinedPlugin={vi.fn()}
+        />
+      </div>,
+    );
+
+    const alertEl = screen.getByRole('alert');
+    expect(alertEl.textContent).toContain('以下 1 个插件更新失败（不影响其余插件）');
+    expect(alertEl.textContent).toContain('dshmarket: ERR_PNPM_FETCH_404');
+
+    const retryBtn = within(alertEl).getByRole('button', { name: '重试' });
+    await user.click(retryBtn);
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <div className="du-root">
+        <DashboardView
+          status={createMockStatus()}
+          errorMessage="以下 1 个插件更新失败（不影响其余插件）：dshmarket: ERR_PNPM_FETCH_404"
+          isRefreshing={true}
+          onRefresh={onRefresh}
+          onOpenPreflight={vi.fn()}
+          onOpenSnapshots={vi.fn()}
+          onTogglePlugin={vi.fn()}
+          onTogglePin={vi.fn()}
+          onUpdatePlugin={vi.fn()}
+          onCheckQuarantinedPlugin={vi.fn()}
+        />
+      </div>,
+    );
+
+    const refreshingRetryBtn = within(screen.getByRole('alert')).getByRole('button', {
+      name: '刷新中…',
+    }) as HTMLButtonElement;
+    expect(refreshingRetryBtn.disabled).toBe(true);
+  });
 });

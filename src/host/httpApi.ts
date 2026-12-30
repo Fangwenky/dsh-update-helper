@@ -28,8 +28,10 @@ import {
 } from '../core/contracts.js';
 import type {
   DshReleaseChannel,
+  FailedPluginOutcome,
   PreflightReport,
   ReleaseInfo,
+  UpdatePluginsResult,
   UpgradePlanPluginAction,
   UpgradePluginDecision,
   UpgradeTargetInfo,
@@ -37,12 +39,15 @@ import type {
 import {
   CONTROL_CHARS_RE,
   SecurityValidationError,
+  sanitizeErrorMessage,
   sanitizeHttpsUrl,
   validateGitHubPluginSpec,
   validateNpmPackageName,
   validateSafeIdentifier,
   validateSemverVersion,
 } from '../core/validators.js';
+
+export { sanitizeErrorMessage };
 
 const VALID_CHANNELS = new Set<DshReleaseChannel>(['latest', 'next', 'alpha', 'nightly', 'custom']);
 const VALID_PLUGIN_DECISIONS = new Set<UpgradePluginDecision>([
@@ -192,34 +197,6 @@ export function safeOptionalHttpsUrl(rawUrl: string | undefined): string | undef
   } catch {
     return undefined;
   }
-}
-
-/**
- * Strips absolute POSIX/Windows/UNC/home filesystem paths (including spaces and `@scope` segments)
- * and stack-like lines from error messages so host internals are never leaked.
- */
-export function sanitizeErrorMessage(message: string): string {
-  const firstLine = message.split(/\r?\n/, 1)[0] ?? '';
-  return (
-    firstLine
-      // UNC paths: \\server\share\... (including spaces inside quoted/unquoted segments)
-      .replace(/\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9.$_-]+(?:\\[^'",;)}\]\r\n]+)*/g, '<path>')
-      // Windows drive paths with backslashes or forward slashes (including spaces and @scope)
-      .replace(/[A-Za-z]:[\\/](?:[^'",;)}\]\r\n]+)/g, '<path>')
-      // Home-relative paths: ~/... or ~\...
-      .replace(/(?:^|[\s(:['"])~[\\/](?:[^\s'",;)}\]]+)/g, (match) => {
-        const prefix = match.startsWith('~') ? '' : match.slice(0, 1);
-        return `${prefix}<path>`;
-      })
-      // Quoted POSIX absolute paths (may contain spaces and @scope)
-      .replace(/(['"])\/(?:[^'"\r\n]+)\1/g, '$1<path>$1')
-      // Unquoted POSIX absolute paths with >= 2 segments (supports @scope)
-      .replace(/(?:^|[\s(:['"])\/(?:[@A-Za-z0-9._-]+\/)+[@A-Za-z0-9._-]*/g, (match) => {
-        const prefix = match.startsWith('/') ? '' : match.slice(0, 1);
-        return `${prefix}<path>`;
-      })
-      .trim()
-  );
 }
 
 /**
@@ -1722,6 +1699,8 @@ export function createHostHttpRoutes(
 
         let resolvedProfile = profile;
         let resolvedPlugins: PluginUpdateItemDto[] = parsedPlugins;
+        const preRejectedFailures: FailedPluginOutcome[] = [];
+        const isBatchRequest = parsedPlugins.length > 1;
 
         if (deps.preflight) {
           const preflight = deps.preflight;
@@ -1782,20 +1761,32 @@ export function createHostHttpRoutes(
             );
           }
 
-          resolvedPlugins = parsedPlugins.map((item) => {
+          const approvedPlugins: PluginUpdateItemDto[] = [];
+          const rejectOrRecord = (packageName: string, reason: string): void => {
+            if (!isBatchRequest) {
+              throw new HttpApiError(409, 'INCOMPATIBLE_PLUGIN_UPDATE', reason);
+            }
+            preRejectedFailures.push({
+              packageName,
+              error: sanitizeErrorMessage(reason) || reason,
+            });
+          };
+
+          for (const item of parsedPlugins) {
             const assessment = pluginByName.get(item.packageName);
             if (!assessment) {
               // Unknown/uninstalled plugin after verified preflight: NEVER allow an unpinned update.
               // When targetVersion is supplied, tx.updatePlugins strictly checks profile package.json
               // membership and safely skips uninstalled packages.
               if (item.targetVersion === undefined) {
-                throw new HttpApiError(
-                  409,
-                  'INCOMPATIBLE_PLUGIN_UPDATE',
+                rejectOrRecord(
+                  item.packageName,
                   `Plugin ${item.packageName} is not installed in profile '${resolvedProfile}' and cannot be updated without an approved version.`,
                 );
+                continue;
               }
-              return item;
+              approvedPlugins.push(item);
+              continue;
             }
 
             const currentVersion =
@@ -1804,56 +1795,94 @@ export function createHostHttpRoutes(
 
             if (available) {
               if (!available.compatibleWithCurrentDsh || !available.latestCompatibleVersion) {
-                throw new HttpApiError(
-                  409,
-                  'INCOMPATIBLE_PLUGIN_UPDATE',
+                rejectOrRecord(
+                  item.packageName,
                   available.incompatibilityReason ??
                     `Plugin ${item.packageName} has no update compatible with the current DSH version.`,
                 );
+                continue;
               }
               if (item.targetVersion !== undefined) {
-                const isAllowedTarget =
+                const isExactAllowedTarget =
                   item.targetVersion === available.latestCompatibleVersion ||
                   item.targetVersion === currentVersion;
-                if (!isAllowedTarget) {
-                  throw new HttpApiError(
-                    409,
-                    'INCOMPATIBLE_PLUGIN_UPDATE',
-                    `Version ${item.targetVersion} of ${item.packageName} is not an approved compatible update (allowed: ${available.latestCompatibleVersion}).`,
-                  );
+                if (isExactAllowedTarget) {
+                  approvedPlugins.push({
+                    packageName: item.packageName,
+                    targetVersion: item.targetVersion,
+                    source: item.source ?? available.source,
+                  });
+                  continue;
                 }
-                return {
-                  packageName: item.packageName,
-                  targetVersion: item.targetVersion,
-                  source: item.source ?? available.source,
-                };
+
+                // Smoothly promote stale UI targetVersion when strictly between currentVersion
+                // and the verified latestCompatibleVersion (e.g. UI showed 1.89.2 while upstream
+                // published compatible 1.89.3). Versions above latestCompatibleVersion or below
+                // currentVersion remain strictly rejected.
+                const canPromoteStaleUiVersion =
+                  semver.valid(currentVersion) !== null &&
+                  semver.valid(item.targetVersion) !== null &&
+                  semver.valid(available.latestCompatibleVersion) !== null &&
+                  semver.gt(item.targetVersion, currentVersion) &&
+                  semver.lt(item.targetVersion, available.latestCompatibleVersion);
+
+                if (canPromoteStaleUiVersion) {
+                  deps.logger?.info(
+                    `[dsh-update-helper/httpApi] Promoting stale UI targetVersion for ${item.packageName}: ${item.targetVersion} -> ${available.latestCompatibleVersion}`,
+                  );
+                  approvedPlugins.push({
+                    packageName: item.packageName,
+                    targetVersion: available.latestCompatibleVersion,
+                    source: item.source ?? available.source,
+                  });
+                  continue;
+                }
+
+                rejectOrRecord(
+                  item.packageName,
+                  `Version ${item.targetVersion} of ${item.packageName} is not an approved compatible update (allowed: ${available.latestCompatibleVersion}).`,
+                );
+                continue;
               }
-              return {
+              approvedPlugins.push({
                 packageName: item.packageName,
                 targetVersion: available.latestCompatibleVersion,
                 source: item.source ?? available.source,
-              };
+              });
+              continue;
             }
 
             // No availableUpdate for this installed plugin: strict allowlist allows only currentVersion
             // (which tx.updatePlugins safely skips as already up-to-date); NEVER forward targetVersion: undefined.
             if (item.targetVersion !== undefined) {
               if (item.targetVersion !== currentVersion) {
-                throw new HttpApiError(
-                  409,
-                  'INCOMPATIBLE_PLUGIN_UPDATE',
+                rejectOrRecord(
+                  item.packageName,
                   `Version ${item.targetVersion} of ${item.packageName} is not an approved compatible update (no compatible update available above ${currentVersion}).`,
                 );
+                continue;
               }
-              return item;
+              approvedPlugins.push(item);
+              continue;
             }
 
-            return {
+            approvedPlugins.push({
               packageName: item.packageName,
               targetVersion: currentVersion,
               ...(item.source !== undefined ? { source: item.source } : {}),
-            };
-          });
+            });
+          }
+
+          if (approvedPlugins.length === 0) {
+            throw new HttpApiError(
+              409,
+              'INCOMPATIBLE_PLUGIN_UPDATE',
+              preRejectedFailures.map((f) => `${f.packageName}: ${f.error}`).join('; ') ||
+                'No approved compatible plugin updates are available.',
+            );
+          }
+
+          resolvedPlugins = approvedPlugins;
         }
 
         const input: UpdatePluginsInput = {
@@ -1865,9 +1894,26 @@ export function createHostHttpRoutes(
           approvedByUser: true,
         };
 
-        const result = await tx.updatePlugins(input);
-        state.invalidateReports(result.profile || resolvedProfile);
-        return jsonOk(200, result);
+        const rawResult = await tx.updatePlugins(input);
+        let finalResult: UpdatePluginsResult = rawResult;
+        if (preRejectedFailures.length > 0) {
+          const mergedFailed: FailedPluginOutcome[] = [...rawResult.failed, ...preRejectedFailures];
+          const preRejectSummary = preRejectedFailures
+            .map((item) => `${item.packageName}: ${item.error}`)
+            .join('; ');
+          const mergedError = rawResult.error
+            ? `${rawResult.error}; ${preRejectSummary}`
+            : preRejectSummary;
+          finalResult = {
+            ...rawResult,
+            success: rawResult.updated.length > 0,
+            failed: mergedFailed,
+            error: mergedError,
+          };
+        }
+
+        state.invalidateReports(finalResult.profile || resolvedProfile);
+        return jsonOk(200, finalResult);
       }),
     },
 

@@ -965,4 +965,148 @@ describe('SettingsPanel lifecycle, zero-loop guard, and end-to-end flow', () => 
     expect(pinBtn.disabled).toBe(false);
     expect(toggleSwitch.disabled).toBe(false);
   });
+
+  it('[v0.2.2] displays BOTH green success banner and isolated failure alert on partial batch update, refreshes plugin versions, and clears stale error on Retry', async () => {
+    const user = userEvent.setup();
+    const { report, statusDto, plan, execState } = createPanelFixtures();
+
+    const makePlugin = (
+      packageName: string,
+      currentVersion: string,
+      latestCompatibleVersion?: string,
+    ): StatusResponseDto['plugins'][number] => ({
+      id: packageName,
+      packageName,
+      displayName: packageName,
+      source: 'npm',
+      currentVersion,
+      enabled: true,
+      pinned: false,
+      quarantined: false,
+      fiberState: 'active',
+      risk: 'compatible',
+      reasons: ['已兼容 v0.3.2'],
+      evidenceBadges: [],
+      declaredDshRange: '>=0.3.0 <0.5.0',
+      ...(latestCompatibleVersion
+        ? {
+            availableUpdate: {
+              latestCompatibleVersion,
+              latestVersion: latestCompatibleVersion,
+              source: 'npm',
+              compatibleWithCurrentDsh: true,
+            },
+          }
+        : {}),
+      staticHits: [],
+      warnings: {
+        hasNativeAddon: false,
+        hasDoubleMount: false,
+        shadowsCorePackages: [],
+        overridesPresetOrProjection: false,
+      },
+      recommendedAction: 'keep',
+    });
+
+    const initialStatus: StatusResponseDto = {
+      ...statusDto,
+      executionState: null,
+      target: {
+        ...statusDto.target,
+        currentVersion: '0.3.2',
+        targetVersion: '0.3.2',
+        isUpToDate: true,
+        breakingChangesCount: 0,
+      },
+      plugins: [
+        makePlugin('dsh-plugin-ok', '1.0.0', '1.2.0'),
+        makePlugin('dshmarket', '1.89.1', '1.89.3'),
+      ],
+    };
+
+    const refreshedAfterPartialStatus: StatusResponseDto = {
+      ...initialStatus,
+      plugins: [makePlugin('dsh-plugin-ok', '1.2.0'), makePlugin('dshmarket', '1.89.1', '1.89.3')],
+    };
+
+    const getStatusMock = vi
+      .fn()
+      .mockResolvedValueOnce(initialStatus)
+      .mockResolvedValueOnce(refreshedAfterPartialStatus)
+      .mockResolvedValueOnce(refreshedAfterPartialStatus);
+
+    const updatePluginsMock = vi.fn().mockResolvedValueOnce({
+      success: true,
+      profile: 'web',
+      snapshotId: 'snap-partial-ui-1',
+      updated: [
+        {
+          packageName: 'dsh-plugin-ok',
+          fromVersion: '1.0.0',
+          toVersion: '1.2.0',
+          source: 'npm',
+        },
+      ],
+      skipped: [],
+      failed: [
+        {
+          packageName: 'dshmarket',
+          error: 'ERR_PNPM_FETCH_404',
+        },
+      ],
+      rolledBack: false,
+      restartRecommended: true,
+      error: 'dshmarket: ERR_PNPM_FETCH_404',
+    });
+
+    const mockApi: UpdateHelperApiClient = {
+      getStatus: getStatusMock,
+      runPreflight: vi.fn().mockResolvedValue(report),
+      togglePlugin: vi.fn().mockResolvedValue({ packageName: 'demo', enabled: false }),
+      setPluginPinned: vi.fn().mockResolvedValue({ packageName: 'demo', pinned: true }),
+      updatePlugins: updatePluginsMock,
+      restoreQuarantined: vi.fn().mockResolvedValue({ restored: [], failed: [] }),
+      listSnapshots: vi.fn().mockResolvedValue([]),
+      createSnapshot: vi.fn(),
+      rollback: vi.fn(),
+      createPlan: vi.fn().mockResolvedValue(plan),
+      applyPlan: vi.fn().mockResolvedValue(execState),
+      getExecutionState: vi.fn().mockResolvedValue(null),
+    };
+
+    render(<SettingsPanel api={mockApi} />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '安全更新插件 (2)' })).toBeTruthy();
+    });
+
+    await user.click(screen.getByRole('button', { name: '安全更新插件 (2)' }));
+
+    // Wait for BOTH success notice banner AND isolated failure alert banner to remain visible after status refresh
+    await waitFor(() => {
+      expect(screen.getByText(/snap-partial-ui-1/)).toBeTruthy();
+      expect(screen.getByRole('alert')).toBeTruthy();
+      expect(screen.getByRole('button', { name: '安全更新插件 (1)' })).toBeTruthy();
+    });
+
+    const noticeText = screen.getByText(/snap-partial-ui-1/).textContent ?? '';
+    expect(noticeText).toContain('已安全更新 1 个插件');
+    expect(noticeText).toContain('dsh-plugin-ok (v1.0.0 → v1.2.0)');
+    expect(noticeText).toContain('建议重载或重启 DSH');
+
+    const alertText = screen.getByRole('alert').textContent ?? '';
+    expect(alertText).toContain('以下 1 个插件更新失败（不影响其余插件）');
+    expect(alertText).toContain('dshmarket: ERR_PNPM_FETCH_404');
+
+    // Status refreshed: dsh-plugin-ok is now v1.2.0 (no longer updatable), while dshmarket remains retryable
+    expect(getStatusMock).toHaveBeenCalledTimes(2);
+    expect(screen.getByText('v1.2.0')).toBeTruthy();
+
+    // Clicking "重试" on the error banner forces a fresh status load (forceRefresh: true) and clears the error banner
+    await user.click(screen.getByRole('button', { name: '重试' }));
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).toBeNull();
+    });
+    expect(getStatusMock).toHaveBeenLastCalledWith(expect.objectContaining({ forceRefresh: true }));
+  });
 });

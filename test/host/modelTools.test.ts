@@ -1032,4 +1032,160 @@ describe('Model Tools (6 update_helper_* tools & write approval gates)', () => {
     expect(degradedRes.code).toBe('COMPATIBILITY_CHECK_UNAVAILABLE');
     expect(updatePluginsSpy).not.toHaveBeenCalled();
   });
+
+  it('[v0.2.2] forwards per-plugin updated/failed/skipped details and readable partial-success summary in update_helper_update_plugins', async () => {
+    const { preflight, tx, report } = createFixture();
+    const updatePluginsSpy = vi.fn().mockResolvedValue({
+      success: true,
+      profile: 'desktop',
+      snapshotId: 'snap-partial-tool',
+      updated: [
+        {
+          packageName: 'daily-ok',
+          fromVersion: '1.0.0',
+          toVersion: '1.3.0',
+          source: 'npm',
+        },
+      ],
+      skipped: [],
+      failed: [
+        {
+          packageName: 'daily-fail',
+          error: 'ERR_PNPM_FETCH_404',
+        },
+      ],
+      rolledBack: false,
+      restartRecommended: true,
+      error: 'daily-fail: ERR_PNPM_FETCH_404',
+    });
+    tx.updatePlugins = updatePluginsSpy;
+
+    const partialReport: PreflightReport = {
+      ...report,
+      targetDshVersion: report.env.dshVersion,
+      plugins: [
+        {
+          id: 'daily-ok',
+          packageName: 'daily-ok',
+          displayName: 'Daily OK',
+          source: 'npm',
+          currentVersion: '1.0.0',
+          enabled: true,
+          pinned: false,
+          quarantined: false,
+          fiberState: 'active',
+          risk: 'compatible',
+          reasons: ['compatible'],
+          evidenceBadges: [],
+          declaredDshRange: '>=0.3.0 <0.5.0',
+          availableUpdate: {
+            latestCompatibleVersion: '1.3.0',
+            latestVersion: '1.3.0',
+            source: 'npm',
+            compatibleWithCurrentDsh: true,
+          },
+          staticHits: [],
+          warnings: {
+            hasNativeAddon: false,
+            hasDoubleMount: false,
+            shadowsCorePackages: [],
+            overridesPresetOrProjection: false,
+          },
+          recommendedAction: 'keep',
+        },
+        {
+          id: 'daily-fail',
+          packageName: 'daily-fail',
+          displayName: 'Daily Fail',
+          source: 'npm',
+          currentVersion: '1.0.0',
+          enabled: true,
+          pinned: false,
+          quarantined: false,
+          fiberState: 'active',
+          risk: 'compatible',
+          reasons: ['compatible'],
+          evidenceBadges: [],
+          declaredDshRange: '>=0.3.0 <0.5.0',
+          availableUpdate: {
+            latestCompatibleVersion: '1.4.0',
+            latestVersion: '1.4.0',
+            source: 'npm',
+            compatibleWithCurrentDsh: true,
+          },
+          staticHits: [],
+          warnings: {
+            hasNativeAddon: false,
+            hasDoubleMount: false,
+            shadowsCorePackages: [],
+            overridesPresetOrProjection: false,
+          },
+          recommendedAction: 'keep',
+        },
+        {
+          id: 'daily-incompat',
+          packageName: 'daily-incompat',
+          displayName: 'Daily Incompat',
+          source: 'npm',
+          currentVersion: '1.0.0',
+          enabled: true,
+          pinned: false,
+          quarantined: false,
+          fiberState: 'active',
+          risk: 'compatible',
+          reasons: ['compatible'],
+          evidenceBadges: [],
+          declaredDshRange: '>=0.3.0 <0.4.0',
+          availableUpdate: {
+            latestVersion: '2.0.0',
+            source: 'npm',
+            compatibleWithCurrentDsh: false,
+            incompatibilityReason: 'v2.0.0 requires DSH >=0.5.0.',
+          },
+          staticHits: [],
+          warnings: {
+            hasNativeAddon: false,
+            hasDoubleMount: false,
+            shadowsCorePackages: [],
+            overridesPresetOrProjection: false,
+          },
+          recommendedAction: 'keep',
+        },
+      ],
+    };
+
+    const state = createHostRuntimeState();
+    state.recordReport(partialReport);
+    const tools = createModelTools({ preflight, tx, state });
+    const updateTool = getTool(tools, MODEL_TOOL_NAMES.UPDATE_PLUGINS);
+
+    const execRes = (await updateTool.execute(
+      { plugins: ['daily-ok', 'daily-fail', 'daily-incompat'] },
+      { approved: true },
+    )) as {
+      executed: boolean;
+      partialSuccess: boolean;
+      summary: string;
+      updated: Array<{ packageName: string; toVersion: string }>;
+      failed: Array<{ packageName: string; error: string }>;
+      skipped: Array<{ packageName: string; reason: string }>;
+      result: { success: boolean; failed: Array<{ packageName: string; error: string }> };
+    };
+
+    expect(execRes.executed).toBe(true);
+    expect(execRes.partialSuccess).toBe(true);
+    expect(execRes.updated).toEqual([
+      expect.objectContaining({ packageName: 'daily-ok', toVersion: '1.3.0' }),
+    ]);
+    expect(execRes.failed).toEqual([
+      { packageName: 'daily-fail', error: 'ERR_PNPM_FETCH_404' },
+      { packageName: 'daily-incompat', error: 'v2.0.0 requires DSH >=0.5.0.' },
+    ]);
+    expect(execRes.result.success).toBe(true);
+    expect(execRes.result.failed).toHaveLength(2);
+    expect(execRes.summary).toContain('daily-ok');
+    expect(execRes.summary).toContain('daily-fail');
+    expect(execRes.summary).toContain('daily-incompat');
+    expect(execRes.summary).toContain('snap-partial-tool');
+  });
 });
