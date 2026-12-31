@@ -1181,6 +1181,20 @@ function mapErrorToResponse(
     );
   }
 
+  if (rawCode === 'PNPM_MINIMUM_RELEASE_AGE_VIOLATION') {
+    logger?.warn(
+      '[dsh-update-helper/httpApi] pnpm minimum-release-age policy blocked install:',
+      routeLabel,
+      rawMessage,
+    );
+    return jsonError(
+      409,
+      'PNPM_MINIMUM_RELEASE_AGE_VIOLATION',
+      sanitizeErrorMessage(rawMessage) ||
+        'pnpm minimum-release-age policy blocked installation even after targeted retry.',
+    );
+  }
+
   if (rawCode === 'PENDING_PLAN_NOT_FOUND') {
     logger?.warn(
       '[dsh-update-helper/httpApi] Pending desktop plan not found:',

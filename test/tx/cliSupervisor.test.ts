@@ -14,9 +14,12 @@ import {
   WaitPidTimeoutError,
   createUpgradePlan,
   executeCliUpgrade,
+  isPinnedInstallSpec,
+  isPnpmMinimumReleaseAgeViolation,
   loadUpgradePlan,
   readExecutionState,
   runHostBinaryUpgrade,
+  runPackageManagerInstall,
   runTransactionalPluginCoUpgrades,
   spawnDetachedUpgradeWorker,
   waitForPidExit,
@@ -615,5 +618,228 @@ describe('tx/cliSupervisor', () => {
     expect(res.success).toBe(true);
     expect(res.updatedPlugins).toEqual(['gh-semver-plugin', 'gh-build-plugin']);
     expect(runner).toHaveBeenCalledTimes(2);
+  });
+
+  it('[v0.2.6] retries pnpm add ONCE with npm_config_minimum_release_age=0 when ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION occurs on a pinned update', async () => {
+    const control = resolveProfileControlFiles(tmpDir, 'web');
+    await fs.promises.mkdir(control.profileDir, { recursive: true });
+    await fs.promises.writeFile(
+      control.packageJson,
+      JSON.stringify({ name: 'dsh-web', dependencies: { 'dsh-context': '0.47.0' } }, null, 2),
+      'utf8',
+    );
+    await fs.promises.writeFile(control.pnpmLock, 'lockfileVersion: 9.0\n', 'utf8');
+
+    const prevUpperNpm = process.env.NPM_CONFIG_MINIMUM_RELEASE_AGE;
+    const prevUpperPnpm = process.env.PNPM_CONFIG_MINIMUM_RELEASE_AGE;
+    process.env.NPM_CONFIG_MINIMUM_RELEASE_AGE = '1440';
+    process.env.PNPM_CONFIG_MINIMUM_RELEASE_AGE = '1440';
+
+    try {
+      const calls: Array<{
+        readonly bin: string;
+        readonly args: readonly string[];
+        readonly env?: NodeJS.ProcessEnv;
+      }> = [];
+      const logs: string[] = [];
+
+      const runner: CommandRunner = async (bin, args, opts) => {
+        calls.push({ bin, args, env: opts?.env });
+        if (calls.length === 1) {
+          return {
+            stdout: '',
+            stderr:
+              'ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION  Version 0.2.5 of dsh-update-helper does not meet the minimumReleaseAge constraint',
+            exitCode: 1,
+          };
+        }
+        return { stdout: 'Done in 1.2s', stderr: '', exitCode: 0 };
+      };
+
+      const res = await runTransactionalPluginCoUpgrades({
+        dshHomeDir: tmpDir,
+        profile: 'web',
+        distribution: 'electron-desktop',
+        platform: 'darwin',
+        commandRunner: runner,
+        onLog: (line) => logs.push(line),
+        actions: [
+          {
+            id: 'dsh-context',
+            packageName: 'dsh-context',
+            action: 'co-upgrade',
+            currentVersion: '0.47.0',
+            targetVersion: '0.48.0',
+            source: 'npm',
+          },
+        ],
+      });
+
+      expect(res.success).toBe(true);
+      expect(res.updatedPlugins).toEqual(['dsh-context']);
+      expect(calls).toHaveLength(2);
+      // First attempt respects default environment (no forced override)
+      expect(calls[0]?.args).toEqual(['add', 'dsh-context@0.48.0']);
+      expect(calls[0]?.env).toBeUndefined();
+      // Second attempt performs targeted single retry with release-age override & clears uppercase collisions
+      expect(calls[1]?.args).toEqual([
+        '--config.minimum-release-age=0',
+        'add',
+        'dsh-context@0.48.0',
+      ]);
+      expect(calls[1]?.env?.npm_config_minimum_release_age).toBe('0');
+      expect(calls[1]?.env?.pnpm_config_minimum_release_age).toBe('0');
+      expect(calls[1]?.env?.NPM_CONFIG_MINIMUM_RELEASE_AGE).toBeUndefined();
+      expect(calls[1]?.env?.PNPM_CONFIG_MINIMUM_RELEASE_AGE).toBeUndefined();
+      expect(logs.some((line) => line.includes('检测到 pnpm minimum-release-age 冷却拦截'))).toBe(
+        true,
+      );
+    } finally {
+      if (prevUpperNpm === undefined) {
+        Reflect.deleteProperty(process.env, 'NPM_CONFIG_MINIMUM_RELEASE_AGE');
+      } else {
+        process.env.NPM_CONFIG_MINIMUM_RELEASE_AGE = prevUpperNpm;
+      }
+      if (prevUpperPnpm === undefined) {
+        Reflect.deleteProperty(process.env, 'PNPM_CONFIG_MINIMUM_RELEASE_AGE');
+      } else {
+        process.env.PNPM_CONFIG_MINIMUM_RELEASE_AGE = prevUpperPnpm;
+      }
+    }
+  });
+
+  it('[v0.2.6] does NOT retry non-release-age errors, and returns structured PNPM_MINIMUM_RELEASE_AGE_VIOLATION + restores manifests when retry still fails', async () => {
+    const control = resolveProfileControlFiles(tmpDir, 'web');
+    await fs.promises.mkdir(control.profileDir, { recursive: true });
+    const originalPkg = JSON.stringify(
+      { name: 'dsh-web', dependencies: { 'plugin-a': '1.0.0' } },
+      null,
+      2,
+    );
+    const originalLock = 'lockfileVersion: 9.0\n';
+    await fs.promises.writeFile(control.packageJson, originalPkg, 'utf8');
+    await fs.promises.writeFile(control.pnpmLock, originalLock, 'utf8');
+
+    // Case 1: Non-release-age error -> NO retry for `add` (1 add + 1 offline restore)
+    const nonAgeAddCalls: readonly string[][] = [];
+    const nonAgeRunner: CommandRunner = async (_bin, args) => {
+      if (args.includes('add')) {
+        (nonAgeAddCalls as string[][]).push([...args]);
+        return { stdout: '', stderr: 'ERR_PNPM_FETCH_404 Not Found', exitCode: 1 };
+      }
+      return { stdout: 'restored', stderr: '', exitCode: 0 };
+    };
+    const nonAgeRes = await runTransactionalPluginCoUpgrades({
+      dshHomeDir: tmpDir,
+      profile: 'web',
+      distribution: 'pnpm-global',
+      platform: 'linux',
+      commandRunner: nonAgeRunner,
+      actions: [
+        {
+          id: 'plugin-a',
+          packageName: 'plugin-a',
+          action: 'co-upgrade',
+          currentVersion: '1.0.0',
+          targetVersion: '1.1.0',
+          source: 'npm',
+        },
+      ],
+    });
+    expect(nonAgeRes.success).toBe(false);
+    expect(nonAgeRes.errorCode).toBeUndefined();
+    expect(nonAgeAddCalls).toHaveLength(1);
+
+    // Case 2: Release-age error persists even after targeted retry -> structured errorCode + restored manifests
+    const persistentAddCalls: Array<{
+      readonly args: readonly string[];
+      readonly env?: NodeJS.ProcessEnv;
+    }> = [];
+    const persistentRunner: CommandRunner = async (_bin, args, opts) => {
+      if (args.includes('add')) {
+        persistentAddCalls.push({ args, env: opts?.env });
+        await fs.promises.writeFile(control.packageJson, '{"corrupted":true}', 'utf8');
+        return {
+          stdout: 'ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION: blocked by org policy',
+          stderr: '',
+          exitCode: 1,
+        };
+      }
+      return { stdout: 'restored', stderr: '', exitCode: 0 };
+    };
+    const blockedRes = await runTransactionalPluginCoUpgrades({
+      dshHomeDir: tmpDir,
+      profile: 'web',
+      distribution: 'pnpm-global',
+      platform: 'linux',
+      commandRunner: persistentRunner,
+      actions: [
+        {
+          id: 'plugin-a',
+          packageName: 'plugin-a',
+          action: 'co-upgrade',
+          currentVersion: '1.0.0',
+          targetVersion: '1.1.0',
+          source: 'npm',
+        },
+      ],
+    });
+    expect(blockedRes.success).toBe(false);
+    expect(blockedRes.errorCode).toBe('PNPM_MINIMUM_RELEASE_AGE_VIOLATION');
+    expect(blockedRes.error).toContain('PNPM_MINIMUM_RELEASE_AGE_VIOLATION');
+    expect(blockedRes.error).toContain('minimum-release-age');
+    expect(blockedRes.restoredManifests).toBe(true);
+    expect(persistentAddCalls).toHaveLength(2);
+    expect(persistentAddCalls[1]?.env?.npm_config_minimum_release_age).toBe('0');
+    expect(await fs.promises.readFile(control.packageJson, 'utf8')).toBe(originalPkg);
+
+    // Case 3: Unpinned specs never bypass minimum-release-age & host pnpm-global retries once on pinned @deepseek-ai/dsh
+    expect(isPinnedInstallSpec('dsh-context@0.48.0')).toBe(true);
+    expect(isPinnedInstallSpec('@deepseek-ai/dsh@0.4.0-rc.2')).toBe(true);
+    expect(isPinnedInstallSpec('github:Alice/Repo#v1.2.0')).toBe(true);
+    expect(isPinnedInstallSpec('dsh-context')).toBe(false);
+    expect(isPinnedInstallSpec('@scope/plugin')).toBe(false);
+    expect(isPinnedInstallSpec('dsh-context@latest')).toBe(false);
+    expect(isPnpmMinimumReleaseAgeViolation('ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION')).toBe(true);
+    expect(isPnpmMinimumReleaseAgeViolation('ERR_PNPM_FETCH_404')).toBe(false);
+
+    const unpinnedRunner: CommandRunner = vi.fn(async () => ({
+      stdout: '',
+      stderr: 'ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION',
+      exitCode: 1,
+    }));
+    const unpinnedOutcome = await runPackageManagerInstall({
+      invocation: { bin: 'pnpm', prefixArgs: [], kind: 'pnpm' },
+      subcommandArgs: ['add', 'dsh-context'],
+      spec: 'dsh-context',
+      allowReleaseAgeRetry: isPinnedInstallSpec('dsh-context'),
+      commandRunner: unpinnedRunner,
+      timeoutMs: 30_000,
+    });
+    expect(unpinnedOutcome.retriedForReleaseAge).toBe(false);
+    expect(unpinnedOutcome.errorCode).toBe('PNPM_MINIMUM_RELEASE_AGE_VIOLATION');
+    expect(unpinnedRunner).toHaveBeenCalledTimes(1);
+
+    let hostAttempts = 0;
+    const hostRunner: CommandRunner = async (_bin, _args, opts) => {
+      hostAttempts += 1;
+      if (hostAttempts === 1) {
+        return {
+          stdout: '',
+          stderr: 'ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION',
+          exitCode: 1,
+        };
+      }
+      expect(opts?.env?.npm_config_minimum_release_age).toBe('0');
+      return { stdout: 'ok', stderr: '', exitCode: 0 };
+    };
+    const hostUpgradeRes = await runHostBinaryUpgrade({
+      distribution: 'pnpm-global',
+      targetDshVersion: '0.4.0-rc.2',
+      commandRunner: hostRunner,
+      platform: 'linux',
+    });
+    expect(hostUpgradeRes.success).toBe(true);
+    expect(hostAttempts).toBe(2);
   });
 });

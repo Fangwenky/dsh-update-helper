@@ -130,10 +130,13 @@ export function localizeBreakingChangeLine(line: string): string {
 
 const POSITIVE_REASON_PATTERNS: readonly RegExp[] = [
   /^All\s+\d+\s+@deepseek-ai\/dsh\*\s+peerDependencies\s+satisfy\s+target\s+DSH\b/i,
-  /^engines\.dsh\s+\([^)]+\)\s+satisfies\s+target\s+DSH\b/i,
+  /^(?:Declared\s+)?engines\.dsh\s+\([^)]+\)\s+satisfies\s+target\s+DSH\b/i,
+  /^(?:Declared\s+)?peerDependencies\.[^\s(]+\s+\([^)]+\)\s+satisfies\s+target\s+DSH\b/i,
   /^Compatible\s+update\s+v?[^\s]+/i,
   /^Built-in\s+cross-version\s+compatibility\s+layer/i,
+  /^Exemption\s+for\s+\S+\s+remains\s+valid\s+for\s+DSH\b/i,
   /^全部\s*\d+\s*项\s*DSH\s*核心\s*peerDependencies\s*均满足/,
+  /^(?:engines\.dsh|peerDependencies\.[^\s（]+)（[^）]+）满足目标版本/,
   /^已检测到兼容\s*DSH/,
   /^内置跨版本兼容层/,
   /^已验证兼容/,
@@ -174,7 +177,7 @@ export function localizePluginReason(
 
   // 1. Static scan / warning hits
   const staticMatch =
-    /^Static\s+(scan|warning)\s+\[([^\]]+)\]\s+at\s+([^:\s]+):(\d+)(?:\s+\((.+)\))?\.?$/.exec(
+    /^Static\s+(scan|warning)\s+\[([^\]]+)\]\s+at\s+([^:\n]+?):(\d+)(?:\s+\((.+)\))?\.?$/.exec(
       trimmed,
     );
   if (staticMatch) {
@@ -197,9 +200,9 @@ export function localizePluginReason(
     return `全部 ${allPeerMatch[1]} 项 DSH 核心 peerDependencies 均满足目标版本 ${formatVersionPrefix(allPeerMatch[2] ?? '')}`;
   }
 
-  // 3. engines.dsh ("RANGE") satisfies / does not satisfy target DSH X.
+  // 3. [Declared ]engines.dsh ("RANGE") satisfies / does not satisfy target DSH X.
   const enginesMatch =
-    /^engines\.dsh\s+\("?([^")]+)"?\)\s+(satisfies|does not satisfy)\s+target\s+DSH\s+([^\s.]+(?:\.[^\s.]+)*)\.?$/i.exec(
+    /^(?:Declared\s+)?engines\.dsh\s+\("?([^")]+)"?\)\s+(satisfies|does not satisfy)\s+target\s+DSH\s+([^\s.]+(?:\.[^\s.]+)*)\.?$/i.exec(
       trimmed,
     );
   if (enginesMatch) {
@@ -211,9 +214,9 @@ export function localizePluginReason(
       : `engines.dsh（${range}）不兼容目标版本 ${target}`;
   }
 
-  // 4. peerDependencies.<pkg> ("RANGE") satisfies / does not satisfy target DSH X.
+  // 4. [Declared ]peerDependencies.<pkg> ("RANGE") satisfies / does not satisfy target DSH X.
   const peerMatch =
-    /^peerDependencies\.([^\s(]+)\s+\("?([^")]+)"?\)\s+(satisfies|does not satisfy)\s+target\s+DSH\s+([^\s.]+(?:\.[^\s.]+)*)\.?$/i.exec(
+    /^(?:Declared\s+)?peerDependencies\.([^\s(]+)\s+\("?([^")]+)"?\)\s+(satisfies|does not satisfy)\s+target\s+DSH\s+([^\s.]+(?:\.[^\s.]+)*)\.?$/i.exec(
       trimmed,
     );
   if (peerMatch) {
@@ -226,15 +229,21 @@ export function localizePluginReason(
       : `peerDependencies.${pkg}（${range}）不兼容目标版本 ${target}`;
   }
 
-  // 5. Invalid/malformed engines.dsh or peerDependencies range
+  // 5. Invalid/malformed engines.dsh or peerDependencies SemVer range
   const invalidRangeMatch =
-    /^Invalid\s+(engines\.dsh|peerDependencies\.[^\s]+)\s+range\s+"?([^".]+)"?\.?$/i.exec(trimmed);
+    /^Invalid\s+(engines\.dsh|peerDependencies\.[^\s]+)\s+(?:SemVer\s+)?range(?::\s*|\s+)(?:"((?:[^"\\]|\\.)*)"|([^.]+?))\.?$/i.exec(
+      trimmed,
+    );
   if (invalidRangeMatch) {
-    return `${invalidRangeMatch[1]} 声明了无效的版本区间「${invalidRangeMatch[2]}」`;
+    const rawRange = (invalidRangeMatch[2] ?? invalidRangeMatch[3] ?? '').replace(/\\"/g, '"');
+    return `${invalidRangeMatch[1]} 声明了无效的版本区间「${rawRange}」`;
   }
 
   // 6. Undeclared metadata
-  if (/^No\s+engines\.dsh\b.*declared\.?$/i.test(trimmed)) {
+  if (
+    /^No\s+engines\.dsh\b.*declared\.?$/i.test(trimmed) ||
+    /^Plugin\s+does\s+not\s+declare\s+engines\.dsh\b.*$/i.test(trimmed)
+  ) {
     return '未声明 engines.dsh 或 DSH 核心 peerDependencies 兼容范围';
   }
 
@@ -260,21 +269,80 @@ export function localizePluginReason(
     return `已检测到兼容 DSH ${formatVersionPrefix(coUpgradeMatch[3] ?? '')} 的新版 ${formatVersionPrefix(coUpgradeMatch[1] ?? '')}（${coUpgradeMatch[2]}）`;
   }
 
-  // 10. Simple "vX.Y.Z requires dsh <range>" or "Requires dsh <range>"
-  const reqMatch = /^(?:v?(\d+\.\d+\.\d+[^\s]*)\s+)?requires\s+dsh\s+(.+?)\.?$/i.exec(trimmed);
+  // 10. "vX.Y.Z requires DSH <range> (current DSH: <cur>)." / "vX.Y.Z requires dsh <range>" / "Requires dsh <range>"
+  const reqMatch =
+    /^(?:v?(\d+\.\d+\.\d+[^\s]*)\s+)?requires\s+dsh\s+(.+?)(?:\s*\(current\s+DSH:\s*([^)]+)\))?\.?$/i.exec(
+      trimmed,
+    );
   if (reqMatch) {
     const verPart = reqMatch[1] ? `${formatVersionPrefix(reqMatch[1])} ` : '';
-    return `${verPart}要求 DSH 版本满足 ${reqMatch[2]}`;
+    const rangePart = (reqMatch[2] ?? '').trim();
+    const currentDsh = reqMatch[3]?.trim();
+    return currentDsh
+      ? `${verPart}要求 DSH 版本满足 ${rangePart}（当前 DSH：${formatVersionPrefix(currentDsh)}）`
+      : `${verPart}要求 DSH 版本满足 ${rangePart}`;
   }
 
-  // 11. Latest version incompatibility reason
+  // 11. "vX.Y.Z is incompatible with current DSH Y."
+  const verIncompatMatch =
+    /^v?(\d+\.\d+\.\d+[^\s]*)\s+is\s+incompatible\s+with\s+(?:current\s+|target\s+)?DSH\s+v?([^\s.]+(?:\.[^\s.]+)*)\.?$/i.exec(
+      trimmed,
+    );
+  if (verIncompatMatch) {
+    return `${formatVersionPrefix(verIncompatMatch[1] ?? '')} 与当前 DSH ${formatVersionPrefix(verIncompatMatch[2] ?? '')} 不兼容`;
+  }
+
+  // 12. Latest version incompatibility reason
   const latestIncompatMatch =
-    /^Latest\s+(?:version\s+)?v?([^\s]+)\s+(?:still\s+)?requires\s+DSH\s+(.+?)\.?$/i.exec(trimmed);
+    /^Latest(?:\s+version)?(?:\s+v?(\d+\.\d+\.\d+[^\s]*))?\s+(?:still\s+)?requires\s+DSH\s+(.+?)\.?$/i.exec(
+      trimmed,
+    );
   if (latestIncompatMatch) {
-    return `最新上游版本 ${formatVersionPrefix(latestIncompatMatch[1] ?? '')} 要求 DSH ${latestIncompatMatch[2]}`;
+    const verPart = latestIncompatMatch[1]
+      ? ` ${formatVersionPrefix(latestIncompatMatch[1])} `
+      : '';
+    return `最新上游版本${verPart}要求 DSH ${latestIncompatMatch[2]}`;
   }
 
-  // 12. Fallback to high static hit if reason mentions a known ruleId
+  // 13. Quarantine fallback reasons from desktopHandoff.ts / cliSupervisor.ts
+  const preQuarantineDesktopMatch =
+    /^Pre-quarantined\s+before\s+Desktop\s+upgrade\s+to\s+v?([^\s.]+(?:\.[^\s.]+)*)\.?$/i.exec(
+      trimmed,
+    );
+  if (preQuarantineDesktopMatch) {
+    return `升级 Desktop 至 ${formatVersionPrefix(preQuarantineDesktopMatch[1] ?? '')} 前已自动预隔离`;
+  }
+
+  const genericIncompatDshMatch =
+    /^Incompatible\s+with\s+(?:target\s+|current\s+)?DSH\s+v?([^\s.]+(?:\.[^\s.]+)*)\.?$/i.exec(
+      trimmed,
+    );
+  if (genericIncompatDshMatch) {
+    return `与目标版本 DSH ${formatVersionPrefix(genericIncompatDshMatch[1] ?? '')} 不兼容`;
+  }
+
+  if (/^Incompatible\.?$/i.test(trimmed)) {
+    return '与目标 DSH 版本不兼容';
+  }
+
+  // 14. Compatibility exemption reasons from semverCompat.ts
+  const validExemptionMatch =
+    /^Exemption\s+for\s+([^\s]+)\s+remains\s+valid\s+for\s+DSH\s+v?([^\s.]+(?:\.[^\s.]+)*)\.?$/i.exec(
+      trimmed,
+    );
+  if (validExemptionMatch) {
+    return `${validExemptionMatch[1]} 的兼容豁免在目标版本 DSH ${formatVersionPrefix(validExemptionMatch[2] ?? '')} 下仍然有效`;
+  }
+
+  const expiringExemptionMatch =
+    /^Exact-version\s+exemption\s+for\s+([^\s]+)\s+\(DSH\s+([^)]+)\)\s+expires\s+at\s+DSH\s+v?([^\s.]+(?:\.[^\s.]+)*)\.?$/i.exec(
+      trimmed,
+    );
+  if (expiringExemptionMatch) {
+    return `${expiringExemptionMatch[1]} 的精确版本豁免（DSH ${formatVersionPrefix(expiringExemptionMatch[2] ?? '')}）将在升级至 ${formatVersionPrefix(expiringExemptionMatch[3] ?? '')} 后失效`;
+  }
+
+  // 15. Fallback to high static hit if reason mentions a known ruleId
   if (staticHits && staticHits.length > 0) {
     for (const hit of staticHits) {
       if (trimmed.includes(hit.ruleId)) {
@@ -433,9 +501,10 @@ export function localizeHostGate(gate: HostGateFinding): {
 
   switch (gate.code) {
     case 'NODE_VERSION_TOO_LOW': {
-      const verMatch = /Node\.js\s+v?([^\s]+).*?requires\s+([^\s.]+(?:\s+[^\s.]+)*)/i.exec(
-        gate.detail,
-      );
+      const verMatch =
+        /Node\.js(?:\s+is)?\s+v?(\d+\.\d+\.\d+[^\s,]*).*?requires(?:\s+Node\.js)?\s+(.+?)\.?$/i.exec(
+          gate.detail,
+        );
       return {
         title: hasCjk(gate.title) ? gate.title : 'Node.js 运行时版本低于目标要求',
         detail: hasCjk(gate.detail)
@@ -499,16 +568,23 @@ export function localizeHostGate(gate: HostGateFinding): {
           : '建议先保存当前工作并关闭活跃的长连接任务后再重启宿主。',
       };
     }
-    case 'EXEMPTIONS_WILL_EXPIRE':
+    case 'EXEMPTIONS_WILL_EXPIRE': {
+      const countTargetMatch =
+        /^(\d+)\s+exact-version\s+compatibility\s+exemption\(s\)\s+will\s+no\s+longer\s+apply\s+on\s+DSH\s+([^\s:]+)/i.exec(
+          gate.detail,
+        );
       return {
         title: hasCjk(gate.title) ? gate.title : '部分历史兼容豁免项将在升级后失效',
         detail: hasCjk(gate.detail)
           ? gate.detail
-          : '当前 Profile 的 compatibility.json 中存在与目标 DSH 版本不匹配的兼容豁免记录，升级后将自动失效。',
+          : countTargetMatch
+            ? `当前 Profile 的 compatibility.json 中有 ${countTargetMatch[1]} 项精确版本豁免将在升级至 ${formatVersionPrefix(countTargetMatch[2] ?? '')} 后失效。`
+            : '当前 Profile 的 compatibility.json 中存在与目标 DSH 版本不匹配的兼容豁免记录，升级后将自动失效。',
         remediation: hasCjk(gate.remediation)
           ? gate.remediation
           : '建议在升级前确认受影响插件已更新至兼容新版，或在下方体检方案中勾选临时隔离。',
       };
+    }
   }
 }
 
@@ -561,7 +637,7 @@ export function localizeUpgradeStepSummary(
   if (verifiedSnapMatch) {
     return `已校验交接前快照 ${verifiedSnapMatch[1]}`;
   }
-  if (/^Snapshot\s+skipped/i.test(raw) || /^Skipped\s+snapshot/i.test(raw)) {
+  if (/^Snapshot(?:\s+creation)?\s+skipped/i.test(raw) || /^Skipped\s+snapshot/i.test(raw)) {
     return '已按配置跳过自动快照';
   }
 
@@ -572,7 +648,7 @@ export function localizeUpgradeStepSummary(
   if (quarantinedMatch) {
     return `已临时隔离 ${quarantinedMatch[1]} 个不兼容插件（配置已完整保留）`;
   }
-  if (/^No\s+plugins?\s+required\s+(?:pre-)?quarantine/i.test(raw)) {
+  if (/^No\s+plugins?\s+(?:required|selected\s+for)\s+(?:pre-)?quarantine/i.test(raw)) {
     return '无需隔离不兼容插件';
   }
 
@@ -585,7 +661,9 @@ export function localizeUpgradeStepSummary(
   if (doneCoMatch) {
     return `已完成 ${doneCoMatch[1]} 个插件的协同升级`;
   }
-  if (/^No\s+plugin\s+co-upgrades?\s+(?:queued|required)/i.test(raw)) {
+  if (
+    /^No\s+plugins?\s+(?:co-upgrades?\s+(?:queued|required)|selected\s+for\s+co-upgrade)/i.test(raw)
+  ) {
     return '无需协同升级插件';
   }
 
@@ -605,6 +683,10 @@ export function localizeUpgradeStepSummary(
   }
 
   // Watchdog step
+  const hostVerifiedMatch = /^Host\s+health\s+verified\s+after\s+(\d+)\s+probe/i.exec(raw);
+  if (hostVerifiedMatch) {
+    return `新版宿主健康自检已通过（共探测 ${hostVerifiedMatch[1]} 次）`;
+  }
   if (
     /all\s+(?:active\s+)?plugins?\s+(?:healthy|active|verified)/i.test(raw) ||
     /watchdog\s+passed/i.test(raw)
@@ -743,11 +825,17 @@ export function localizeApiErrorMessage(code: string, rawMessage: string, status
     case 'PREFERENCES_CORRUPT':
     case 'QUARANTINE_STORE_CORRUPT':
       return '本地元数据文件已损坏，请先运行 dsh-update-helper doctor --fix 诊断修复。';
+    case 'PNPM_MINIMUM_RELEASE_AGE_VIOLATION':
+    case 'ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION':
+      return 'pnpm 供应链冷却策略（minimum-release-age）拦截了新发布包的安装，自动定向放行重试后仍被策略拒绝，请检查本机 pnpm/npmrc 配置或稍后重试。';
     case 'PAYLOAD_TOO_LARGE':
       return '请求内容超出大小限制，请减少单次批量操作数量后重试。';
+    case 'REQUEST_TIMEOUT':
+      return '请求超时，请检查网络连接后重试。';
     case 'FORBIDDEN':
     case 'CSRF_REJECTED':
     case 'ORIGIN_FORBIDDEN':
+    case 'CROSS_ORIGIN_FORBIDDEN':
       return '请求来源安全校验未通过，请在 DeepSeek Harness 应用内刷新重试。';
     case 'UNAUTHORIZED':
       return '当前会话未通过鉴权，请重新打开 DeepSeek Harness 设置页。';
@@ -760,6 +848,7 @@ export function localizeApiErrorMessage(code: string, rawMessage: string, status
     case 'INVALID_JSON':
       return '服务端返回了无法解析的响应格式，请稍后重试。';
     case 'INVALID_REQUEST':
+    case 'INVALID_PLUGIN_UPDATE_REQUEST':
     case 'INVALID_NPM_PACKAGE_NAME':
     case 'INVALID_SEMVER_VERSION':
     case 'INVALID_IDENTIFIER':
@@ -770,6 +859,11 @@ export function localizeApiErrorMessage(code: string, rawMessage: string, status
     default:
       if (hasCjk(cleanRaw)) {
         return cleanRaw;
+      }
+      if (
+        /ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION|minimum[-_\s]?release[-_\s]?age\b/i.test(cleanRaw)
+      ) {
+        return 'pnpm 供应链冷却策略（minimum-release-age）拦截了新发布包的安装，自动定向放行重试后仍被策略拒绝，请检查本机 pnpm/npmrc 配置或稍后重试。';
       }
       if (status === 404) {
         return '请求的资源不存在，请刷新后重试。';
@@ -782,6 +876,21 @@ export function localizeApiErrorMessage(code: string, rawMessage: string, status
       }
       return cleanRaw || '操作失败，请稍后重试。';
   }
+}
+
+/**
+ * Localizes known execution/step error messages (such as pnpm minimum-release-age blocks)
+ * while keeping already-Chinese messages and diagnostic errors intact.
+ */
+export function localizeExecutionError(rawError: string): string {
+  const trimmed = rawError.trim();
+  if (!trimmed || hasCjk(trimmed)) {
+    return trimmed;
+  }
+  if (/ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION|minimum[-_\s]?release[-_\s]?age\b/i.test(trimmed)) {
+    return 'pnpm 供应链冷却策略（minimum-release-age）拦截了新发布包的安装（自动定向放行重试后仍被策略拒绝或环境受限），请检查本机 pnpm/npmrc 配置或稍后重试。';
+  }
+  return trimmed;
 }
 
 /**

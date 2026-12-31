@@ -9,6 +9,7 @@ import {
   type CreatePlanInput,
   type DshDistributionKind,
   type HostEnvironmentInfo,
+  type SafeExecFileResult,
   type UpgradeExecutionPhase,
   type UpgradeExecutionState,
   type UpgradePlan,
@@ -41,8 +42,10 @@ import {
 import { quarantinePlugins } from './quarantineStore.js';
 import {
   type CommandRunner,
+  type PackageManagerInvocation,
   type PackageManagerKind,
   TransactionServiceError,
+  type TransactionServiceErrorCode,
   buildCommandEnv,
   executeRollback,
   resolvePackageManagerInvocation,
@@ -129,7 +132,27 @@ export interface CoUpgradeResult {
   readonly updatedPlugins: readonly string[];
   readonly failedPlugins: readonly string[];
   readonly restoredManifests: boolean;
+  readonly errorCode?: TransactionServiceErrorCode;
   readonly error?: string;
+}
+
+export interface PackageManagerInstallOptions {
+  readonly invocation: PackageManagerInvocation;
+  readonly subcommandArgs: readonly string[];
+  readonly spec: string;
+  readonly allowReleaseAgeRetry: boolean;
+  readonly commandRunner: CommandRunner;
+  readonly cwd?: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly timeoutMs: number;
+  readonly onLog?: (line: string) => void;
+}
+
+export interface PackageManagerInstallResult {
+  readonly result: SafeExecFileResult;
+  readonly retriedForReleaseAge: boolean;
+  readonly releaseAgeViolationBlocked: boolean;
+  readonly errorCode?: TransactionServiceErrorCode;
 }
 
 export interface TransactionalCoUpgradeOptions {
@@ -679,6 +702,124 @@ export function spawnDetachedUpgradeWorker(
   };
 }
 
+const PNPM_MINIMUM_RELEASE_AGE_RE =
+  /ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION|minimum[-_\s]?release[-_\s]?age\b|minimumReleaseAge\b/i;
+
+/**
+ * Detects whether pnpm failed due to a `minimum-release-age` supply-chain cooldown policy.
+ */
+export function isPnpmMinimumReleaseAgeViolation(output: string): boolean {
+  return PNPM_MINIMUM_RELEASE_AGE_RE.test(output);
+}
+
+/**
+ * Returns `true` ONLY for explicitly version-pinned install specifiers (`pkg@<semver>` or
+ * `github:owner/repo#<ref>`), ensuring unpinned installs never bypass `minimum-release-age`.
+ */
+export function isPinnedInstallSpec(spec: string): boolean {
+  if (spec.startsWith('github:')) {
+    const hashIdx = spec.indexOf('#');
+    return hashIdx > 'github:'.length && hashIdx < spec.length - 1;
+  }
+  const atIdx = spec.lastIndexOf('@');
+  if (atIdx <= 0 || atIdx >= spec.length - 1) {
+    return false;
+  }
+  return semver.valid(spec.slice(atIdx + 1)) !== null;
+}
+
+/**
+ * Builds a child-process environment that overrides pnpm's `minimum-release-age` cooldown for a
+ * single targeted retry across pnpm v9/v10/v11/v12, clearing any case-insensitive inherited vars.
+ */
+function buildPnpmReleaseAgeRetryEnv(baseEnv: NodeJS.ProcessEnv | undefined): NodeJS.ProcessEnv {
+  const sourceEnv = baseEnv ?? process.env;
+  const merged: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(sourceEnv)) {
+    const lower = key.toLowerCase();
+    if (lower === 'npm_config_minimum_release_age' || lower === 'pnpm_config_minimum_release_age') {
+      continue;
+    }
+    merged[key] = value;
+  }
+  merged.npm_config_minimum_release_age = '0';
+  merged.pnpm_config_minimum_release_age = '0';
+  return merged;
+}
+
+/**
+ * Executes a shell-free package manager install/add command.
+ * When `pnpm` fails on an explicitly user-approved, version-pinned install because of
+ * `ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION` (or `minimum-release-age` cooldown), performs ONE
+ * targeted retry with `npm_config_minimum_release_age=0`, `pnpm_config_minimum_release_age=0`,
+ * and `--config.minimum-release-age=0` (compatible with pnpm v9/v10/v11/v12).
+ */
+export async function runPackageManagerInstall(
+  options: PackageManagerInstallOptions,
+): Promise<PackageManagerInstallResult> {
+  const { invocation, subcommandArgs, spec, allowReleaseAgeRetry, commandRunner } = options;
+  const initialArgs = [...invocation.prefixArgs, ...subcommandArgs];
+
+  const firstResult = await commandRunner(invocation.bin, initialArgs, {
+    ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+    env: options.env,
+    timeoutMs: options.timeoutMs,
+  });
+
+  if (firstResult.exitCode === 0) {
+    return {
+      result: firstResult,
+      retriedForReleaseAge: false,
+      releaseAgeViolationBlocked: false,
+    };
+  }
+
+  const firstCombinedOutput = `${firstResult.stderr}\n${firstResult.stdout}`;
+  const hitReleaseAge =
+    invocation.kind === 'pnpm' && isPnpmMinimumReleaseAgeViolation(firstCombinedOutput);
+
+  if (!hitReleaseAge || !allowReleaseAgeRetry) {
+    return {
+      result: firstResult,
+      retriedForReleaseAge: false,
+      releaseAgeViolationBlocked: hitReleaseAge,
+      ...(hitReleaseAge ? { errorCode: 'PNPM_MINIMUM_RELEASE_AGE_VIOLATION' as const } : {}),
+    };
+  }
+
+  options.onLog?.(
+    `检测到 pnpm minimum-release-age 冷却拦截（${spec}），已针对本次用户批准的锁定版本更新自动放行重试...`,
+  );
+
+  const retryArgs = [...invocation.prefixArgs, '--config.minimum-release-age=0', ...subcommandArgs];
+  const retryEnv = buildPnpmReleaseAgeRetryEnv(options.env);
+
+  const retryResult = await commandRunner(invocation.bin, retryArgs, {
+    ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+    env: retryEnv,
+    timeoutMs: options.timeoutMs,
+  });
+
+  if (retryResult.exitCode === 0) {
+    options.onLog?.(`已通过 pnpm minimum-release-age 定向放行完成 ${spec} 安装。`);
+    return {
+      result: retryResult,
+      retriedForReleaseAge: true,
+      releaseAgeViolationBlocked: false,
+    };
+  }
+
+  const retryCombinedOutput = `${retryResult.stderr}\n${retryResult.stdout}`;
+  const stillReleaseAgeBlocked = isPnpmMinimumReleaseAgeViolation(retryCombinedOutput);
+
+  return {
+    result: retryResult,
+    retriedForReleaseAge: true,
+    releaseAgeViolationBlocked: stillReleaseAgeBlocked,
+    ...(stillReleaseAgeBlocked ? { errorCode: 'PNPM_MINIMUM_RELEASE_AGE_VIOLATION' as const } : {}),
+  };
+}
+
 function buildPluginInstallSpec(action: UpgradePlanPluginAction): string {
   const pkg = validateNpmPackageName(action.packageName);
   if (action.source === 'github') {
@@ -878,21 +1019,28 @@ export async function runTransactionalPluginCoUpgrades(
 
   for (const { action, spec } of specs) {
     options.onLog?.(`Co-upgrading plugin ${spec} via ${pmKind}...`);
-    const installArgs =
-      pmKind === 'pnpm'
-        ? [...invocation.prefixArgs, 'add', spec]
-        : [...invocation.prefixArgs, 'install', spec];
+    const subcommandArgs = pmKind === 'pnpm' ? ['add', spec] : ['install', spec];
 
     try {
-      const result = await commandRunner(invocation.bin, installArgs, {
+      const installOutcome = await runPackageManagerInstall({
+        invocation,
+        subcommandArgs,
+        spec,
+        allowReleaseAgeRetry: isPinnedInstallSpec(spec),
+        commandRunner,
         cwd: controlFiles.profileDir,
         env: runnerEnv,
         timeoutMs: 180_000,
+        onLog: options.onLog,
       });
+      const result = installOutcome.result;
       if (result.exitCode !== 0) {
         failedPlugins.push(action.packageName);
         const detail =
           result.stderr.trim() || result.stdout.trim() || `exit code ${result.exitCode}`;
+        const formattedError = installOutcome.releaseAgeViolationBlocked
+          ? `[PNPM_MINIMUM_RELEASE_AGE_VIOLATION] pnpm minimum-release-age 冷却策略仍拦截 ${spec} 安装（自动定向放行重试后仍失败），请检查本机 pnpm/npmrc 冷却策略或稍后重试：${detail}`
+          : `Co-upgrade failed for ${spec}: ${detail}`;
         options.onLog?.(`Plugin co-upgrade failed for ${spec} (${detail}); restoring manifests...`);
         const restored = shouldRestoreOnFailure ? await restoreManifests() : false;
         return {
@@ -900,7 +1048,8 @@ export async function runTransactionalPluginCoUpgrades(
           updatedPlugins,
           failedPlugins,
           restoredManifests: restored,
-          error: `Co-upgrade failed for ${spec}: ${detail}`,
+          ...(installOutcome.errorCode ? { errorCode: installOutcome.errorCode } : {}),
+          error: formattedError,
         };
       }
       updatedPlugins.push(action.packageName);
@@ -932,9 +1081,11 @@ export async function runTransactionalPluginCoUpgrades(
  * STRICTLY restricted to `npm-global` and `pnpm-global` distributions.
  * [P0-9]: Catches all resolution & execution exceptions into `{ success: false, error }`.
  */
-export async function runHostBinaryUpgrade(
-  options: HostBinaryUpgradeOptions,
-): Promise<{ readonly success: boolean; readonly error?: string }> {
+export async function runHostBinaryUpgrade(options: HostBinaryUpgradeOptions): Promise<{
+  readonly success: boolean;
+  readonly errorCode?: TransactionServiceErrorCode;
+  readonly error?: string;
+}> {
   if (options.distribution !== 'npm-global' && options.distribution !== 'pnpm-global') {
     return {
       success: false,
@@ -952,22 +1103,30 @@ export async function runHostBinaryUpgrade(
     });
     const commandRunner = options.commandRunner ?? safeExecFile;
     const spec = `@deepseek-ai/dsh@${safeTarget}`;
-    const args =
-      pmKind === 'pnpm'
-        ? [...invocation.prefixArgs, 'add', '-g', spec]
-        : [...invocation.prefixArgs, 'install', '-g', spec];
+    const subcommandArgs = pmKind === 'pnpm' ? ['add', '-g', spec] : ['install', '-g', spec];
 
     options.onLog?.(`Upgrading host package ${spec} via ${pmKind}...`);
-    const result = await commandRunner(invocation.bin, args, {
+    const installOutcome = await runPackageManagerInstall({
+      invocation,
+      subcommandArgs,
+      spec,
+      allowReleaseAgeRetry: isPinnedInstallSpec(spec),
+      commandRunner,
       env: buildCommandEnv(invocation.envOverrides),
       timeoutMs: 240_000,
+      onLog: options.onLog,
     });
+    const result = installOutcome.result;
 
     if (result.exitCode !== 0) {
       const detail = result.stderr.trim() || result.stdout.trim() || `exit code ${result.exitCode}`;
+      const errorMessage = installOutcome.releaseAgeViolationBlocked
+        ? `[PNPM_MINIMUM_RELEASE_AGE_VIOLATION] pnpm minimum-release-age 冷却策略仍拦截 ${spec} 全局安装（自动定向放行重试后仍失败），请检查本机 pnpm/npmrc 冷却策略或稍后重试：${detail}`
+        : `Host upgrade to ${spec} failed: ${detail}`;
       return {
         success: false,
-        error: `Host upgrade to ${spec} failed: ${detail}`,
+        ...(installOutcome.errorCode ? { errorCode: installOutcome.errorCode } : {}),
+        error: errorMessage,
       };
     }
 

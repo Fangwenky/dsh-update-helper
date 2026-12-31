@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
+  hasCjk,
+  isPositiveCompatibilityReason,
   localizeApiErrorMessage,
   localizeBreakingChangeLine,
+  localizeExecutionError,
   localizeHostGate,
   localizePluginReason,
   localizePluginReasons,
@@ -13,6 +16,7 @@ import {
   selectPrimaryReason,
 } from '../../src/client/localize.js';
 import type {
+  HostEnvironmentInfo,
   HostGateFinding,
   PluginCompatibilityAssessment,
   QuarantineRecord,
@@ -20,6 +24,12 @@ import type {
   UpgradeExecutionState,
   UpgradeStepState,
 } from '../../src/core/types.js';
+import { evaluateHostSafetyGates } from '../../src/engine/hostSafetyGate.js';
+import { createPreflightEngine } from '../../src/engine/preflightEngine.js';
+import {
+  evaluateCompatibilityExemptions,
+  evaluatePluginCompatibility,
+} from '../../src/engine/semverCompat.js';
 
 function createPlugin(
   overrides: Partial<PluginCompatibilityAssessment> = {},
@@ -305,5 +315,307 @@ describe('client/localize', () => {
         availableUpgradeVersion: '2.0.5',
       }),
     ).toBe('2.0.5');
+  });
+
+  it('[v0.2.6] localizes ALL real English reasons produced by semverCompat.ts and preflightEngine.ts with zero English sentence fallbacks', async () => {
+    const targetDsh = '0.4.0-rc.2';
+
+    // 1. Direct real-world MacBook verification strings + every semverCompat.ts branch
+    const semverCases = [
+      evaluatePluginCompatibility({ engines: { dsh: '>=0.3.0-rc.1 <0.4.0' } }, '0.3.5'),
+      evaluatePluginCompatibility({ engines: { dsh: '>=0.3.0-rc.1 <0.5.0-0' } }, targetDsh),
+      evaluatePluginCompatibility({ engines: { dsh: '>=0.3.0-rc.1 <0.4.0' } }, targetDsh),
+      evaluatePluginCompatibility({ engines: { dsh: '>=0.3.not-a-semver' } }, targetDsh),
+      evaluatePluginCompatibility({}, targetDsh),
+      evaluatePluginCompatibility(
+        { peerDependencies: { '@deepseek-ai/dsh-core': '>=0.3.0 <0.5.0-0' } },
+        targetDsh,
+      ),
+      evaluatePluginCompatibility(
+        {
+          peerDependencies: {
+            '@deepseek-ai/dsh': '>=0.3.0 <0.5.0-0',
+            '@deepseek-ai/dsh-core': '>=0.3.0 <0.5.0-0',
+            '@deepseek-ai/dsh-tools': '*',
+          },
+        },
+        targetDsh,
+      ),
+      evaluatePluginCompatibility(
+        {
+          peerDependencies: {
+            '@deepseek-ai/dsh-core': '>=0.3.0 <0.4.0',
+            '@deepseek-ai/dsh-tools': 'invalid.semver.range',
+          },
+        },
+        targetDsh,
+      ),
+    ];
+
+    const exactMacBookEngineReason =
+      'Declared engines.dsh (>=0.3.0-rc.1 <0.4.0) satisfies target DSH 0.4.0-rc.2.';
+    const exactMacBookUndeclaredReason =
+      'Plugin does not declare engines.dsh or @deepseek-ai/dsh* peerDependencies.';
+
+    expect(localizePluginReason(exactMacBookEngineReason)).toBe(
+      'engines.dsh（>=0.3.0-rc.1 <0.4.0）满足目标版本 v0.4.0-rc.2',
+    );
+    expect(isPositiveCompatibilityReason(exactMacBookEngineReason)).toBe(true);
+    expect(localizePluginReason(exactMacBookUndeclaredReason)).toBe(
+      '未声明 engines.dsh 或 DSH 核心 peerDependencies 兼容范围',
+    );
+
+    const allSemverReasons = [
+      exactMacBookEngineReason,
+      exactMacBookUndeclaredReason,
+      ...semverCases.flatMap((res) => res.reasons),
+      ...evaluateCompatibilityExemptions(
+        {
+          'plugin-valid': targetDsh,
+          'plugin-expired': '0.3.5',
+        },
+        targetDsh,
+      ).map((entry) => entry.reason),
+    ];
+
+    const leakedEnglishSentenceRe =
+      /\b(?:Declared|Plugin does not declare|satisfies|does not satisfy|Invalid\s+(?:engines|peerDependencies)|current DSH|is incompatible with|Pre-quarantined|Incompatible with|remains valid|expires at)\b/i;
+
+    for (const raw of allSemverReasons) {
+      const localized = localizePluginReason(raw);
+      expect(hasCjk(localized), `Expected Chinese localization for: ${raw}`).toBe(true);
+      expect(localized, `Leaked English sentence in: ${localized} (from ${raw})`).not.toMatch(
+        leakedEnglishSentenceRe,
+      );
+    }
+
+    // 2. End-to-end PreflightEngine real report reasons (self-package, engines.dsh, peerDeps, undeclared, warnings, static hits)
+    const engine = createPreflightEngine({
+      dshHomeDir: '/tmp/dsh-localize-e2e-nonexistent',
+      hostDetectorDeps: {
+        platform: 'darwin',
+        arch: 'arm64',
+        hostDshVersion: '0.3.5',
+        homeDir: '/tmp/dsh-localize-e2e-nonexistent',
+      },
+      discoverPlugins: async () => [
+        {
+          id: 'dsh-update-helper',
+          packageName: 'dsh-update-helper',
+          displayName: 'dsh-update-helper',
+          source: 'npm',
+          currentVersion: '0.2.6',
+          enabled: true,
+          pinned: false,
+          quarantined: false,
+          fiberState: 'active',
+          manifest: { name: 'dsh-update-helper', engines: { dsh: '>=0.2.1-rc.2 <0.5.0-0' } },
+        },
+        {
+          id: 'dsh-undeclared',
+          packageName: 'dsh-undeclared',
+          displayName: 'dsh-undeclared',
+          source: 'npm',
+          currentVersion: '1.0.0',
+          enabled: true,
+          pinned: false,
+          quarantined: false,
+          fiberState: 'active',
+          manifest: { name: 'dsh-undeclared' },
+          profileCordisMountCount: 2,
+        },
+        {
+          id: 'dsh-old-engine',
+          packageName: 'dsh-old-engine',
+          displayName: 'dsh-old-engine',
+          source: 'npm',
+          currentVersion: '1.0.0',
+          enabled: true,
+          pinned: false,
+          quarantined: false,
+          fiberState: 'active',
+          manifest: { name: 'dsh-old-engine', engines: { dsh: '>=0.3.0 <0.4.0' } },
+        },
+        {
+          id: 'dsh-peer-ok',
+          packageName: 'dsh-peer-ok',
+          displayName: 'dsh-peer-ok',
+          source: 'npm',
+          currentVersion: '1.2.0',
+          enabled: true,
+          pinned: false,
+          quarantined: false,
+          fiberState: 'active',
+          manifest: {
+            name: 'dsh-peer-ok',
+            peerDependencies: { '@deepseek-ai/dsh-core': '>=0.3.0 <0.5.0-0' },
+          },
+        },
+      ],
+    });
+
+    const report = await engine.runPreflight({ targetDshVersion: targetDsh, offline: true });
+    for (const plugin of report.plugins) {
+      const localizedList = localizePluginReasons(plugin);
+      expect(localizedList.length).toBeGreaterThan(0);
+      for (const item of localizedList) {
+        expect(hasCjk(item), `Plugin ${plugin.packageName} leaked non-CJK reason: ${item}`).toBe(
+          true,
+        );
+        expect(item).not.toMatch(leakedEnglishSentenceRe);
+      }
+      const primary = selectPrimaryReason(plugin);
+      expect(hasCjk(primary)).toBe(true);
+      expect(primary).not.toMatch(leakedEnglishSentenceRe);
+    }
+
+    // 3. RegistryClient, QuarantineRecord, static scan/warning, and blocking-with-Declared-engines priority
+    const extraReasons = [
+      'v2.0.0 requires DSH >=0.4.0 (current DSH: 0.3.5).',
+      'v2.0.0 is incompatible with current DSH 0.3.5.',
+      'Pre-quarantined before Desktop upgrade to v0.4.0-rc.2',
+      'Incompatible with DSH 0.4.0-rc.2',
+      'Incompatible',
+      'Static scan [cordis-ctx-on-boolean-third-arg] at lib/index.js:42 (ctx.on(..., true)).',
+      'Static warning [theme-style-injection-changed] at src/ui/theme.ts:18 (injectStyle).',
+      'Detected potential Cordis double-mount risk in cordis.patch.yml.',
+      'Plugin overrides or registers Preset/Projection extensions.',
+      'Compatible update v2.1.0 (npm) is available for DSH 0.4.0-rc.2.',
+    ];
+    for (const raw of extraReasons) {
+      const localized = localizePluginReason(raw);
+      expect(hasCjk(localized), `Expected CJK for: ${raw}`).toBe(true);
+      expect(localized).not.toMatch(leakedEnglishSentenceRe);
+    }
+    expect(localizePluginReason('v2.0.0 requires DSH >=0.4.0 (current DSH: 0.3.5).')).toBe(
+      'v2.0.0 要求 DSH 版本满足 >=0.4.0（当前 DSH：v0.3.5）',
+    );
+
+    const blockingWithDeclaredEngine = createPlugin({
+      risk: 'blocking',
+      reasons: [
+        'Declared engines.dsh (>=0.3.0-rc.1 <0.5.0-0) satisfies target DSH 0.4.0-rc.2.',
+        'Static scan [cordis-ctx-on-boolean-third-arg] at lib/index.js:42 (ctx.on(..., true)).',
+      ],
+    });
+    expect(selectPrimaryReason(blockingWithDeclaredEngine)).toContain('静态扫描命中');
+    expect(selectPrimaryReason(blockingWithDeclaredEngine)).not.toContain('满足目标版本');
+  });
+
+  it('[v0.2.6] localizes real hostSafetyGate NODE_VERSION_TOO_LOW, CLI step summaries, and pnpm minimum-release-age errors', () => {
+    const lowNodeEnv: HostEnvironmentInfo = {
+      platform: 'darwin',
+      arch: 'arm64',
+      distribution: 'electron-desktop',
+      dshVersion: '0.3.5',
+      dshChannel: 'latest',
+      installDir: '/Applications/DeepSeek Harness.app',
+      dshHomeDir: '/tmp/dsh-gate-test',
+      activeProfile: 'desktop',
+      profileDir: '/tmp/dsh-gate-test/profiles/desktop',
+      availableProfiles: ['desktop'],
+      nodeRuntime: {
+        executablePath: '/usr/local/bin/node',
+        version: '18.19.0',
+        source: 'system-path',
+      },
+      canSelfUpgradeHostBinary: false,
+      detectedAt: '2026-12-31T00:00:00.000Z',
+    };
+    const gates = evaluateHostSafetyGates({
+      env: lowNodeEnv,
+      targetDshVersion: '0.4.0-rc.2',
+      requiredNodeRange: '>=20.11.0',
+    });
+    const nodeGate = gates.find((g) => g.code === 'NODE_VERSION_TOO_LOW');
+    expect(nodeGate).toBeDefined();
+    const localizedNodeGate = localizeHostGate(nodeGate as HostGateFinding);
+    expect(localizedNodeGate.detail).toBe('当前 Node.js 为 v18.19.0，目标 DSH 要求 >=20.11.0。');
+
+    const baseState: UpgradeExecutionState = {
+      executionId: 'exec-v026',
+      planId: 'plan-v026',
+      track: 'cli-detached',
+      profile: 'web',
+      fromDshVersion: '0.3.5',
+      targetDshVersion: '0.4.0-rc.2',
+      phase: 'committed',
+      progressPercent: 100,
+      steps: [],
+      startedAt: '2026-12-31T00:00:00.000Z',
+      updatedAt: '2026-12-31T00:01:00.000Z',
+    };
+
+    expect(
+      localizeUpgradeStepSummary(
+        {
+          id: 'snapshot',
+          title: 'Snapshot',
+          status: 'skipped',
+          summary: 'Snapshot creation skipped by plan.',
+        },
+        baseState,
+        false,
+      ),
+    ).toBe('已按配置跳过自动快照');
+
+    expect(
+      localizeUpgradeStepSummary(
+        {
+          id: 'quarantine',
+          title: 'Quarantine',
+          status: 'skipped',
+          summary: 'No plugins selected for quarantine.',
+        },
+        baseState,
+        false,
+      ),
+    ).toBe('无需隔离不兼容插件');
+
+    expect(
+      localizeUpgradeStepSummary(
+        {
+          id: 'co-upgrade',
+          title: 'Co-upgrade',
+          status: 'skipped',
+          summary: 'No plugins selected for co-upgrade.',
+        },
+        baseState,
+        false,
+      ),
+    ).toBe('无需协同升级插件');
+
+    expect(
+      localizeUpgradeStepSummary(
+        {
+          id: 'watchdog',
+          title: 'Watchdog',
+          status: 'completed',
+          summary: 'Host health verified after 2 probe(s) (1200ms).',
+        },
+        baseState,
+        false,
+      ),
+    ).toBe('新版宿主健康自检已通过（共探测 2 次）');
+
+    expect(
+      localizeApiErrorMessage(
+        'PNPM_MINIMUM_RELEASE_AGE_VIOLATION',
+        'ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION',
+      ),
+    ).toContain('minimum-release-age');
+    expect(
+      hasCjk(
+        localizeApiErrorMessage(
+          'UNKNOWN',
+          'Co-upgrade failed: ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION',
+        ),
+      ),
+    ).toBe(true);
+    expect(
+      localizeExecutionError(
+        'Co-upgrade failed for dsh-context@0.48.0: ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION',
+      ),
+    ).toContain('pnpm 供应链冷却策略');
   });
 });
