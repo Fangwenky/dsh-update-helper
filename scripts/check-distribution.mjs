@@ -421,7 +421,16 @@ async function runAllChecks() {
         const formattersMod = await import(
           `${pathToFileURL(builtFormattersPath).href}?dist-check=${Date.now()}`
         );
-        builtCliVersion = formattersMod.CLI_VERSION;
+        if (
+          typeof formattersMod.CLI_VERSION !== 'string' ||
+          formattersMod.CLI_VERSION.length === 0
+        ) {
+          fail(
+            `Built lib/cli/formatters.js must export a non-empty string CLI_VERSION, got: ${typeof formattersMod.CLI_VERSION}`,
+          );
+        } else {
+          builtCliVersion = formattersMod.CLI_VERSION;
+        }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         fail(`Failed to import built lib/cli/formatters.js for CLI_VERSION check: ${message}`);

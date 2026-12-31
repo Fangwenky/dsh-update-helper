@@ -25,6 +25,7 @@ import { DashboardView } from './components/DashboardView.js';
 import { PreflightView } from './components/PreflightView.js';
 import { SnapshotDrawer } from './components/SnapshotDrawer.js';
 import { UpgradeProgressView } from './components/UpgradeProgressView.js';
+import { resolveQuarantineUpgradeVersion } from './localize.js';
 import { useDuStyles } from './styles.js';
 
 export type PanelView = 'dashboard' | 'preflight' | 'progress';
@@ -62,6 +63,7 @@ export function SettingsPanel({
   const [isSubmittingUpgrade, setIsSubmittingUpgrade] = React.useState(false);
   const [isCreatingSnapshot, setIsCreatingSnapshot] = React.useState(false);
   const [isIsolatingFailed, setIsIsolatingFailed] = React.useState(false);
+  const [isCancellingHandoff, setIsCancellingHandoff] = React.useState(false);
   const [isBatchUpdatingPlugins, setIsBatchUpdatingPlugins] = React.useState(false);
   const [busyPackages, setBusyPackages] = React.useState<ReadonlySet<string>>(() => new Set());
   const [updatingPackages, setUpdatingPackages] = React.useState<ReadonlySet<string>>(
@@ -74,6 +76,10 @@ export function SettingsPanel({
 
   const [drawerOpen, setDrawerOpen] = React.useState(false);
   const [errorMessage, setErrorMessage] = React.useState<string | null>(null);
+  const [errorKind, setErrorKind] = React.useState<'load' | 'action'>('load');
+  const [failedUpdatePackageNames, setFailedUpdatePackageNames] = React.useState<readonly string[]>(
+    [],
+  );
   const [noticeMessage, setNoticeMessage] = React.useState<string | null>(null);
 
   const mountedRef = React.useRef(true);
@@ -91,7 +97,8 @@ export function SettingsPanel({
     busySnapshotId !== null ||
     busyQuarantinePackages.size > 0 ||
     isSubmittingUpgrade ||
-    isIsolatingFailed;
+    isIsolatingFailed ||
+    isCancellingHandoff;
 
   const statusRef = React.useRef<StatusResponseDto | null>(status);
   statusRef.current = status;
@@ -135,6 +142,7 @@ export function SettingsPanel({
         setExecutionState(nextStatus.executionState ?? null);
         if (!options?.preserveError) {
           setErrorMessage(null);
+          setFailedUpdatePackageNames([]);
         }
         return nextStatus;
       } catch (error) {
@@ -146,6 +154,8 @@ export function SettingsPanel({
         ) {
           return null;
         }
+        setErrorKind('load');
+        setFailedUpdatePackageNames([]);
         setErrorMessage(formatErrorMessage(error, '无法加载更新与插件状态'));
         return null;
       } finally {
@@ -215,6 +225,8 @@ export function SettingsPanel({
         ) {
           return;
         }
+        setErrorKind('action');
+        setFailedUpdatePackageNames([]);
         setErrorMessage(formatErrorMessage(error, '运行更新前兼容性体检失败'));
       } finally {
         if (mountedRef.current && seq === preflightSeqRef.current) {
@@ -224,6 +236,28 @@ export function SettingsPanel({
     },
     [api],
   );
+
+  const handleCheckUpdates = React.useCallback(async (): Promise<void> => {
+    setErrorMessage(null);
+    setNoticeMessage(null);
+    setFailedUpdatePackageNames([]);
+    const freshStatus = await loadStatus(false, true);
+    if (!mountedRef.current || !freshStatus) {
+      return;
+    }
+    if (!freshStatus.target.isUpToDate) {
+      await handleOpenPreflight({
+        forceRefresh: false,
+        targetDshVersion: freshStatus.target.targetVersion,
+        profile: freshStatus.env.activeProfile,
+      });
+      return;
+    }
+    const ver = freshStatus.target.currentVersion.startsWith('v')
+      ? freshStatus.target.currentVersion
+      : `v${freshStatus.target.currentVersion}`;
+    setNoticeMessage(`当前已是最新版本（${ver}），无需升级。`);
+  }, [loadStatus, handleOpenPreflight]);
 
   const handleOpenPreflightRef = React.useRef(handleOpenPreflight);
   handleOpenPreflightRef.current = handleOpenPreflight;
@@ -315,6 +349,8 @@ export function SettingsPanel({
       await loadStatus(true);
     } catch (error) {
       if (mountedRef.current) {
+        setErrorKind('action');
+        setFailedUpdatePackageNames([]);
         setErrorMessage(formatErrorMessage(error, `切换 ${plugin.packageName} 状态失败`));
       }
     } finally {
@@ -340,6 +376,8 @@ export function SettingsPanel({
       await loadStatus(true);
     } catch (error) {
       if (mountedRef.current) {
+        setErrorKind('action');
+        setFailedUpdatePackageNames([]);
         setErrorMessage(formatErrorMessage(error, `更新 ${plugin.packageName} 版本锁定状态失败`));
       }
     } finally {
@@ -405,6 +443,7 @@ export function SettingsPanel({
         ),
       );
       setErrorMessage(null);
+      setFailedUpdatePackageNames([]);
       await loadStatus(true);
       return;
     }
@@ -419,6 +458,8 @@ export function SettingsPanel({
         ),
       );
       const failList = result.failed.map((item) => `${item.packageName}: ${item.error}`).join('；');
+      setErrorKind('action');
+      setFailedUpdatePackageNames(result.failed.map((item) => item.packageName));
       setErrorMessage(`以下 ${result.failed.length} 个插件更新失败（不影响其余插件）：${failList}`);
       await loadStatus(true, false, { preserveError: true });
       return;
@@ -434,6 +475,8 @@ export function SettingsPanel({
         : '';
       const prefix = isBatch ? '批量安全更新插件失败' : '安全更新插件失败';
       setNoticeMessage(null);
+      setErrorKind('action');
+      setFailedUpdatePackageNames(result.failed.map((item) => item.packageName));
       setErrorMessage(`${prefix}${rollbackHint}：${failDetail}`);
       await loadStatus(true, false, { preserveError: true });
       return;
@@ -448,6 +491,7 @@ export function SettingsPanel({
       ),
     );
     setErrorMessage(null);
+    setFailedUpdatePackageNames([]);
     await loadStatus(true);
   };
 
@@ -480,6 +524,8 @@ export function SettingsPanel({
       await applyPluginUpdateResult(result, false);
     } catch (error) {
       if (mountedRef.current) {
+        setErrorKind('action');
+        setFailedUpdatePackageNames([plugin.packageName]);
         setErrorMessage(formatErrorMessage(error, `安全更新 ${plugin.packageName} 失败`));
       }
     } finally {
@@ -522,6 +568,8 @@ export function SettingsPanel({
       await applyPluginUpdateResult(result, true);
     } catch (error) {
       if (mountedRef.current) {
+        setErrorKind('action');
+        setFailedUpdatePackageNames(candidates.map((plugin) => plugin.packageName));
         setErrorMessage(formatErrorMessage(error, '批量安全更新插件失败'));
       }
     } finally {
@@ -540,10 +588,8 @@ export function SettingsPanel({
     if (anyWriteInFlight || writeInFlightRef.current) {
       return;
     }
-    const hasUpgrade = Boolean(
-      record?.availableUpgradeVersion ?? plugin.coUpgradeCandidate?.version,
-    );
-    if (hasUpgrade) {
+    const knownUpgrade = resolveQuarantineUpgradeVersion(plugin, record);
+    if (knownUpgrade) {
       await handleRestoreQuarantined({
         profile: statusRef.current?.env.activeProfile,
         packageNames: [plugin.packageName],
@@ -551,8 +597,104 @@ export function SettingsPanel({
       });
       return;
     }
-    setDrawerOpen(true);
-    await loadStatus(false);
+    setNoticeMessage(null);
+    const freshStatus = await loadStatus(false, true);
+    if (!mountedRef.current || !freshStatus) {
+      return;
+    }
+    const freshPlugin = freshStatus.plugins.find((p) => p.packageName === plugin.packageName);
+    const freshRecord = freshStatus.quarantined.find((r) => r.packageName === plugin.packageName);
+    const foundUpgrade = resolveQuarantineUpgradeVersion(freshPlugin, freshRecord);
+    if (foundUpgrade) {
+      const verLabel = foundUpgrade.startsWith('v') ? foundUpgrade : `v${foundUpgrade}`;
+      setNoticeMessage(
+        `已检测到 ${plugin.packageName} 兼容新版 ${verLabel}，可点击「升级并恢复」一键升级并恢复启用。`,
+      );
+    } else {
+      const dshVer = freshStatus.env.dshVersion.startsWith('v')
+        ? freshStatus.env.dshVersion
+        : `v${freshStatus.env.dshVersion}`;
+      setNoticeMessage(
+        `已完成联网检查：${plugin.packageName} 当前暂无适配 DSH ${dshVer} 的兼容新版。`,
+      );
+    }
+  };
+
+  const handleCheckQuarantinedRecordFromDrawer = async (
+    record: QuarantineRecord,
+  ): Promise<void> => {
+    if (anyWriteInFlight || writeInFlightRef.current) {
+      return;
+    }
+    setNoticeMessage(null);
+    const freshStatus = await loadStatus(false, true);
+    if (!mountedRef.current || !freshStatus) {
+      return;
+    }
+    const freshPlugin = freshStatus.plugins.find((p) => p.packageName === record.packageName);
+    const freshRecord = freshStatus.quarantined.find((r) => r.packageName === record.packageName);
+    const foundUpgrade = resolveQuarantineUpgradeVersion(freshPlugin, freshRecord);
+    if (foundUpgrade) {
+      const verLabel = foundUpgrade.startsWith('v') ? foundUpgrade : `v${foundUpgrade}`;
+      setNoticeMessage(
+        `已检测到 ${record.packageName} 兼容新版 ${verLabel}，可直接点击「升级并恢复启用」。`,
+      );
+    } else {
+      const dshVer = freshStatus.env.dshVersion.startsWith('v')
+        ? freshStatus.env.dshVersion
+        : `v${freshStatus.env.dshVersion}`;
+      setNoticeMessage(
+        `已完成联网检查：${record.packageName} 当前暂无适配 DSH ${dshVer} 的兼容新版。`,
+      );
+    }
+  };
+
+  const handleCancelPendingDesktopHandoff = async (): Promise<void> => {
+    if (
+      anyWriteInFlight ||
+      writeInFlightRef.current ||
+      typeof api.cancelPendingDesktopHandoff !== 'function'
+    ) {
+      return;
+    }
+    writeInFlightRef.current = true;
+    setIsCancellingHandoff(true);
+    setErrorMessage(null);
+    setNoticeMessage(null);
+    try {
+      const result = await api.cancelPendingDesktopHandoff({
+        profile: executionStateRef.current?.profile ?? statusRef.current?.env.activeProfile,
+      });
+      if (!mountedRef.current) {
+        return;
+      }
+      setExecutionState(null);
+      setView('dashboard');
+      const baseNotice =
+        result.restoredPlugins.length > 0
+          ? `已取消本次 Desktop 升级交接，并恢复交接前快照与预隔离插件（${result.restoredPlugins.join('、')}）。`
+          : '已取消本次 Desktop 升级交接并恢复至交接前状态。';
+      const warningCount = Array.isArray(result.warnings)
+        ? result.warnings.filter(Boolean).length
+        : 0;
+      setNoticeMessage(
+        warningCount > 0
+          ? `${baseNotice}（有 ${warningCount} 项警告，已回退解除隔离，请注意核对状态）`
+          : baseNotice,
+      );
+      await loadStatus(true);
+    } catch (error) {
+      if (mountedRef.current) {
+        setErrorKind('action');
+        setFailedUpdatePackageNames([]);
+        setErrorMessage(formatErrorMessage(error, '取消 Desktop 升级交接失败'));
+      }
+    } finally {
+      writeInFlightRef.current = false;
+      if (mountedRef.current) {
+        setIsCancellingHandoff(false);
+      }
+    }
   };
 
   const handleSubmitUpgrade = async (planInput: CreatePlanRequestDto): Promise<void> => {
@@ -576,6 +718,8 @@ export function SettingsPanel({
       setView('progress');
     } catch (error) {
       if (mountedRef.current) {
+        setErrorKind('action');
+        setFailedUpdatePackageNames([]);
         setErrorMessage(formatErrorMessage(error, '启动安全升级失败'));
       }
     } finally {
@@ -606,6 +750,8 @@ export function SettingsPanel({
       await loadStatus(true);
     } catch (error) {
       if (mountedRef.current) {
+        setErrorKind('action');
+        setFailedUpdatePackageNames([]);
         setErrorMessage(formatErrorMessage(error, '创建手动快照失败'));
       }
     } finally {
@@ -642,10 +788,14 @@ export function SettingsPanel({
         setView('dashboard');
         await loadStatus(true);
       } else {
+        setErrorKind('action');
+        setFailedUpdatePackageNames([]);
         setErrorMessage(result.error ?? '回滚执行未完成，请检查日志或使用局外急救 CLI。');
       }
     } catch (error) {
       if (mountedRef.current) {
+        setErrorKind('action');
+        setFailedUpdatePackageNames([]);
         setErrorMessage(formatErrorMessage(error, '执行快照回滚失败'));
       }
     } finally {
@@ -675,6 +825,8 @@ export function SettingsPanel({
       }
       if (result.failed.length > 0) {
         const failText = result.failed.map((f) => `${f.packageName}: ${f.error}`).join('；');
+        setErrorKind('action');
+        setFailedUpdatePackageNames([]);
         setErrorMessage(`部分隔离插件恢复失败：${failText}`);
         await loadStatus(true, false, { preserveError: true });
       } else {
@@ -685,6 +837,8 @@ export function SettingsPanel({
       }
     } catch (error) {
       if (mountedRef.current) {
+        setErrorKind('action');
+        setFailedUpdatePackageNames([]);
         setErrorMessage(formatErrorMessage(error, '恢复已隔离插件失败'));
       }
     } finally {
@@ -717,6 +871,8 @@ export function SettingsPanel({
       await loadStatus(true);
     } catch (error) {
       if (mountedRef.current) {
+        setErrorKind('action');
+        setFailedUpdatePackageNames([]);
         setErrorMessage(formatErrorMessage(error, '隔离异常插件失败'));
       }
     } finally {
@@ -773,6 +929,9 @@ export function SettingsPanel({
             pollIntervalMs={pollIntervalMs}
             isRollbackBusy={busySnapshotId !== null}
             isIsolateBusy={isIsolatingFailed}
+            isCancellingHandoff={isCancellingHandoff}
+            errorMessage={errorMessage}
+            onDismissError={() => setErrorMessage(null)}
             onStateChange={setExecutionState}
             onBack={() => {
               setErrorMessage(null);
@@ -786,6 +945,13 @@ export function SettingsPanel({
             onIsolateFailedPlugins={(pkgs) => {
               void handleIsolateFailedPlugins(pkgs);
             }}
+            onCancelHandoff={
+              typeof api.cancelPendingDesktopHandoff === 'function'
+                ? () => {
+                    void handleCancelPendingDesktopHandoff();
+                  }
+                : undefined
+            }
           />
         ) : status ? (
           <DashboardView
@@ -798,11 +964,40 @@ export function SettingsPanel({
             updatingPackages={updatingPackages}
             busyQuarantinePackages={busyQuarantinePackages}
             errorMessage={errorMessage}
+            errorKind={errorKind}
+            failedUpdatePlugins={status.plugins.filter(
+              (plugin) =>
+                failedUpdatePackageNames.includes(plugin.packageName) &&
+                !plugin.quarantined &&
+                plugin.availableUpdate?.compatibleWithCurrentDsh === true &&
+                Boolean(plugin.availableUpdate?.latestCompatibleVersion),
+            )}
+            onDismissError={() => {
+              setErrorMessage(null);
+              setFailedUpdatePackageNames([]);
+            }}
+            onRetryFailedPlugins={() => {
+              const retryTargets = status.plugins.filter(
+                (plugin) =>
+                  failedUpdatePackageNames.includes(plugin.packageName) &&
+                  !plugin.quarantined &&
+                  plugin.availableUpdate?.compatibleWithCurrentDsh === true &&
+                  Boolean(plugin.availableUpdate?.latestCompatibleVersion),
+              );
+              if (retryTargets.length === 1 && retryTargets[0]) {
+                void handleSafeUpdatePlugin(retryTargets[0]);
+              } else if (retryTargets.length > 1) {
+                void handleBatchUpdatePlugins(retryTargets);
+              }
+            }}
             onRefresh={() => {
               void loadStatus(false, true);
             }}
             onOpenPreflight={() => {
               void handleOpenPreflight({ forceRefresh: false });
+            }}
+            onCheckUpdates={() => {
+              void handleCheckUpdates();
             }}
             onOpenSnapshots={() => setDrawerOpen(true)}
             onOpenProgress={executionState ? () => setView('progress') : undefined}
@@ -852,8 +1047,10 @@ export function SettingsPanel({
         open={drawerOpen}
         snapshots={status?.snapshots ?? []}
         quarantined={status?.quarantined ?? []}
+        plugins={status?.plugins ?? []}
         activeSnapshotId={executionState?.snapshotId}
         anyWriteInFlight={anyWriteInFlight}
+        isRefreshing={isRefreshing}
         isCreatingSnapshot={isCreatingSnapshot}
         busySnapshotId={busySnapshotId}
         busyQuarantinePackages={busyQuarantinePackages}
@@ -866,6 +1063,9 @@ export function SettingsPanel({
         }}
         onRestoreQuarantined={(input) => {
           void handleRestoreQuarantined(input);
+        }}
+        onCheckQuarantinedUpdates={(record) => {
+          void handleCheckQuarantinedRecordFromDrawer(record);
         }}
       />
     </div>

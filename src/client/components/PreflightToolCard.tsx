@@ -7,6 +7,13 @@ import type {
   StaticScanHit,
 } from '../../core/types.js';
 import { dispatchOpenPreflightView, toSafeHttpsUrl } from '../api.js';
+import {
+  localizeHostGate,
+  localizePluginReason,
+  localizePluginReasons,
+  localizeToolSummaryNote,
+  selectPrimaryReason,
+} from '../localize.js';
 import { useDuStyles } from '../styles.js';
 
 export interface PreflightToolCardOpenOptions {
@@ -651,12 +658,13 @@ export function PreflightToolCard(props: PreflightToolCardProps): React.ReactEle
     if (!gate) {
       continue;
     }
+    const localizedGate = localizeHostGate(gate);
     attentionItems.push({
       key: `gate-${gate.code}-${idx}`,
       chipClass: 'du-chip du-chip--err',
       tag: '主机阻塞',
-      title: gate.title,
-      summary: gate.detail,
+      title: localizedGate.title,
+      summary: localizedGate.detail,
       linkUrl: null,
     });
   }
@@ -666,12 +674,17 @@ export function PreflightToolCard(props: PreflightToolCardProps): React.ReactEle
       plugin.staticHitsCount > 0 && plugin.staticHits.length === 0
         ? `（命中 ${plugin.staticHitsCount} 处静态风险）`
         : '';
+    const primaryBlocking = selectPrimaryReason({
+      risk: 'blocking',
+      reasons: plugin.reasons,
+      staticHits: plugin.staticHits,
+    });
     attentionItems.push({
       key: `blocking-${plugin.key}`,
       chipClass: 'du-chip du-chip--err',
       tag: '不兼容',
       title: `${plugin.packageName} (${formatVersion(plugin.currentVersion)})`,
-      summary: `${plugin.reasons[0] ?? '存在不兼容风险，建议升级时临时隔离（不删配置）。'}${hitsSuffix}`,
+      summary: `${primaryBlocking}${hitsSuffix}`,
       linkUrl: plugin.linkUrl,
     });
   }
@@ -684,7 +697,7 @@ export function PreflightToolCard(props: PreflightToolCardProps): React.ReactEle
       title: plugin.targetVersion
         ? `${plugin.packageName} (→ ${formatVersion(plugin.targetVersion)})`
         : plugin.packageName,
-      summary: plugin.summary,
+      summary: localizePluginReason(plugin.summary),
       linkUrl: plugin.linkUrl,
     });
   }
@@ -695,7 +708,10 @@ export function PreflightToolCard(props: PreflightToolCardProps): React.ReactEle
       chipClass: 'du-chip du-chip--warn',
       tag: '未知',
       title: `${plugin.packageName} (${formatVersion(plugin.currentVersion)})`,
-      summary: plugin.reasons[0] ?? '未声明兼容版本区间，可按静态扫描线索决定。',
+      summary: selectPrimaryReason({
+        risk: 'unknown',
+        reasons: plugin.reasons,
+      }),
       linkUrl: plugin.linkUrl,
     });
   }
@@ -784,7 +800,9 @@ export function PreflightToolCard(props: PreflightToolCardProps): React.ReactEle
             </span>
           </div>
 
-          {model.summaryNote && <div className="du-pdesc">{model.summaryNote}</div>}
+          {model.summaryNote && (
+            <div className="du-pdesc">{localizeToolSummaryNote(model.summaryNote)}</div>
+          )}
 
           {visibleAttention.length > 0 && (
             <div className="du-cc-list">
@@ -814,16 +832,21 @@ export function PreflightToolCard(props: PreflightToolCardProps): React.ReactEle
 
           {showIncompatibleDetails && hasIncompatible && (
             <div className="du-hits-box" aria-label="不兼容与阻塞详情">
-              {hostBlockers.map((gate, gateIdx) => (
-                <div key={`${gate.code}-${gateIdx}`} className="du-hit-item">
-                  <div className="du-hit-meta">
-                    <strong>{gate.title}</strong>
-                    <span className="du-mono">{gate.code}</span>
+              {hostBlockers.map((gate, gateIdx) => {
+                const localizedGate = localizeHostGate(gate);
+                return (
+                  <div key={`${gate.code}-${gateIdx}`} className="du-hit-item">
+                    <div className="du-hit-meta">
+                      <strong>{localizedGate.title}</strong>
+                      <span className="du-mono">{gate.code}</span>
+                    </div>
+                    <div className="du-pdesc">{localizedGate.detail}</div>
+                    {localizedGate.remediation && (
+                      <div className="du-pdesc">修复建议：{localizedGate.remediation}</div>
+                    )}
                   </div>
-                  <div className="du-pdesc">{gate.detail}</div>
-                  {gate.remediation && <div className="du-pdesc">修复建议：{gate.remediation}</div>}
-                </div>
-              ))}
+                );
+              })}
 
               {model.blockingPlugins.map((plugin, pluginIdx) => (
                 <div key={`${plugin.key}-${pluginIdx}`} className="du-hit-item">
@@ -832,7 +855,11 @@ export function PreflightToolCard(props: PreflightToolCardProps): React.ReactEle
                     <span className="du-mono">{formatVersion(plugin.currentVersion)}</span>
                   </div>
                   <div className="du-pdesc du-pdesc--err">
-                    {plugin.reasons.join('；') || '存在明确不兼容风险'}
+                    {localizePluginReasons({
+                      risk: 'blocking',
+                      reasons: plugin.reasons,
+                      staticHits: plugin.staticHits,
+                    }).join('；') || '存在明确不兼容风险'}
                   </div>
                   {plugin.staticHits.length > 0 ? (
                     plugin.staticHits.map((hit, hitIdx) => {

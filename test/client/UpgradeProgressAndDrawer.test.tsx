@@ -399,12 +399,13 @@ describe('UpgradeProgressView', () => {
 
     expect(screen.getAllByText('等待用户操作')).toHaveLength(1);
     expect(screen.getByText('重启后自动执行')).toBeTruthy();
-    const logLines = container.querySelectorAll('.du-log-line');
-    expect(logLines).toHaveLength(1);
-    expect(logLines[0]?.textContent).toBe(sharedLog);
+    expect(screen.getByText('已就绪，请点击上方按钮启动官方更新器')).toBeTruthy();
+    // [v0.2.5 P1-1]: Desktop handoff Step 4 suppresses duplicate raw English inline log box;
+    // raw technical log remains available inside "查看详细日志".
+    expect(container.querySelectorAll('.du-log-line')).toHaveLength(0);
 
     // 2. Even if a legacy persisted state had BOTH Step 3 and Step 4 as waiting-user,
-    // primaryActiveStepId MUST still render currentLogLine only ONCE (under Step 4).
+    // no duplicate inline log box is rendered on Desktop handoff Step 4.
     const legacyDuplicateWaitingState = createWebExecutionState({
       ...canonicalDesktopState,
       steps: canonicalDesktopState.steps.map((step) =>
@@ -422,7 +423,7 @@ describe('UpgradeProgressView', () => {
       </div>,
     );
 
-    expect(container.querySelectorAll('.du-log-line')).toHaveLength(1);
+    expect(container.querySelectorAll('.du-log-line')).toHaveLength(0);
   });
 
   it('[v0.2.3] integrates globalThis.dshDesktop.updates bridge for one-click launch, live phase updates, error recovery, and unmount cleanup', async () => {
@@ -568,7 +569,9 @@ describe('UpgradeProgressView', () => {
     expect(screen.getByRole('button', { name: '重新检查状态' })).toBeTruthy();
   });
 
-  it('[v0.2.4] suppresses duplicate inline log box on Step 4 when currentLogLine matches step.summary verbatim, while preserving distinct detailLog', () => {
+  it('[v0.2.5] renders concise Chinese summary on Desktop handoff Step 4, preserves raw English log inside detail panel, and supports cancelling Desktop handoff', async () => {
+    const user = userEvent.setup();
+    const onCancelHandoff = vi.fn();
     const handoffGuidance =
       'Handoff ready for DeepSeek Harness Desktop v0.4.0. Close active long connections (MCP/SSE/terminal sessions), then trigger the official Desktop updater to restart. Co-upgrades will resume automatically on first boot.';
 
@@ -580,22 +583,28 @@ describe('UpgradeProgressView', () => {
       currentStepId: 'host-upgrade',
       currentLogLine: handoffGuidance,
       steps: [
-        { id: 'snapshot', title: '创建配置与版本快照', status: 'completed', durationMs: 300 },
-        { id: 'quarantine', title: '临时隔离不兼容插件', status: 'skipped' },
+        {
+          id: 'snapshot',
+          title: 'Create pre-upgrade snapshot',
+          status: 'completed',
+          summary: 'Created snapshot snap-20261226-0442 (3 files)',
+          durationMs: 300,
+        },
+        { id: 'quarantine', title: 'Quarantine incompatible plugins', status: 'skipped' },
         {
           id: 'co-upgrade',
-          title: '协同更新适配插件',
+          title: 'Co-upgrade compatible plugins',
           status: 'pending',
           summary:
             'Queued 1 plugin co-upgrade(s) for automatic first-boot resume (no manual action needed).',
         },
         {
           id: 'host-upgrade',
-          title: '移交 Desktop 官方签名更新器',
+          title: 'Hand off to official Desktop updater',
           status: 'waiting-user',
           summary: handoffGuidance,
         },
-        { id: 'watchdog', title: '首启健康自检', status: 'pending' },
+        { id: 'watchdog', title: 'First-boot health watchdog', status: 'pending' },
       ],
     });
 
@@ -605,16 +614,38 @@ describe('UpgradeProgressView', () => {
           executionState={duplicatedDesktopState}
           onBack={vi.fn()}
           onOpenSnapshots={vi.fn()}
+          onCancelHandoff={onCancelHandoff}
         />
       </div>,
     );
 
-    // Summary is rendered once in .du-tdesc; NO duplicate .du-log-line box!
-    expect(screen.getAllByText(handoffGuidance)).toHaveLength(1);
+    // [P1-1]: Chinese step titles always override English backend titles.
+    expect(screen.queryByText(/Create pre-upgrade snapshot/)).toBeNull();
+    expect(screen.getByText(/创建配置与版本快照/)).toBeTruthy();
+    expect(screen.getByText('已就绪，请点击上方按钮启动官方更新器')).toBeTruthy();
     expect(container.querySelectorAll('.du-log-line')).toHaveLength(0);
 
-    // When a distinct step.detailLog exists alongside duplicated currentLogLine,
-    // fall back to showing the distinct detailLog once without duplicating summary.
+    // Raw English technical log is preserved inside the collapsible "查看详细日志" section.
+    await user.click(screen.getByRole('button', { name: '查看详细日志' }));
+    expect(screen.getByText(new RegExp(handoffGuidance.slice(0, 40)))).toBeTruthy();
+
+    // [P0-6]: Cancel Desktop handoff secondary button -> alertdialog (Escape closes) -> confirm triggers onCancelHandoff
+    await user.click(screen.getByRole('button', { name: '取消本次交接并恢复预隔离' }));
+    expect(screen.getByRole('alertdialog', { name: '确认取消本次 Desktop 升级交接' })).toBeTruthy();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('alertdialog', { name: '确认取消本次 Desktop 升级交接' })).toBeNull();
+
+    await user.click(screen.getByRole('button', { name: '取消本次交接并恢复预隔离' }));
+    const confirmCancelDialog = screen.getByRole('alertdialog', {
+      name: '确认取消本次 Desktop 升级交接',
+    });
+    await user.click(
+      within(confirmCancelDialog).getByRole('button', { name: '确认取消并恢复预隔离' }),
+    );
+    expect(onCancelHandoff).toHaveBeenCalledTimes(1);
+
+    // When a distinct step.detailLog exists alongside Desktop handoff Step 4,
+    // render the distinct detailLog once without duplicating summary.
     const distinctDetailLog = 'wrote ~/.dsh/update-helper/pending-plan.json';
     rerender(
       <div className="du-root">
@@ -631,10 +662,37 @@ describe('UpgradeProgressView', () => {
       </div>,
     );
 
-    expect(screen.getAllByText(handoffGuidance)).toHaveLength(1);
     const logLines = container.querySelectorAll('.du-log-line');
     expect(logLines).toHaveLength(1);
     expect(logLines[0]?.textContent).toBe(distinctDetailLog);
+  });
+
+  it('[v0.2.5 Round 2 P1-1] renders dismissible error banner in UpgradeProgressView when errorMessage is provided', async () => {
+    const user = userEvent.setup();
+    const onDismissError = vi.fn();
+
+    render(
+      <div className="du-root">
+        <UpgradeProgressView
+          executionState={createWebExecutionState({
+            track: 'electron-desktop',
+            profile: 'desktop',
+            phase: 'awaiting-desktop-restart',
+            progressPercent: 55,
+            currentStepId: 'host-upgrade',
+          })}
+          errorMessage="当前交接计划正在恢复中或已结束，无法取消。"
+          onDismissError={onDismissError}
+          onBack={vi.fn()}
+          onOpenSnapshots={vi.fn()}
+        />
+      </div>,
+    );
+
+    const alertBanner = screen.getByRole('alert');
+    expect(alertBanner.textContent).toContain('当前交接计划正在恢复中或已结束，无法取消。');
+    await user.click(within(alertBanner).getByRole('button', { name: '关闭' }));
+    expect(onDismissError).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -809,5 +867,100 @@ describe('SnapshotDrawer', () => {
     );
     expect(document.activeElement).toBe(triggerBtn);
     triggerBtn.remove();
+  });
+
+  it('[v0.2.5] resolves quarantined compatible updates from live plugins prop, supports 检查新版, and localizes English snapshot notes', async () => {
+    const user = userEvent.setup();
+    const onCheckQuarantinedUpdates = vi.fn();
+    const onRestoreQuarantined = vi.fn();
+
+    const firstSnapshot = snapshots[0];
+    const firstQuarantined = quarantined[0];
+    if (!firstSnapshot || !firstQuarantined) {
+      throw new Error('Expected snapshot and quarantine fixtures');
+    }
+
+    render(
+      <div className="du-root">
+        <SnapshotDrawer
+          open={true}
+          snapshots={[
+            {
+              ...firstSnapshot,
+              note: 'Pre-handoff Desktop snapshot for plan plan-99 (0.3.2 -> 0.4.0)',
+            },
+          ]}
+          quarantined={[
+            {
+              ...firstQuarantined,
+              availableUpgradeVersion: undefined,
+            },
+            {
+              id: 'q-no-update',
+              packageName: 'dsh-still-incompatible',
+              displayName: 'Still Incompatible',
+              previousVersion: '0.9.0',
+              previousEnabled: true,
+              quarantinedAt: '2026-12-31T00:00:00.000Z',
+              reason: 'incompatible',
+              targetDshVersion: '0.4.0',
+            },
+          ]}
+          plugins={[
+            {
+              id: 'legacy-theme',
+              packageName: 'dsh-legacy-theme-bridge',
+              displayName: 'Legacy Theme Bridge',
+              source: 'npm',
+              currentVersion: '1.4.2',
+              enabled: false,
+              pinned: false,
+              quarantined: true,
+              fiberState: 'disabled',
+              risk: 'blocking',
+              reasons: ['已隔离'],
+              evidenceBadges: [],
+              declaredDshRange: '<0.4.0',
+              availableUpdate: {
+                latestCompatibleVersion: '1.6.0',
+                latestVersion: '1.6.0',
+                source: 'npm',
+                compatibleWithCurrentDsh: true,
+              },
+              staticHits: [],
+              warnings: {
+                hasNativeAddon: false,
+                hasDoubleMount: false,
+                shadowsCorePackages: [],
+                overridesPresetOrProjection: false,
+              },
+              recommendedAction: 'quarantine',
+            },
+          ]}
+          onClose={vi.fn()}
+          onCreateSnapshot={vi.fn()}
+          onRollback={vi.fn()}
+          onRestoreQuarantined={onRestoreQuarantined}
+          onCheckQuarantinedUpdates={onCheckQuarantinedUpdates}
+        />
+      </div>,
+    );
+
+    // Localized snapshot note
+    expect(screen.getByText(/Desktop 升级交接前自动快照/)).toBeTruthy();
+
+    // Live availableUpdate.latestCompatibleVersion unlocks "升级并恢复启用"
+    expect(screen.getByText('1 个已有适配新版')).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: '升级并恢复启用' }));
+    expect(onRestoreQuarantined).toHaveBeenCalledWith({
+      packageNames: ['dsh-legacy-theme-bridge'],
+      upgradeBeforeRestore: true,
+    });
+
+    // Record without known compatible version offers "检查新版"
+    await user.click(screen.getByRole('button', { name: '检查新版' }));
+    expect(onCheckQuarantinedUpdates).toHaveBeenCalledWith(
+      expect.objectContaining({ packageName: 'dsh-still-incompatible' }),
+    );
   });
 });

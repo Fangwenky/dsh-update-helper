@@ -3,6 +3,8 @@ import {
   API_ROUTES,
   type ApiErrorResponse,
   type ApplyPlanRequestDto,
+  type CancelPendingDesktopHandoffResult,
+  type CancelPendingPlanRequestDto,
   type CreatePlanRequestDto,
   type CreateSnapshotRequestDto,
   type PluginPinRequestDto,
@@ -23,6 +25,7 @@ import type {
   UpgradePlan,
 } from '../core/types.js';
 import { sanitizeHttpsUrl } from '../core/validators.js';
+import { localizeApiErrorMessage } from './localize.js';
 
 export interface ApiCallOptions {
   readonly signal?: AbortSignal;
@@ -62,6 +65,10 @@ export interface UpdateHelperApiClient {
   createPlan(input: CreatePlanRequestDto, options?: ApiCallOptions): Promise<UpgradePlan>;
   applyPlan(input: ApplyPlanRequestDto, options?: ApiCallOptions): Promise<UpgradeExecutionState>;
   getExecutionState(options?: ApiCallOptions): Promise<UpgradeExecutionState | null>;
+  cancelPendingDesktopHandoff?(
+    input?: CancelPendingPlanRequestDto,
+    options?: ApiCallOptions,
+  ): Promise<CancelPendingDesktopHandoffResult>;
 }
 
 export interface CreateApiClientOptions {
@@ -435,6 +442,14 @@ export function createApiClient(options: CreateApiClientOptions = {}): UpdateHel
       );
       return unwrapExecutionStatePayload(payload);
     },
+    cancelPendingDesktopHandoff(input, callOptions) {
+      return requestJson<CancelPendingDesktopHandoffResult>(
+        'POST',
+        API_ROUTES.PENDING_PLAN_CANCEL,
+        input ?? {},
+        callOptions,
+      );
+    },
   };
 }
 
@@ -527,7 +542,7 @@ export function clearPendingNavigationIntent(): void {
 
 export function formatErrorMessage(error: unknown, fallback = '操作失败，请稍后重试'): string {
   if (error instanceof UpdateHelperApiError) {
-    return error.message || fallback;
+    return localizeApiErrorMessage(error.code, error.message, error.status) || fallback;
   }
   if (error instanceof Error && error.message.trim().length > 0) {
     return error.message;

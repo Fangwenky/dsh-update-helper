@@ -7,6 +7,7 @@ import type {
   UpgradeStepStatus,
 } from '../../core/types.js';
 import { type UpdateHelperApiClient, isAbortLikeError, isValidExecutionState } from '../api.js';
+import { localizeUpgradeStepSummary, localizeUpgradeStepTitle } from '../localize.js';
 
 export interface UpgradeProgressViewProps {
   readonly executionState: UpgradeExecutionState;
@@ -14,11 +15,15 @@ export interface UpgradeProgressViewProps {
   readonly pollIntervalMs?: number;
   readonly isRollbackBusy?: boolean;
   readonly isIsolateBusy?: boolean;
+  readonly isCancellingHandoff?: boolean;
+  readonly errorMessage?: string | null;
+  readonly onDismissError?: () => void;
   readonly onStateChange?: (nextState: UpgradeExecutionState) => void;
   readonly onBack: () => void;
   readonly onOpenSnapshots: () => void;
   readonly onRollback?: (snapshotId?: string) => void;
   readonly onIsolateFailedPlugins?: (packageNames: readonly string[]) => void;
+  readonly onCancelHandoff?: () => void;
 }
 
 type DesktopUpdatePhase =
@@ -187,18 +192,7 @@ function formatDuration(durationMs?: number): string | null {
 }
 
 function defaultStepTitle(stepId: UpgradeStepId, isDesktop: boolean): string {
-  switch (stepId) {
-    case 'snapshot':
-      return '创建配置与版本快照';
-    case 'quarantine':
-      return '临时隔离不兼容插件';
-    case 'co-upgrade':
-      return '协同更新适配插件';
-    case 'host-upgrade':
-      return isDesktop ? '移交 Desktop 官方签名更新器' : '升级 DSH 本体并重启';
-    case 'watchdog':
-      return '首启健康自检';
-  }
+  return localizeUpgradeStepTitle(stepId, isDesktop);
 }
 
 function formatStepMeta(step: UpgradeStepState, isDesktopHandoff: boolean): string {
@@ -265,20 +259,41 @@ export function UpgradeProgressView({
   pollIntervalMs = 1500,
   isRollbackBusy = false,
   isIsolateBusy = false,
+  isCancellingHandoff = false,
+  errorMessage,
+  onDismissError,
   onStateChange,
   onBack,
   onOpenSnapshots,
   onRollback,
   onIsolateFailedPlugins,
+  onCancelHandoff,
 }: UpgradeProgressViewProps): React.ReactElement {
   const [state, setState] = React.useState<UpgradeExecutionState>(executionState);
   const [showDetailedLog, setShowDetailedLog] = React.useState(false);
+  const [confirmCancelHandoff, setConfirmCancelHandoff] = React.useState(false);
   const [reconnecting, setReconnecting] = React.useState(false);
   const [isManualChecking, setIsManualChecking] = React.useState(false);
   const [desktopUpdateState, setDesktopUpdateState] =
     React.useState<DshDesktopUpdatePresentation | null>(null);
   const [isOpeningDesktopUpdater, setIsOpeningDesktopUpdater] = React.useState(false);
   const [desktopUpdaterError, setDesktopUpdaterError] = React.useState<string | null>(null);
+
+  React.useEffect(() => {
+    if (!confirmCancelHandoff) {
+      return;
+    }
+    const handleKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setConfirmCancelHandoff(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [confirmCancelHandoff]);
 
   const onStateChangeRef = React.useRef(onStateChange);
   onStateChangeRef.current = onStateChange;
@@ -650,6 +665,24 @@ export function UpgradeProgressView({
           </div>
         </header>
 
+        {errorMessage && (
+          <div className="du-banner du-banner--err" role="alert">
+            <div className="du-banner-body">
+              <span className="du-banner-title">操作未能完成</span>
+              <span>{errorMessage}</span>
+            </div>
+            {onDismissError && (
+              <button
+                type="button"
+                className="du-btn du-btn--sm du-btn--ghost"
+                onClick={onDismissError}
+              >
+                关闭
+              </button>
+            )}
+          </div>
+        )}
+
         {reconnecting && state.track === 'cli-detached' && (
           <output className="du-banner du-banner--info">
             <div className="du-banner-body">
@@ -679,14 +712,46 @@ export function UpgradeProgressView({
               {desktopBridgeErrorText && (
                 <div className="du-pdesc du-pdesc--err">{desktopBridgeErrorText}</div>
               )}
+              {confirmCancelHandoff && onCancelHandoff && (
+                <div
+                  className="du-confirm-box"
+                  role="alertdialog"
+                  aria-label="确认取消本次 Desktop 升级交接"
+                >
+                  <span>
+                    确认取消本次 Desktop 升级交接？系统将回滚至交接前快照并自动恢复已预隔离的插件。
+                  </span>
+                  <div className="du-status-acts">
+                    <button
+                      type="button"
+                      className="du-btn du-btn--sm du-btn--danger"
+                      disabled={isCancellingHandoff}
+                      onClick={() => {
+                        setConfirmCancelHandoff(false);
+                        onCancelHandoff();
+                      }}
+                    >
+                      {isCancellingHandoff ? '取消交接中…' : '确认取消并恢复预隔离'}
+                    </button>
+                    <button
+                      type="button"
+                      className="du-btn du-btn--sm"
+                      disabled={isCancellingHandoff}
+                      onClick={() => setConfirmCancelHandoff(false)}
+                    >
+                      继续等待更新器
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
-            {(desktopUpdateBridge || api) && (
+            {(desktopUpdateBridge || api || onCancelHandoff) && (
               <div className="du-status-acts">
                 {desktopUpdateBridge && (
                   <button
                     type="button"
                     className="du-btn du-btn--sm du-btn--primary"
-                    disabled={isDesktopUpdaterBusy}
+                    disabled={isDesktopUpdaterBusy || isCancellingHandoff}
                     onClick={() => {
                       void handleOpenDesktopUpdater();
                     }}
@@ -698,12 +763,22 @@ export function UpgradeProgressView({
                   <button
                     type="button"
                     className="du-btn du-btn--sm"
-                    disabled={isManualChecking}
+                    disabled={isManualChecking || isCancellingHandoff}
                     onClick={() => {
                       void handleManualCheckState();
                     }}
                   >
                     {isManualChecking ? '检查中…' : '重新检查状态'}
+                  </button>
+                )}
+                {onCancelHandoff && (
+                  <button
+                    type="button"
+                    className="du-btn du-btn--sm du-btn--ghost"
+                    disabled={isCancellingHandoff}
+                    onClick={() => setConfirmCancelHandoff(true)}
+                  >
+                    {isCancellingHandoff ? '取消中…' : '取消本次交接并恢复预隔离'}
                   </button>
                 )}
               </div>
@@ -802,15 +877,27 @@ export function UpgradeProgressView({
         <section className="du-timeline" aria-label="五步安全升级流水">
           {steps.map((step, index) => {
             const isPrimaryActive = step.id === primaryActiveStepId;
+            const localizedSummary = localizeUpgradeStepSummary(step, state, isDesktopHandoff);
             const normalizedSummary = step.summary?.trim();
             const normalizedCurrentLog = state.currentLogLine?.trim();
             const normalizedDetailLog = step.detailLog?.trim();
+            const suppressHandoffLog = isDesktopHandoff && step.id === 'host-upgrade';
             const inlineLog = isPrimaryActive
-              ? normalizedCurrentLog && normalizedCurrentLog !== normalizedSummary
-                ? state.currentLogLine
-                : normalizedDetailLog && normalizedDetailLog !== normalizedSummary
+              ? suppressHandoffLog
+                ? normalizedDetailLog &&
+                  normalizedDetailLog !== normalizedSummary &&
+                  normalizedDetailLog !== localizedSummary
                   ? step.detailLog
                   : undefined
+                : normalizedCurrentLog &&
+                    normalizedCurrentLog !== normalizedSummary &&
+                    normalizedCurrentLog !== localizedSummary
+                  ? state.currentLogLine
+                  : normalizedDetailLog &&
+                      normalizedDetailLog !== normalizedSummary &&
+                      normalizedDetailLog !== localizedSummary
+                    ? step.detailLog
+                    : undefined
               : undefined;
 
             return (
@@ -821,12 +908,11 @@ export function UpgradeProgressView({
                 <div className="du-tbody">
                   <div className="du-ttop">
                     <span className="du-ttitle">
-                      {index + 1}.{' '}
-                      {step.title || defaultStepTitle(step.id, state.track === 'electron-desktop')}
+                      {index + 1}. {defaultStepTitle(step.id, state.track === 'electron-desktop')}
                     </span>
                     <span className="du-tmeta">{formatStepMeta(step, isDesktopHandoff)}</span>
                   </div>
-                  {step.summary && <div className="du-tdesc">{step.summary}</div>}
+                  {localizedSummary && <div className="du-tdesc">{localizedSummary}</div>}
                   {step.error && <div className="du-pdesc du-pdesc--err">{step.error}</div>}
                   {inlineLog && <div className="du-log-line">{inlineLog}</div>}
                 </div>

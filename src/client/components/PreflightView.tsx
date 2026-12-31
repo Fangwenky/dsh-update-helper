@@ -10,6 +10,13 @@ import type {
 } from '../../core/types.js';
 import { CONTROL_CHARS_RE } from '../../core/validators.js';
 import { toSafeHttpsUrl } from '../api.js';
+import {
+  localizeBreakingChangeLine,
+  localizeBreakingRuleById,
+  localizeHostGate,
+  localizePluginReasons,
+  selectPrimaryReason,
+} from '../localize.js';
 
 const MAX_ACTION_REASON_LENGTH = 500;
 
@@ -104,6 +111,7 @@ function deduplicateStrings(
 }
 
 function renderHostGate(gate: HostGateFinding, key: string): React.ReactElement {
+  const localized = localizeHostGate(gate);
   const bannerClass =
     gate.severity === 'blocker'
       ? 'du-banner du-banner--err'
@@ -114,13 +122,13 @@ function renderHostGate(gate: HostGateFinding, key: string): React.ReactElement 
   const content = (
     <div className="du-banner-body">
       <div className="du-status-top">
-        <span className="du-banner-title">{gate.title}</span>
+        <span className="du-banner-title">{localized.title}</span>
         <span className="du-chip du-chip--src">{gate.code}</span>
       </div>
-      <div>{gate.detail}</div>
+      <div>{localized.detail}</div>
       <div>
         <strong>修复步骤：</strong>
-        {gate.remediation}
+        {localized.remediation}
       </div>
       {gate.evidencePaths && gate.evidencePaths.length > 0 && (
         <div className="du-status-meta">
@@ -243,7 +251,12 @@ export function PreflightView({
     return { coUpgradeCount, quarantineCount };
   }, [decisions]);
 
+  const isSameVersion = report.env.dshVersion === report.targetDshVersion;
+
   const ctaLabel = React.useMemo(() => {
+    if (isSameVersion) {
+      return '当前已是目标版本，无需升级';
+    }
     if (isSubmitting) {
       return '正在生成并执行安全升级…';
     }
@@ -258,10 +271,10 @@ export function PreflightView({
       return `安全升级（${parts.join('、')}）`;
     }
     return `一键安全升级至 ${formatVersion(report.targetDshVersion)}`;
-  }, [actionSummary, isSubmitting, report.targetDshVersion]);
+  }, [actionSummary, isSameVersion, isSubmitting, report.targetDshVersion]);
 
   const handleSubmit = (): void => {
-    if (hasHardBlocker || isSubmitting) {
+    if (hasHardBlocker || isSameVersion || isSubmitting) {
       return;
     }
 
@@ -382,7 +395,9 @@ export function PreflightView({
             {report.breakingChangesSummary.length > 0 ? (
               <div className="du-breaking-box">
                 <strong>API 破坏性变更：</strong>
-                {deduplicateStrings(report.breakingChangesSummary).map((entry) => (
+                {deduplicateStrings(
+                  report.breakingChangesSummary.map((line) => localizeBreakingChangeLine(line)),
+                ).map((entry) => (
                   <div key={entry.key}>• {entry.value}</div>
                 ))}
               </div>
@@ -486,7 +501,9 @@ export function PreflightView({
                           )}
                         </div>
                         <div className="du-pdesc du-pdesc--err">
-                          <span>{plugin.reasons.join('；') || '存在明确不兼容风险'}</span>
+                          <span>
+                            {localizePluginReasons(plugin).join('；') || '存在明确不兼容风险'}
+                          </span>
                           {safeCommunityUrl && plugin.staticHits.length === 0 && (
                             <>
                               {' · '}
@@ -521,6 +538,7 @@ export function PreflightView({
                       <div className="du-hits-box">
                         {plugin.staticHits.map((hit, hitIdx) => {
                           const safeGuideUrl = toSafeHttpsUrl(hit.upgradeGuideUrl);
+                          const ruleZh = localizeBreakingRuleById(hit.ruleId);
                           return (
                             <div
                               key={`${hit.ruleId}-${hit.file}-${hit.line}-${hitIdx}`}
@@ -534,6 +552,12 @@ export function PreflightView({
                                   引入于 {formatVersion(hit.introducedInDsh)}
                                 </span>
                               </div>
+                              {ruleZh && (
+                                <div className="du-pdesc">
+                                  <strong>{ruleZh.titleZh}</strong>
+                                  {ruleZh.remediationZh ? `：${ruleZh.remediationZh}` : ''}
+                                </div>
+                              )}
                               <pre className="du-hit-snippet">{hit.snippet}</pre>
                               {safeGuideUrl && (
                                 <a
@@ -639,7 +663,7 @@ export function PreflightView({
                         </div>
                         <div className="du-pdesc">
                           {candidate?.changelogSummary ??
-                            plugin.reasons[0] ??
+                            selectPrimaryReason(plugin) ??
                             `适配 ${formatVersion(report.targetDshVersion)}`}
                         </div>
                       </div>
@@ -702,7 +726,7 @@ export function PreflightView({
                         </div>
                         <div className="du-pdesc">
                           <span>
-                            {plugin.reasons.join('；') ||
+                            {localizePluginReasons(plugin).join('；') ||
                               '未声明 engines.dsh，静态扫描未命中已知破坏性 API'}
                           </span>
                           {safeCommunityUrl && (
@@ -767,6 +791,7 @@ export function PreflightView({
                       <div className="du-hits-box">
                         {plugin.staticHits.map((hit, hitIdx) => {
                           const safeGuideUrl = toSafeHttpsUrl(hit.upgradeGuideUrl);
+                          const ruleZh = localizeBreakingRuleById(hit.ruleId);
                           return (
                             <div
                               key={`${hit.ruleId}-${hit.file}-${hit.line}-${hitIdx}`}
@@ -780,6 +805,12 @@ export function PreflightView({
                                   引入于 {formatVersion(hit.introducedInDsh)}
                                 </span>
                               </div>
+                              {ruleZh && (
+                                <div className="du-pdesc">
+                                  <strong>{ruleZh.titleZh}</strong>
+                                  {ruleZh.remediationZh ? `：${ruleZh.remediationZh}` : ''}
+                                </div>
+                              )}
                               <pre className="du-hit-snippet">{hit.snippet}</pre>
                               {safeGuideUrl && (
                                 <a
@@ -844,12 +875,7 @@ export function PreflightView({
                             <span className="du-pver">{formatVersion(plugin.currentVersion)}</span>
                             <span className="du-chip du-chip--ok">已验证兼容</span>
                           </div>
-                          <div className="du-pdesc">
-                            {plugin.reasons[0] ??
-                              (plugin.declaredDshRange
-                                ? `声明兼容 ${plugin.declaredDshRange}`
-                                : '可无缝升级')}
-                          </div>
+                          <div className="du-pdesc">{selectPrimaryReason(plugin)}</div>
                         </div>
                       </div>
                     </article>
@@ -906,7 +932,7 @@ export function PreflightView({
               <button
                 type="button"
                 className="du-btn du-btn--primary"
-                disabled={hasHardBlocker || isSubmitting}
+                disabled={hasHardBlocker || isSameVersion || isSubmitting}
                 onClick={handleSubmit}
               >
                 {ctaLabel}

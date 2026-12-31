@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -1102,12 +1102,13 @@ describe('SettingsPanel lifecycle, zero-loop guard, and end-to-end flow', () => 
     expect(getStatusMock).toHaveBeenCalledTimes(2);
     expect(screen.getByText('v1.2.0')).toBeTruthy();
 
-    // Clicking "重试" on the error banner forces a fresh status load (forceRefresh: true) and clears the error banner
-    await user.click(screen.getByRole('button', { name: '重试' }));
+    // [v0.2.5 P1-12]: Action error banner offers "重试失败插件 (1)" and "关闭" (not generic status-refresh "重试")
+    const alertBanner = screen.getByRole('alert');
+    expect(within(alertBanner).getByRole('button', { name: '重试失败插件 (1)' })).toBeTruthy();
+    await user.click(within(alertBanner).getByRole('button', { name: '关闭' }));
     await waitFor(() => {
       expect(screen.queryByRole('alert')).toBeNull();
     });
-    expect(getStatusMock).toHaveBeenLastCalledWith(expect.objectContaining({ forceRefresh: true }));
   });
 
   it('[v0.2.3] preserves narrow-width banner and plugin-card flex rules and keeps direct banner buttons unstretched', async () => {
@@ -1162,5 +1163,287 @@ describe('SettingsPanel lifecycle, zero-loop guard, and end-to-end flow', () => 
     expect(alertBanner.querySelector(':scope > .du-banner-body')).toBeTruthy();
     const retryBtn = alertBanner.querySelector(':scope > .du-btn');
     expect(retryBtn?.textContent).toBe('重试');
+  });
+
+  it('[v0.2.5] handles up-to-date 检查更新 without jumping into same-version Preflight and checks quarantined plugin updates online', async () => {
+    const user = userEvent.setup();
+    const { report, statusDto, plan } = createPanelFixtures();
+
+    const upToDateStatus: StatusResponseDto = {
+      ...statusDto,
+      executionState: null,
+      target: {
+        ...statusDto.target,
+        currentVersion: '0.3.2',
+        targetVersion: '0.3.2',
+        isUpToDate: true,
+        breakingChangesCount: 0,
+      },
+      plugins: [
+        {
+          id: 'q-check',
+          packageName: 'dsh-q-check',
+          displayName: 'Q Check',
+          source: 'npm',
+          currentVersion: '1.0.0',
+          enabled: false,
+          pinned: false,
+          quarantined: true,
+          fiberState: 'disabled',
+          risk: 'blocking',
+          reasons: ['已隔离'],
+          evidenceBadges: [],
+          declaredDshRange: '<0.3.2',
+          staticHits: [],
+          warnings: {
+            hasNativeAddon: false,
+            hasDoubleMount: false,
+            shadowsCorePackages: [],
+            overridesPresetOrProjection: false,
+          },
+          recommendedAction: 'quarantine',
+        },
+      ],
+      quarantined: [
+        {
+          id: 'q-check',
+          packageName: 'dsh-q-check',
+          displayName: 'Q Check',
+          previousVersion: '1.0.0',
+          previousEnabled: true,
+          quarantinedAt: '2026-12-31T00:00:00.000Z',
+          reason: 'incompatible',
+          targetDshVersion: '0.3.2',
+        },
+      ],
+    };
+
+    const qPlugin = upToDateStatus.plugins[0];
+    if (!qPlugin) {
+      throw new Error('Expected fixture plugin');
+    }
+    const refreshedWithQuarantineUpdate: StatusResponseDto = {
+      ...upToDateStatus,
+      plugins: [
+        {
+          ...qPlugin,
+          availableUpdate: {
+            latestCompatibleVersion: '1.2.0',
+            latestVersion: '1.2.0',
+            source: 'npm',
+            compatibleWithCurrentDsh: true,
+          },
+        },
+      ],
+    };
+
+    const getStatusMock = vi
+      .fn()
+      .mockResolvedValueOnce(upToDateStatus)
+      .mockResolvedValueOnce(upToDateStatus)
+      .mockResolvedValueOnce(refreshedWithQuarantineUpdate);
+
+    const runPreflightMock = vi.fn().mockResolvedValue(report);
+
+    const mockApi: UpdateHelperApiClient = {
+      getStatus: getStatusMock,
+      runPreflight: runPreflightMock,
+      togglePlugin: vi.fn(),
+      setPluginPinned: vi.fn(),
+      updatePlugins: vi.fn(),
+      restoreQuarantined: vi.fn(),
+      listSnapshots: vi.fn().mockResolvedValue([]),
+      createSnapshot: vi.fn(),
+      rollback: vi.fn(),
+      createPlan: vi.fn().mockResolvedValue(plan),
+      applyPlan: vi.fn(),
+      getExecutionState: vi.fn().mockResolvedValue(null),
+    };
+
+    render(<SettingsPanel api={mockApi} />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '检查更新' })).toBeTruthy();
+    });
+
+    // [P1-2]: Clicking "检查更新" when up-to-date refreshes status and stays on Dashboard with notice
+    await user.click(screen.getByRole('button', { name: '检查更新' }));
+    await waitFor(() => {
+      expect(screen.getByText('当前已是最新版本（v0.3.2），无需升级。')).toBeTruthy();
+    });
+    expect(runPreflightMock).not.toHaveBeenCalled();
+
+    // [P0-4]: Clicking "检查新版" on quarantined plugin refreshes with forceRefresh: true and reports found compatible version
+    await user.click(screen.getByRole('button', { name: '检查新版' }));
+    await waitFor(() => {
+      expect(screen.getByText(/已检测到 dsh-q-check 兼容新版 v1\.2\.0/)).toBeTruthy();
+    });
+    expect(screen.getByRole('button', { name: '升级并恢复' })).toBeTruthy();
+  });
+
+  it('[v0.2.5] cancels pending Desktop handoff from UpgradeProgressView and returns to Dashboard', async () => {
+    const user = userEvent.setup();
+    const { report, statusDto, plan } = createPanelFixtures();
+
+    const baseStatus: StatusResponseDto = {
+      ...statusDto,
+      executionState: null,
+      target: {
+        ...statusDto.target,
+        currentVersion: '0.3.2',
+        targetVersion: '0.4.0',
+        isUpToDate: false,
+      },
+      plugins: [],
+      quarantined: [],
+    };
+
+    const handoffExec: UpgradeExecutionState = {
+      executionId: 'exec-desktop-1',
+      planId: 'plan-desktop-1',
+      track: 'electron-desktop',
+      profile: 'desktop',
+      fromDshVersion: '0.3.2',
+      targetDshVersion: '0.4.0',
+      phase: 'awaiting-desktop-restart',
+      progressPercent: 55,
+      snapshotId: 'snap-desktop-1',
+      currentStepId: 'host-upgrade',
+      steps: [
+        { id: 'snapshot', title: 'Create snapshot', status: 'completed' },
+        { id: 'quarantine', title: 'Quarantine', status: 'completed' },
+        { id: 'co-upgrade', title: 'Co-upgrade', status: 'pending' },
+        { id: 'host-upgrade', title: 'Handoff', status: 'waiting-user' },
+        { id: 'watchdog', title: 'Watchdog', status: 'pending' },
+      ],
+      startedAt: '2026-12-31T00:00:00.000Z',
+      updatedAt: '2026-12-31T00:00:05.000Z',
+    };
+
+    const cancelHandoffMock = vi.fn().mockResolvedValue({
+      cancelled: true,
+      profile: 'desktop',
+      planId: 'plan-desktop-1',
+      snapshotId: 'snap-desktop-1',
+      restoredFromSnapshot: true,
+      restoredPlugins: ['dsh-q-check'],
+      warnings: ['Snapshot rollback fell back to manual unquarantine'],
+    });
+
+    const handoffApi: UpdateHelperApiClient = {
+      getStatus: vi
+        .fn()
+        .mockResolvedValueOnce({ ...baseStatus, executionState: handoffExec })
+        .mockResolvedValueOnce({ ...baseStatus, executionState: null }),
+      runPreflight: vi.fn().mockResolvedValue(report),
+      togglePlugin: vi.fn(),
+      setPluginPinned: vi.fn(),
+      updatePlugins: vi.fn(),
+      restoreQuarantined: vi.fn(),
+      listSnapshots: vi.fn().mockResolvedValue([]),
+      createSnapshot: vi.fn(),
+      rollback: vi.fn(),
+      createPlan: vi.fn().mockResolvedValue(plan),
+      applyPlan: vi.fn(),
+      getExecutionState: vi.fn().mockResolvedValue(handoffExec),
+      cancelPendingDesktopHandoff: cancelHandoffMock,
+    };
+
+    render(<SettingsPanel api={handoffApi} />);
+
+    // Dashboard shows active Desktop handoff banner; click "查看升级进度" to enter UpgradeProgressView
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '查看升级进度' })).toBeTruthy();
+    });
+    await user.click(screen.getByRole('button', { name: '查看升级进度' }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '取消本次交接并恢复预隔离' })).toBeTruthy();
+    });
+
+    await user.click(screen.getByRole('button', { name: '取消本次交接并恢复预隔离' }));
+    const confirmDialog = screen.getByRole('alertdialog', {
+      name: '确认取消本次 Desktop 升级交接',
+    });
+    await user.click(within(confirmDialog).getByRole('button', { name: '确认取消并恢复预隔离' }));
+
+    await waitFor(() => {
+      expect(cancelHandoffMock).toHaveBeenCalledWith({ profile: 'desktop' });
+      expect(screen.getByText(/已取消本次 Desktop 升级交接/)).toBeTruthy();
+      expect(screen.getByText(/已回退解除隔离，请注意核对状态/)).toBeTruthy();
+      expect(screen.getByRole('heading', { name: 'DSH 更新助手' })).toBeTruthy();
+    });
+  });
+
+  it('[v0.2.5 Round 2 P1-1] displays dismissible Chinese error banner in UpgradeProgressView when cancelling Desktop handoff fails', async () => {
+    const user = userEvent.setup();
+    const { UpdateHelperApiError } = await import('../../src/client/api.js');
+    const { report, statusDto, plan } = createPanelFixtures();
+
+    const handoffExec: UpgradeExecutionState = {
+      executionId: 'exec-desktop-err',
+      planId: 'plan-desktop-err',
+      track: 'electron-desktop',
+      profile: 'desktop',
+      fromDshVersion: '0.3.2',
+      targetDshVersion: '0.4.0',
+      phase: 'awaiting-desktop-restart',
+      progressPercent: 55,
+      snapshotId: 'snap-desktop-err',
+      currentStepId: 'host-upgrade',
+      steps: [
+        { id: 'snapshot', title: 'Create snapshot', status: 'completed' },
+        { id: 'quarantine', title: 'Quarantine', status: 'completed' },
+        { id: 'co-upgrade', title: 'Co-upgrade', status: 'pending' },
+        { id: 'host-upgrade', title: 'Handoff', status: 'waiting-user' },
+        { id: 'watchdog', title: 'Watchdog', status: 'pending' },
+      ],
+      startedAt: '2026-12-31T00:00:00.000Z',
+      updatedAt: '2026-12-31T00:00:05.000Z',
+    };
+
+    const failApi: UpdateHelperApiClient = {
+      getStatus: vi.fn().mockResolvedValue({ ...statusDto, executionState: handoffExec }),
+      runPreflight: vi.fn().mockResolvedValue(report),
+      togglePlugin: vi.fn(),
+      setPluginPinned: vi.fn(),
+      updatePlugins: vi.fn(),
+      restoreQuarantined: vi.fn(),
+      listSnapshots: vi.fn().mockResolvedValue([]),
+      createSnapshot: vi.fn(),
+      rollback: vi.fn(),
+      createPlan: vi.fn().mockResolvedValue(plan),
+      applyPlan: vi.fn(),
+      getExecutionState: vi.fn().mockResolvedValue(handoffExec),
+      cancelPendingDesktopHandoff: vi
+        .fn()
+        .mockRejectedValueOnce(
+          new UpdateHelperApiError('PENDING_PLAN_NOT_CANCELLABLE', 'Plan is already resuming', 409),
+        ),
+    };
+
+    render(<SettingsPanel api={failApi} />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '查看升级进度' })).toBeTruthy();
+    });
+    await user.click(screen.getByRole('button', { name: '查看升级进度' }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '取消本次交接并恢复预隔离' })).toBeTruthy();
+    });
+    await user.click(screen.getByRole('button', { name: '取消本次交接并恢复预隔离' }));
+    const confirmDialog = screen.getByRole('alertdialog', {
+      name: '确认取消本次 Desktop 升级交接',
+    });
+    await user.click(within(confirmDialog).getByRole('button', { name: '确认取消并恢复预隔离' }));
+
+    await waitFor(() => {
+      const alertBanner = screen.getByRole('alert');
+      expect(alertBanner.textContent).toContain('当前交接计划正在恢复中或已结束，无法取消。');
+    });
+
+    await user.click(within(screen.getByRole('alert')).getByRole('button', { name: '关闭' }));
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 });

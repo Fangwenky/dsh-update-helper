@@ -1,13 +1,25 @@
 import React from 'react';
 import type { QuarantineRestoreRequestDto } from '../../core/contracts.js';
-import type { QuarantineRecord, SnapshotManifest, SnapshotTrigger } from '../../core/types.js';
+import type {
+  PluginCompatibilityAssessment,
+  QuarantineRecord,
+  SnapshotManifest,
+  SnapshotTrigger,
+} from '../../core/types.js';
+import {
+  localizePluginReason,
+  localizeSnapshotNote,
+  resolveQuarantineUpgradeVersion,
+} from '../localize.js';
 
 export interface SnapshotDrawerProps {
   readonly open: boolean;
   readonly snapshots: readonly SnapshotManifest[];
   readonly quarantined: readonly QuarantineRecord[];
+  readonly plugins?: readonly PluginCompatibilityAssessment[];
   readonly activeSnapshotId?: string;
   readonly anyWriteInFlight?: boolean;
+  readonly isRefreshing?: boolean;
   readonly isCreatingSnapshot?: boolean;
   readonly busySnapshotId?: string | null;
   readonly busyQuarantinePackage?: string | null;
@@ -16,6 +28,7 @@ export interface SnapshotDrawerProps {
   readonly onCreateSnapshot: () => void;
   readonly onRollback: (snapshotId: string) => void;
   readonly onRestoreQuarantined: (input: QuarantineRestoreRequestDto) => void;
+  readonly onCheckQuarantinedUpdates?: (record: QuarantineRecord) => void;
 }
 
 const FOCUSABLE_SELECTOR = [
@@ -59,8 +72,10 @@ export function SnapshotDrawer({
   open,
   snapshots,
   quarantined,
+  plugins,
   activeSnapshotId,
   anyWriteInFlight = false,
+  isRefreshing = false,
   isCreatingSnapshot = false,
   busySnapshotId = null,
   busyQuarantinePackage = null,
@@ -69,6 +84,7 @@ export function SnapshotDrawer({
   onCreateSnapshot,
   onRollback,
   onRestoreQuarantined,
+  onCheckQuarantinedUpdates,
 }: SnapshotDrawerProps): React.ReactElement | null {
   const [expandedManifestId, setExpandedManifestId] = React.useState<string | null>(null);
   const [confirmRollbackId, setConfirmRollbackId] = React.useState<string | null>(null);
@@ -171,12 +187,20 @@ export function SnapshotDrawer({
     };
   }, [open]);
 
+  const pluginByPkg = React.useMemo(() => {
+    const map = new Map<string, PluginCompatibilityAssessment>();
+    for (const plugin of plugins ?? []) {
+      map.set(plugin.packageName, plugin);
+    }
+    return map;
+  }, [plugins]);
+
   if (!open) {
     return null;
   }
 
   const upgradableQuarantinedCount = quarantined.filter((rec) =>
-    Boolean(rec.availableUpgradeVersion),
+    Boolean(resolveQuarantineUpgradeVersion(pluginByPkg.get(rec.packageName), rec)),
   ).length;
 
   return (
@@ -220,7 +244,11 @@ export function SnapshotDrawer({
                 {quarantined.map((record, idx) => {
                   const isRecordBusy = busyQuarantineSet.has(record.packageName);
                   const isKept = keptQuarantined.has(record.packageName);
-                  const hasUpgrade = Boolean(record.availableUpgradeVersion);
+                  const upgradeVersion = resolveQuarantineUpgradeVersion(
+                    pluginByPkg.get(record.packageName),
+                    record,
+                  );
+                  const hasUpgrade = Boolean(upgradeVersion);
 
                   return (
                     <article key={`${record.packageName}-${idx}`} className="du-qcard">
@@ -228,11 +256,11 @@ export function SnapshotDrawer({
                         <span className="du-pname">{record.packageName}</span>
                         <span className="du-pver">
                           {formatVersion(record.previousVersion)}
-                          {record.availableUpgradeVersion ? (
+                          {upgradeVersion ? (
                             <>
                               {' → '}
                               <strong className="du-pver-next">
-                                {formatVersion(record.availableUpgradeVersion)}
+                                {formatVersion(upgradeVersion)}
                               </strong>
                             </>
                           ) : null}
@@ -241,8 +269,8 @@ export function SnapshotDrawer({
 
                       <div className="du-pdesc">
                         {hasUpgrade
-                          ? `检测到作者已发布 ${formatVersion(record.availableUpgradeVersion ?? '')}，可升级并恢复启用（原配置已完整保留）。`
-                          : `${record.reason}（隔离目标 ${formatVersion(record.targetDshVersion)}）`}
+                          ? `检测到作者已发布 ${formatVersion(upgradeVersion ?? '')}，可升级并恢复启用（原配置已完整保留）。`
+                          : `${localizePluginReason(record.reason)}（隔离目标 ${formatVersion(record.targetDshVersion)}）`}
                       </div>
 
                       <div className="du-status-acts" style={{ justifyContent: 'flex-end' }}>
@@ -277,19 +305,31 @@ export function SnapshotDrawer({
                             </button>
                           </>
                         ) : (
-                          <button
-                            type="button"
-                            className="du-btn du-btn--sm"
-                            disabled={isMutating}
-                            onClick={() =>
-                              onRestoreQuarantined({
-                                packageNames: [record.packageName],
-                                upgradeBeforeRestore: false,
-                              })
-                            }
-                          >
-                            {isRecordBusy ? '恢复中…' : '恢复启用'}
-                          </button>
+                          <>
+                            {onCheckQuarantinedUpdates && (
+                              <button
+                                type="button"
+                                className="du-btn du-btn--sm du-btn--ghost"
+                                disabled={isMutating || isRefreshing}
+                                onClick={() => onCheckQuarantinedUpdates(record)}
+                              >
+                                {isRefreshing ? '检查中…' : '检查新版'}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="du-btn du-btn--sm"
+                              disabled={isMutating}
+                              onClick={() =>
+                                onRestoreQuarantined({
+                                  packageNames: [record.packageName],
+                                  upgradeBeforeRestore: false,
+                                })
+                              }
+                            >
+                              {isRecordBusy ? '恢复中…' : '恢复启用'}
+                            </button>
+                          </>
                         )}
                       </div>
                     </article>
@@ -343,12 +383,7 @@ export function SnapshotDrawer({
                       <span className="du-snap-time">{formatTimestamp(snapshot.createdAt)}</span>
                     </div>
 
-                    <div className="du-tdesc">
-                      {snapshot.note ??
-                        (snapshot.targetDshVersion
-                          ? `升级 ${formatVersion(snapshot.dshVersion)} → ${formatVersion(snapshot.targetDshVersion)} 前自动创建`
-                          : `${formatTriggerLabel(snapshot.trigger)}（DSH ${formatVersion(snapshot.dshVersion)}）`)}
-                    </div>
+                    <div className="du-tdesc">{localizeSnapshotNote(snapshot)}</div>
 
                     <div className="du-snap-acts">
                       <span className="du-pdesc">

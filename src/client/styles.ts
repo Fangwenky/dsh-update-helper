@@ -369,8 +369,9 @@ export const DU_STYLES = `
 }
 
 .du-root .du-ver-pill {
-  font: 500 12px/1 var(--ds-font-family-code, monospace);
+  font: 500 12px/1.4 var(--ds-font-family-code, monospace);
   font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
   padding: 3px 7px;
   border-radius: 6px;
   background: var(--dsw-alias-bg-layer-2);
@@ -584,8 +585,9 @@ export const DU_STYLES = `
 }
 
 .du-root .du-pver {
-  font: 400 12px/1 var(--ds-font-family-code, monospace);
+  font: 400 12px/1.4 var(--ds-font-family-code, monospace);
   font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
   color: var(--dsw-alias-label-secondary);
 }
 
@@ -1110,7 +1112,7 @@ export const DU_STYLES = `
   position: relative;
   z-index: 1;
   width: 436px;
-  max-width: 100vw;
+  max-width: 100%;
   height: 100%;
   margin: 0;
   padding: 0;
