@@ -24,15 +24,15 @@ Upgrading a plugin-rich DeepSeek Harness installation can fail in subtle, hard-t
 
 `dsh-update-helper` automatically detects your DSH distribution (`electron-desktop`, `npm-global`, `pnpm-global`, `npx-ephemeral`, `git-source`) and routes upgrades through two strictly isolated transactional tracks:
 
-- **Track A (Web / CLI — `npm-global` & `pnpm-global`)**: Takes a `<100 KB` zero-secret snapshot, quarantines conflicting plugins without deleting user config, optionally waits for the parent host PID (`--wait-pid` + 500 ms Windows handle-settle buffer), co-upgrades compatible plugins transactionally, upgrades `@deepseek-ai/dsh`, and runs a 15–30 s health watchdog with automatic rollback on failure.
-- **Track B (Electron Desktop)**: **Never touches signed Electron app binaries.** Creates the `<100 KB` snapshot, pre-quarantines conflicting plugins, writes `~/.dsh/update-helper/pending-plan.json`, reminds you to close active long connections, and hands off binary installation to the official signed Desktop updater. On first boot of the new Desktop version, the plugin automatically resumes queued plugin co-upgrades and runs post-boot health verification.
-- **Standalone Daily Plugin Updates (`v0.2.0`)**: Even when DeepSeek Harness itself is already up-to-date, `dsh-update-helper` automatically checks npm and GitHub for newer plugin releases compatible with your current DSH version (blocking incompatible releases that require a newer DSH), and executes one-click or batch safe plugin-only updates via `POST /dsh-update-helper/api/plugins/update` with mandatory pre-snapshots, deadlock-free automatic rollback on failure, and zero DSH host binary modification across Desktop, Web, and CLI.
+- **Track A (Web / CLI — `npm-global` & `pnpm-global`)**: Takes a zero-secret control-plane snapshot (up to `512 KB` per standard file, `4 MiB` for `pnpm-lock.yaml`, `8 MiB` total), quarantines conflicting plugins without deleting user config, optionally waits for the parent host PID (`--wait-pid` + 500 ms Windows handle-settle buffer), co-upgrades compatible plugins transactionally, upgrades `@deepseek-ai/dsh`, and runs a 15–30 s health watchdog with automatic rollback on failure.
+- **Track B (Electron Desktop)**: **Never touches signed Electron app binaries.** Creates the zero-secret control-plane snapshot, pre-quarantines conflicting plugins, writes `~/.dsh/update-helper/pending-plan.json`, reminds you to close active long connections, and bridges directly to Electron Desktop's `window.dshDesktop.updates` API so you can launch the official signed Desktop updater in one click from the panel with real-time download/install progress. On first boot of the new Desktop version, the plugin automatically resumes queued plugin co-upgrades and runs post-boot health verification.
+- **Standalone Daily Plugin Updates (`v0.2.x`)**: Even when DeepSeek Harness itself is already up-to-date, `dsh-update-helper` automatically checks npm and GitHub for newer plugin releases compatible with your current DSH version (blocking incompatible releases that require a newer DSH), and executes single or batch safe plugin-only updates via `POST /dsh-update-helper/api/plugins/update` with **per-plugin fault isolation** (a single failed plugin never aborts or corrupts the rest of the batch and surfaces clear partial-success UX), mandatory pre-snapshots, deadlock-free automatic rollback on failure, and zero DSH host binary modification across Desktop, Web, and CLI.
 
 ```mermaid
 flowchart TD
   Start["Preflight Audit (Tier 1 SemVer + Tier 2 Static AST/Regex + Tier 3 Catalog + 6 Host Gates)"]
   Plan["Generate Dry-Run UpgradePlan (planId + Explicit User Approval)"]
-  Snap["Step 1: Atomic <100 KB Zero-Secret Snapshot (SHA-256 Verified)"]
+  Snap["Step 1: Atomic Zero-Secret Snapshot (SHA-256 Verified, <=4 MiB Lockfile / 8 MiB Cap)"]
   Quar["Step 2: Quarantine Blocking Plugins (Preserves cordis.yml & !!js Guards)"]
 
   TrackA["Track A: Web / CLI (npm-global / pnpm-global)"]
@@ -41,7 +41,7 @@ flowchart TD
   HostUpA["Step 4: Upgrade @deepseek-ai/dsh@target & Restart Host"]
 
   TrackB["Track B: Electron Desktop (Signed Binary Immutable)"]
-  Pending["Write pending-plan.json & Hand Off to Official Signed Desktop Updater"]
+  Pending["Write pending-plan.json & Launch Official Desktop Updater (dshDesktop.updates)"]
   FirstBoot["First Boot on Target Version Auto-Detects pending-plan.json"]
   CoUpB["Step 3: Resume Queued Plugin Co-Upgrades"]
 
@@ -81,7 +81,7 @@ Native dual-theme Settings panel (**`Settings → DSH 更新助手`** in the bot
 
 ![Desktop Handoff Progress & 436px Snapshot Drawer](https://cdn.jsdelivr.net/gh/Fangwenky/dsh-update-helper@main/docs/screenshots/04-snapshot-drawer-and-progress.png)
 
-*Track B Electron Desktop step-by-step handoff (atomic snapshot → pre-quarantine → `pending-plan.json` first-boot resume → official signed Desktop updater) alongside the 436px **Snapshot Rollback & Quarantine Restore** drawer listing quarantined plugins and `<100 KB` control-plane snapshots.*
+*Track B Electron Desktop step-by-step handoff (atomic snapshot → pre-quarantine → `pending-plan.json` first-boot resume → in-panel one-click official Desktop updater via `window.dshDesktop.updates` with live progress) alongside the 436px **Snapshot Rollback & Quarantine Restore** drawer listing quarantined plugins and zero-secret control-plane snapshots.*
 
 ### Main-Chat `update_helper_preflight` Tool Summary Card
 
@@ -96,11 +96,11 @@ Native dual-theme Settings panel (**`Settings → DSH 更新助手`** in the bot
 ### 1. Install as a DeepSeek Harness Plugin
 
 ```bash
-# Install directly from GitHub (recommended for v0.1.0)
-dsh plugin add github:Fangwenky/dsh-update-helper
-
-# Or from npm once published
+# Install from npm (recommended — published via zero-token npm OIDC with Sigstore provenance)
 dsh plugin add dsh-update-helper
+
+# Or install the latest development build directly from GitHub
+dsh plugin add github:Fangwenky/dsh-update-helper
 ```
 
 Once enabled, open the native dual-theme panel in DeepSeek Harness via either entry point:
@@ -142,10 +142,10 @@ dsh-update-helper doctor
 
 | Tool Name | Safety Gate & Behavior |
 | --- | --- |
-| `update_helper_snapshot` | Creates a manual `<100 KB` zero-secret control-plane snapshot. Strictly requires explicit host approval (`context.approved === true` or host approval hook). |
+| `update_helper_snapshot` | Creates a manual zero-secret control-plane snapshot (up to `512 KB` per standard file, `4 MiB` for `pnpm-lock.yaml`, `8 MiB` total). Strictly requires explicit host approval (`context.approved === true` or host approval hook). |
 | `update_helper_apply_plan` | Executes a previously generated Dry-Run `UpgradePlan`. **Refuses execution if `planId` is missing/invalid or explicit user approval is absent.** |
 | `update_helper_rollback` | Computes and displays a structured version + plugin diff against a target snapshot before requesting explicit user approval. **Hard-blocks `restoreHostBinary: true` on Electron Desktop.** |
-| `update_helper_update_plugins` | Safely updates specific plugins (`plugins: string[]`) or batch-updates all compatible unpinned plugins (`all: true`) independently without touching DSH host binaries. Fail-closed: returns a structured confirmation preview (`fromVersion → toVersion`, skipped items, snapshot protection notice) until explicitly approved via host context (`context.approved === true`) or host approval hook, verifies current-DSH compatibility online, and auto-rolls back on failure. |
+| `update_helper_update_plugins` | Safely updates specific plugins (`plugins: string[]`) or batch-updates all compatible unpinned plugins (`all: true`) independently with per-plugin fault isolation and without touching DSH host binaries. Fail-closed: returns a structured confirmation preview (`fromVersion → toVersion`, skipped items, snapshot protection notice) until explicitly approved via host context (`context.approved === true`) or host approval hook, verifies current-DSH compatibility online, and auto-rolls back any failed plugin without aborting healthy ones. |
 
 ---
 
@@ -201,8 +201,9 @@ Each script automatically locates a system `Node >= 20` runtime first, and if no
 
 ## Safety & Anti-Crash Guarantees
 
-- **Zero-Secret `<100 KB` Allowlist Snapshots**: `SnapshotStore` copies *only* 6 allowlisted control-plane files (`global-cordis.patch.yml`, `profile-package.json`, `profile-pnpm-lock.yaml`, `profile-cordis.patch.yml`, `profile-compatibility.json`, `profile-quarantine.json`), enforces per-file/total caps and `0o700` / `0o600` permissions, computes SHA-256 checksums verified in-memory before rollback, retains the latest 10 snapshots, and **never** reads or copies `.env`, credentials, chat sessions, or user workspace files.
-- **Signed Electron Binary Immutability**: Desktop upgrades never invoke package managers against Electron binaries, and `rollback({ restoreHostBinary: true })` hard-rejects with `DESKTOP_HOST_BINARY_FORBIDDEN`.
+- **Zero-Secret Allowlist Snapshots (`512 KB` / `4 MiB` Lockfile / `8 MiB` Total Cap)**: `SnapshotStore` copies *only* 6 allowlisted control-plane files (`global-cordis.patch.yml`, `profile-package.json`, `profile-pnpm-lock.yaml`, `profile-cordis.patch.yml`, `profile-compatibility.json`, `profile-quarantine.json`), enforces hard caps of `512 KB` per standard control-plane file, up to `4 MiB` for `pnpm-lock.yaml`, and `8 MiB` total per snapshot with `0o700` / `0o600` permissions, computes SHA-256 checksums verified in-memory before rollback, retains the latest 10 snapshots, and **never** reads or copies `.env`, credentials, chat sessions, or user workspace files.
+- **Signed Electron Binary Immutability & In-Panel Official Updater Bridge**: Desktop upgrades never invoke package managers against Electron binaries; instead, the panel bridges to Electron Desktop's `window.dshDesktop.updates` API for one-click official updater launch and real-time progress, while `rollback({ restoreHostBinary: true })` hard-rejects with `DESKTOP_HOST_BINARY_FORBIDDEN`.
+- **Zero-Token npm OIDC Trusted Publishing & Sigstore Provenance**: Official npm releases are built and published from GitHub Actions on Node 24 LTS via least-privilege split-job workflows using npm OIDC Trusted Publishing (zero long-lived `NPM_TOKEN` secrets) with cryptographically verifiable Sigstore provenance attestations (`npm audit signatures`).
 - **Zero `shell: true` & Strict Input Validation**: Every subprocess (`node`, `npm`, `pnpm`) runs via `execFile`/`spawn` with explicit argument arrays and zero Windows `.cmd`/`.bat` shims. All package names, SemVer versions, GitHub specs, profile/snapshot/plan identifiers, and containment paths are strictly validated against injection and path traversal.
 - **Same-Origin & Anti-CSRF Host HTTP API**: All 12 routes under `/dsh-update-helper/api/*` (including `POST /dsh-update-helper/api/plugins/update` with `409 INCOMPATIBLE_PLUGIN_UPDATE` protection) declare `auth: 'required'`, enforce `Origin` / `Referer` / `Sec-Fetch-Site` same-origin validation, reject prototype pollution and oversized payloads, and sanitize host filesystem paths out of error responses.
 - **Preserves `!!js` Anti-Double-Mount Guards & User Config**: Quarantine and safe-mode patches edit `cordis.patch.yml` via AST-preserving YAML serialization so existing comments and `!!js` guards (with `!e.disabled` ordered last to prevent Cordis getter recursion) remain intact, while user plugin settings in `cordis.yml` are never touched.
@@ -221,7 +222,7 @@ npm ci
 npm run lint          # Biome lint (0 warnings)
 npm run format:check  # Biome format verification
 npm run typecheck     # Node + Client + Test TypeScript checks
-npm test              # Unit + 4 cross-module E2E integration suites
+npm test              # Unit + 5 cross-module E2E & runtime-compatibility integration suites
 npm run build         # Compile host/CLI + wrap classic-script lib/client.js
 npm run check:dist    # Manifest, classic-script, cordis.patch.yml & UI token gates
 ```

@@ -309,6 +309,56 @@ export function validateCordisInjectContracts(hostModule, clientModule) {
   return injectErrors;
 }
 
+/**
+ * Validates normalized `package.json` metadata (`repository.url` and `bin['dsh-update-helper']`)
+ * so `npm pkg fix` warnings never regress on publish.
+ */
+export function validatePackageMetadata(pkg) {
+  const metadataErrors = [];
+  const repoUrl = pkg?.repository?.url;
+  if (typeof repoUrl !== 'string' || !repoUrl.startsWith('git+https://')) {
+    metadataErrors.push(
+      `package.json repository.url must start with 'git+https://' (npm pkg fix normalization), got: ${JSON.stringify(repoUrl)}`,
+    );
+  }
+  const binTarget = pkg?.bin?.['dsh-update-helper'];
+  if (typeof binTarget !== 'string' || binTarget.length === 0 || binTarget.startsWith('./')) {
+    metadataErrors.push(
+      `package.json bin['dsh-update-helper'] must be a normalized path without './' prefix (npm pkg fix normalization), got: ${JSON.stringify(binTarget)}`,
+    );
+  }
+  return metadataErrors;
+}
+
+/**
+ * Validates that `CLI_VERSION` in `src/cli/formatters.ts` (and built `lib/cli/formatters.js`
+ * when provided) matches `package.json`'s `version` exactly.
+ */
+export function validateCliVersionSync(pkgVersion, formatterSource, builtCliVersion) {
+  const versionErrors = [];
+  if (typeof pkgVersion !== 'string' || pkgVersion.length === 0) {
+    versionErrors.push('package.json version must be a non-empty string');
+    return versionErrors;
+  }
+
+  const match = /\bexport\s+const\s+CLI_VERSION\s*=\s*['"]([^'"]+)['"]/.exec(formatterSource);
+  if (!match) {
+    versionErrors.push('Unable to locate exported CLI_VERSION constant in src/cli/formatters.ts');
+  } else if (match[1] !== pkgVersion) {
+    versionErrors.push(
+      `src/cli/formatters.ts CLI_VERSION (${match[1]}) does not match package.json version (${pkgVersion})`,
+    );
+  }
+
+  if (builtCliVersion !== undefined && builtCliVersion !== pkgVersion) {
+    versionErrors.push(
+      `lib/cli/formatters.js CLI_VERSION (${String(builtCliVersion)}) does not match package.json version (${pkgVersion})`,
+    );
+  }
+
+  return versionErrors;
+}
+
 async function runAllChecks() {
   const errors = [];
   const fail = (message) => {
@@ -345,6 +395,45 @@ async function runAllChecks() {
       if (!fs.existsSync(absTarget)) {
         fail(`package.json ${field} target does not exist on disk: ${relTarget}`);
       }
+    }
+
+    for (const metadataError of validatePackageMetadata(pkg)) {
+      fail(metadataError);
+    }
+  }
+
+  async function checkCliVersionSync() {
+    const pkgPath = path.join(rootDir, 'package.json');
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+    const formattersSrcPath = path.join(rootDir, 'src', 'cli', 'formatters.ts');
+    if (!fs.existsSync(formattersSrcPath)) {
+      fail('Missing CLI formatters source: src/cli/formatters.ts');
+      return;
+    }
+    const formatterSource = fs.readFileSync(formattersSrcPath, 'utf8');
+
+    const builtFormattersPath = path.join(rootDir, 'lib', 'cli', 'formatters.js');
+    let builtCliVersion;
+    if (!fs.existsSync(builtFormattersPath)) {
+      fail('Missing built CLI formatters module: lib/cli/formatters.js');
+    } else {
+      try {
+        const formattersMod = await import(
+          `${pathToFileURL(builtFormattersPath).href}?dist-check=${Date.now()}`
+        );
+        builtCliVersion = formattersMod.CLI_VERSION;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        fail(`Failed to import built lib/cli/formatters.js for CLI_VERSION check: ${message}`);
+      }
+    }
+
+    for (const versionError of validateCliVersionSync(
+      pkg.version,
+      formatterSource,
+      builtCliVersion,
+    )) {
+      fail(versionError);
     }
   }
 
@@ -510,6 +599,7 @@ async function runAllChecks() {
   }
 
   checkPackageTargets();
+  await checkCliVersionSync();
   checkClientBundle();
   checkCliShebang();
   checkNoNativeBinaries();

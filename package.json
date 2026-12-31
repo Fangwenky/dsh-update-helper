@@ -6,7 +6,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Fangwenky/dsh-update-helper.git"
+    "url": "git+https://github.com/Fangwenky/dsh-update-helper.git"
   },
   "homepage": "https://github.com/Fangwenky/dsh-update-helper#readme",
   "bugs": {
@@ -24,7 +24,7 @@
   "main": "./lib/host/index.js",
   "types": "./lib/host/index.d.ts",
   "bin": {
-    "dsh-update-helper": "./lib/cli/bin.js"
+    "dsh-update-helper": "lib/cli/bin.js"
   },
   "exports": {
     ".": {
@@ -65,7 +65,7 @@
     "format:check": "biome format .",
     "format": "biome format --write .",
     "test": "vitest run",
-    "build": "tsc -p tsconfig.json && node scripts/wrap-client.mjs && node scripts/postbuild-cli.mjs",
+    "build": "node -e \"const fs = require('node:fs'); fs.rmSync('lib', { recursive: true, force: true });\" && tsc -p tsconfig.json && node scripts/wrap-client.mjs && node scripts/postbuild-cli.mjs",
     "check:dist": "node scripts/check-distribution.mjs"
   },
   "dependencies": {

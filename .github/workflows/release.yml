@@ -7,24 +7,36 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Optional release tag to verify and publish (e.g. v0.1.0). Leave empty to use the current ref.'
+        description: 'Optional release tag to verify and publish (e.g. v0.2.5). Leave empty to use the current ref.'
         required: false
         default: ''
         type: string
+      dry_run:
+        description: 'Run full verification and npm publish --dry-run without publishing to npm.'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
-  id-token: write
 
 concurrency:
   group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.ref }}
   cancel-in-progress: false
 
 jobs:
-  release:
-    name: Verify & Publish npm Package
+  verify:
+    name: Verify Release Artifacts
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      commit_sha: ${{ steps.commit.outputs.sha }}
+      pkg_name: ${{ steps.pkg.outputs.name }}
+      pkg_version: ${{ steps.pkg.outputs.version }}
+      dist_tag: ${{ steps.pkg.outputs.dist_tag }}
+      effective_tag: ${{ steps.pkg.outputs.effective_tag }}
 
     steps:
       - name: Validate release ref input
@@ -56,12 +68,47 @@ jobs:
         with:
           ref: ${{ steps.validate_ref.outputs.checkout_ref }}
 
-      - name: Setup Node.js 22
+      - name: Record verified commit SHA
+        id: commit
+        run: |
+          set -euo pipefail
+          COMMIT_SHA="$(git rev-parse HEAD)"
+          if [[ ! "${COMMIT_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Unexpected commit SHA: '${COMMIT_SHA}'" >&2
+            exit 1
+          fi
+          echo "sha=${COMMIT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Verified commit SHA: ${COMMIT_SHA}"
+
+      - name: Setup Node.js 24
         uses: actions/setup-node@v4
         with:
-          node-version: 22
-          registry-url: 'https://registry.npmjs.org'
+          node-version: 24
           cache: 'npm'
+
+      - name: Verify bundled npm version (>= 11.5.1)
+        run: |
+          set -euo pipefail
+          NPM_VERSION="$(npm --version)"
+          echo "Bundled npm version: ${NPM_VERSION}"
+          node -e '
+            const raw = (process.argv[1] || "").trim();
+            const match = /^(\d+)\.(\d+)\.(\d+)/.exec(raw);
+            if (!match) {
+              console.error(`Unable to parse npm version: "${raw}"`);
+              process.exit(1);
+            }
+            const [major, minor, patch] = match.slice(1, 4).map(Number);
+            const meetsMin =
+              major > 11 ||
+              (major === 11 && minor > 5) ||
+              (major === 11 && minor === 5 && patch >= 1);
+            if (!meetsMin) {
+              console.error(`npm >= 11.5.1 is required for OIDC trusted publishing, got ${raw}.`);
+              process.exit(1);
+            }
+            console.log(`Verified npm ${raw} satisfies >= 11.5.1 for OIDC trusted publishing.`);
+          ' "$NPM_VERSION"
 
       - name: Verify package version & release tag
         id: pkg
@@ -211,11 +258,78 @@ jobs:
             console.log(`Smoke doctor --json passed (healthy=${parsed.healthy}, profile=${parsed.profile ?? "unknown"})`);
           ' "$DOCTOR_JSON"
 
+  publish:
+    name: Publish npm Package
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout verified commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.commit_sha }}
+
+      - name: Verify checked-out commit SHA
+        env:
+          EXPECTED_SHA: ${{ needs.verify.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
+            echo "Checked-out SHA '${ACTUAL_SHA}' does not match verified SHA '${EXPECTED_SHA}'." >&2
+            exit 1
+          fi
+          echo "Confirmed exact verified commit SHA: ${ACTUAL_SHA}"
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: 'https://registry.npmjs.org'
+          cache: 'npm'
+
+      - name: Verify bundled npm version (>= 11.5.1)
+        run: |
+          set -euo pipefail
+          NPM_VERSION="$(npm --version)"
+          echo "Bundled npm version: ${NPM_VERSION}"
+          node -e '
+            const raw = (process.argv[1] || "").trim();
+            const match = /^(\d+)\.(\d+)\.(\d+)/.exec(raw);
+            if (!match) {
+              console.error(`Unable to parse npm version: "${raw}"`);
+              process.exit(1);
+            }
+            const [major, minor, patch] = match.slice(1, 4).map(Number);
+            const meetsMin =
+              major > 11 ||
+              (major === 11 && minor > 5) ||
+              (major === 11 && minor === 5 && patch >= 1);
+            if (!meetsMin) {
+              console.error(`npm >= 11.5.1 is required for OIDC trusted publishing, got ${raw}.`);
+              process.exit(1);
+            }
+            console.log(`Verified npm ${raw} satisfies >= 11.5.1 for OIDC trusted publishing.`);
+          ' "$NPM_VERSION"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build distribution
+        run: npm run build
+
+      - name: Check distribution gates
+        run: npm run check:dist
+
       - name: Check npm registry publication status
         id: registry_check
         env:
-          PKG_NAME: ${{ steps.pkg.outputs.name }}
-          PKG_VERSION: ${{ steps.pkg.outputs.version }}
+          PKG_NAME: ${{ needs.verify.outputs.pkg_name }}
+          PKG_VERSION: ${{ needs.verify.outputs.pkg_version }}
         run: |
           set -euo pipefail
           ALREADY_PUBLISHED="$(node -e '
@@ -260,15 +374,31 @@ jobs:
           fi
 
       - name: Publish to npm
-        if: steps.registry_check.outputs.already_published != 'true'
+        if: steps.registry_check.outputs.already_published != 'true' || (github.event_name == 'workflow_dispatch' && inputs.dry_run)
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          DIST_TAG: ${{ steps.pkg.outputs.dist_tag }}
+          DIST_TAG: ${{ needs.verify.outputs.dist_tag }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'true' || 'false' }}
+          ALREADY_PUBLISHED: ${{ steps.registry_check.outputs.already_published }}
         run: |
           set -euo pipefail
           PUBLISH_ARGS=(--provenance --access public --registry https://registry.npmjs.org)
+          DRY_RUN_ARGS=(--dry-run --access public --registry https://registry.npmjs.org)
           if [ -n "${DIST_TAG:-}" ]; then
             PUBLISH_ARGS+=(--tag "${DIST_TAG}")
+            DRY_RUN_ARGS+=(--tag "${DIST_TAG}")
+          fi
+
+          if [ "${DRY_RUN:-false}" = "true" ]; then
+            echo "::notice::workflow_dispatch dry_run enabled; running npm publish --dry-run without publishing to npm."
+            unset NPM_CONFIG_USERCONFIG NODE_AUTH_TOKEN
+            npm publish "${DRY_RUN_ARGS[@]}"
+            exit 0
+          fi
+
+          if [ "${ALREADY_PUBLISHED:-false}" = "true" ]; then
+            echo "::notice::Package version is already published on npm; skipping live publish."
+            exit 0
           fi
 
           if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
@@ -277,7 +407,6 @@ jobs:
           elif [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
             echo "No NPM_TOKEN secret set; attempting npm OIDC trusted publishing."
             unset NPM_CONFIG_USERCONFIG NODE_AUTH_TOKEN
-            npm install -g npm@latest
             npm --version
             npm publish "${PUBLISH_ARGS[@]}"
           else
