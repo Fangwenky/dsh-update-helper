@@ -7,6 +7,11 @@ import type {
   QuarantineRecord,
 } from '../../core/types.js';
 import { toSafeHttpsUrl } from '../api.js';
+import {
+  localizePluginReason,
+  resolveQuarantineUpgradeVersion,
+  selectPrimaryReason,
+} from '../localize.js';
 
 export type DashboardFilter = 'all' | 'updatable' | 'incompatible' | 'disabled';
 
@@ -20,8 +25,13 @@ export interface DashboardViewProps {
   readonly updatingPackages?: ReadonlySet<string>;
   readonly busyQuarantinePackages?: ReadonlySet<string>;
   readonly errorMessage?: string | null;
+  readonly errorKind?: 'load' | 'action';
+  readonly failedUpdatePlugins?: readonly PluginCompatibilityAssessment[];
+  readonly onDismissError?: () => void;
+  readonly onRetryFailedPlugins?: () => void;
   readonly onRefresh: () => void;
   readonly onOpenPreflight: () => void;
+  readonly onCheckUpdates?: () => void;
   readonly onOpenSnapshots: () => void;
   readonly onOpenProgress?: () => void;
   readonly onTogglePlugin: (
@@ -281,8 +291,13 @@ export function DashboardView({
   updatingPackages,
   busyQuarantinePackages,
   errorMessage,
+  errorKind,
+  failedUpdatePlugins,
+  onDismissError,
+  onRetryFailedPlugins,
   onRefresh,
   onOpenPreflight,
+  onCheckUpdates,
   onOpenSnapshots,
   onOpenProgress,
   onTogglePlugin,
@@ -295,6 +310,23 @@ export function DashboardView({
   const [filter, setFilter] = React.useState<DashboardFilter>('all');
   const [searchQuery, setSearchQuery] = React.useState('');
   const [confirmForceEnablePkg, setConfirmForceEnablePkg] = React.useState<string | null>(null);
+  const tabButtonRefs = React.useRef<Record<string, HTMLButtonElement | null>>({});
+
+  React.useEffect(() => {
+    if (confirmForceEnablePkg === null) {
+      return;
+    }
+    const handleKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setConfirmForceEnablePkg(null);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [confirmForceEnablePkg]);
 
   const quarantineByPkg = React.useMemo(() => {
     const map = new Map<string, QuarantineRecord>();
@@ -432,14 +464,40 @@ export function DashboardView({
             <div className="du-banner-body">
               <span>{errorMessage}</span>
             </div>
-            <button
-              type="button"
-              className="du-btn du-btn--sm"
-              onClick={onRefresh}
-              disabled={isRefreshing}
-            >
-              {isRefreshing ? '刷新中…' : '重试'}
-            </button>
+            <div className="du-status-acts">
+              {errorKind === 'action' &&
+                failedUpdatePlugins &&
+                failedUpdatePlugins.length > 0 &&
+                onRetryFailedPlugins && (
+                  <button
+                    type="button"
+                    className="du-btn du-btn--sm"
+                    onClick={onRetryFailedPlugins}
+                    disabled={isAnyWriteBusy}
+                  >
+                    {isUpdatingPlugins ? '重试中…' : `重试失败插件 (${failedUpdatePlugins.length})`}
+                  </button>
+                )}
+              {(errorKind === 'load' || (errorKind === undefined && !onDismissError)) && (
+                <button
+                  type="button"
+                  className="du-btn du-btn--sm"
+                  onClick={onRefresh}
+                  disabled={isRefreshing}
+                >
+                  {isRefreshing ? '刷新中…' : '重试'}
+                </button>
+              )}
+              {onDismissError && (
+                <button
+                  type="button"
+                  className="du-btn du-btn--sm du-btn--ghost"
+                  onClick={onDismissError}
+                >
+                  关闭
+                </button>
+              )}
+            </div>
           </div>
         )}
 
@@ -552,24 +610,62 @@ export function DashboardView({
             <button
               type="button"
               className={hasUpgrade ? 'du-btn du-btn--primary' : 'du-btn du-btn--soft'}
-              onClick={onOpenPreflight}
-              disabled={isRunningPreflight}
+              onClick={hasUpgrade ? onOpenPreflight : (onCheckUpdates ?? onOpenPreflight)}
+              disabled={isRunningPreflight || (!hasUpgrade && isRefreshing)}
             >
-              {isRunningPreflight ? '体检中…' : hasUpgrade ? '更新前体检' : '检查更新'}
+              {isRunningPreflight
+                ? '体检中…'
+                : !hasUpgrade && isRefreshing
+                  ? '检查中…'
+                  : hasUpgrade
+                    ? '更新前体检'
+                    : '检查更新'}
             </button>
           </div>
         </section>
 
         <div className="du-toolbar">
-          <div className="du-seg-tabs" role="tablist" aria-label="插件筛选">
+          <div
+            className="du-seg-tabs"
+            role="tablist"
+            aria-label="插件筛选"
+            onKeyDown={(event) => {
+              const currentIndex = filterTabs.findIndex((t) => t.id === filter);
+              if (currentIndex < 0) {
+                return;
+              }
+              let nextIndex = -1;
+              if (event.key === 'ArrowRight') {
+                nextIndex = (currentIndex + 1) % filterTabs.length;
+              } else if (event.key === 'ArrowLeft') {
+                nextIndex = (currentIndex - 1 + filterTabs.length) % filterTabs.length;
+              } else if (event.key === 'Home') {
+                nextIndex = 0;
+              } else if (event.key === 'End') {
+                nextIndex = filterTabs.length - 1;
+              }
+              if (nextIndex >= 0) {
+                const nextTab = filterTabs[nextIndex];
+                if (nextTab) {
+                  event.preventDefault();
+                  setFilter(nextTab.id);
+                  tabButtonRefs.current[nextTab.id]?.focus();
+                }
+              }
+            }}
+          >
             {filterTabs.map((tab) => {
               const active = filter === tab.id;
               return (
                 <button
                   key={tab.id}
+                  ref={(el) => {
+                    tabButtonRefs.current[tab.id] = el;
+                  }}
                   type="button"
                   role="tab"
                   aria-selected={active}
+                  tabIndex={active ? 0 : -1}
                   className={active ? 'du-seg-tab du-seg-tab--on' : 'du-seg-tab'}
                   onClick={() => setFilter(tab.id)}
                 >
@@ -606,30 +702,38 @@ export function DashboardView({
 
         {filteredPlugins.length === 0 ? (
           <div className="du-empty">
-            <span>没有匹配当前筛选条件的插件。</span>
-            {(filter !== 'all' || searchQuery.trim().length > 0) && (
-              <button
-                type="button"
-                className="du-btn du-btn--sm"
-                onClick={() => {
-                  setFilter('all');
-                  setSearchQuery('');
-                }}
-              >
-                重置筛选
-              </button>
+            {status.plugins.length === 0 ? (
+              <span>当前 profile 尚未安装扩展插件，可直接检查 DSH 本体更新。</span>
+            ) : (
+              <>
+                <span>没有匹配当前筛选条件的插件。</span>
+                {(filter !== 'all' || searchQuery.trim().length > 0) && (
+                  <button
+                    type="button"
+                    className="du-btn du-btn--sm"
+                    onClick={() => {
+                      setFilter('all');
+                      setSearchQuery('');
+                    }}
+                  >
+                    重置筛选
+                  </button>
+                )}
+              </>
             )}
           </div>
         ) : (
           <ul className="du-plist" aria-label="插件健康清单">
-            {filteredPlugins.map((plugin, idx) => {
+            {filteredPlugins.map((plugin) => {
               const isBusy = busyPackages?.has(plugin.packageName) ?? false;
               const isUpdatingThis = updatingPackages?.has(plugin.packageName) ?? false;
               const isQuarantineBusy = busyQuarantinePackages?.has(plugin.packageName) ?? false;
               const isReadonly = plugin.source === 'home-readonly';
               const quarantineRecord = quarantineByPkg.get(plugin.packageName);
-              const availableQuarantineUpgrade =
-                quarantineRecord?.availableUpgradeVersion ?? plugin.coUpgradeCandidate?.version;
+              const availableQuarantineUpgrade = resolveQuarantineUpgradeVersion(
+                plugin,
+                quarantineRecord,
+              );
               const standaloneTargetVersion = hasCompatibleStandaloneUpdate(plugin)
                 ? plugin.availableUpdate?.latestCompatibleVersion
                 : undefined;
@@ -640,8 +744,9 @@ export function DashboardView({
                 plugin.availableUpdate.latestVersion
                   ? plugin.availableUpdate.latestVersion
                   : undefined;
-              const displayNextVersion =
-                standaloneTargetVersion ?? plugin.coUpgradeCandidate?.version;
+              const displayNextVersion = plugin.quarantined
+                ? availableQuarantineUpgrade
+                : (standaloneTargetVersion ?? plugin.coUpgradeCandidate?.version);
               const safeCommunityUrl = toSafeHttpsUrl(plugin.communityMeta?.dshPluginAppUrl);
               const isIncompatibleRow = !plugin.quarantined && plugin.risk === 'blocking';
               const isDimRow = plugin.quarantined || !plugin.enabled;
@@ -655,14 +760,10 @@ export function DashboardView({
                 .filter(Boolean)
                 .join(' ');
 
-              const primaryReason =
-                plugin.reasons[0] ??
-                (plugin.declaredDshRange
-                  ? `声明兼容范围 ${plugin.declaredDshRange}`
-                  : '未声明 engines.dsh 兼容区间');
+              const primaryReason = selectPrimaryReason(plugin);
 
               return (
-                <li key={`${plugin.id}-${idx}`} className={cardClasses}>
+                <li key={`${plugin.source}:${plugin.packageName}`} className={cardClasses}>
                   <div className="du-pcard-main">
                     <div className="du-pbody">
                       <div className="du-phead">
@@ -691,7 +792,11 @@ export function DashboardView({
                         {incompatibleLatestVersion && (
                           <span
                             className="du-chip du-chip--warn"
-                            title={plugin.availableUpdate?.incompatibilityReason}
+                            title={
+                              plugin.availableUpdate?.incompatibilityReason
+                                ? localizePluginReason(plugin.availableUpdate.incompatibilityReason)
+                                : undefined
+                            }
                           >
                             <span className="du-chip-dot" aria-hidden="true" />
                             新版 {formatVersion(incompatibleLatestVersion)} 需更高 DSH

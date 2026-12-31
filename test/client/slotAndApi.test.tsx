@@ -554,4 +554,48 @@ describe('createApiClient & URL sanitizer', () => {
     expect(toSafeHttpsUrl('https://user:pass@example.com')).toBeNull();
     expect(toSafeHttpsUrl('')).toBeNull();
   });
+
+  it('[P0-6 & P1-1] calls POST /pending-plan/cancel and localizes backend HTTP error codes in formatErrorMessage', async () => {
+    const calls: Array<{ url: string; init: RequestInit | undefined }> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      calls.push({ url, init });
+      return mockJsonResponse({
+        ok: true,
+        data: {
+          cancelled: true,
+          profile: 'desktop',
+          planId: 'plan-1',
+          snapshotRolledBack: true,
+          restoredPlugins: ['dsh-legacy'],
+        },
+      });
+    }) as unknown as typeof fetch;
+
+    const api = createApiClient({ fetchImpl: fetchMock });
+    const res = await api.cancelPendingDesktopHandoff?.({ profile: 'desktop' });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.url).toBe(API_ROUTES.PENDING_PLAN_CANCEL);
+    expect(calls[0]?.init?.method).toBe('POST');
+    expect(res?.cancelled).toBe(true);
+    expect(res?.restoredPlugins).toEqual(['dsh-legacy']);
+
+    const { formatErrorMessage } = await import('../../src/client/api.js');
+    expect(
+      formatErrorMessage(new UpdateHelperApiError('LOCK_CONFLICT', 'Lock held', 409), '操作失败'),
+    ).toContain('当前有其他升级或插件操作正在执行');
+    expect(
+      formatErrorMessage(
+        new UpdateHelperApiError('INCOMPATIBLE_PLUGIN_UPDATE', 'No compatible release', 409),
+        '恢复失败',
+      ),
+    ).toContain('所选插件更新与当前 DSH 版本不兼容');
+    expect(
+      formatErrorMessage(
+        new UpdateHelperApiError('COMPATIBILITY_CHECK_UNAVAILABLE', 'Preflight missing', 503),
+        '恢复失败',
+      ),
+    ).toContain('当前无法在线校验插件兼容性');
+  });
 });

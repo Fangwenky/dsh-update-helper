@@ -721,4 +721,187 @@ describe('DashboardView', () => {
     }) as HTMLButtonElement;
     expect(refreshingRetryBtn.disabled).toBe(true);
   });
+
+  it('[v0.2.5] selects blocking static hit over positive SemVer reason, shows quarantine upgrade from availableUpdate, supports dismissible action error + keyboard a11y + true empty state', async () => {
+    const user = userEvent.setup();
+    const onDismissError = vi.fn();
+    const onRetryFailedPlugins = vi.fn();
+    const onCheckUpdates = vi.fn();
+
+    const status = createMockStatus({
+      target: {
+        currentVersion: '0.4.0-rc.2',
+        targetVersion: '0.4.0-rc.2',
+        channel: 'latest',
+        isUpToDate: true,
+        isDowngrade: false,
+        breakingChangesCount: 0,
+        offlineDegraded: false,
+        lastCheckedAt: '2026-12-31T00:00:00.000Z',
+      },
+      plugins: [
+        {
+          id: 'dsh-context',
+          packageName: 'dsh-context',
+          displayName: 'dsh-context',
+          source: 'npm',
+          currentVersion: '0.47.0',
+          enabled: true,
+          pinned: false,
+          quarantined: false,
+          fiberState: 'active',
+          risk: 'blocking',
+          reasons: [
+            'All 3 @deepseek-ai/dsh* peerDependencies satisfy target DSH 0.4.0-rc.2.',
+            'Static scan detected breaking API call',
+          ],
+          evidenceBadges: ['静态扫描'],
+          declaredDshRange: '>=0.3.0 <0.5.0',
+          staticHits: [
+            {
+              ruleId: 'cordis-ctx-on-boolean-third-arg',
+              severity: 'high',
+              introducedInDsh: '0.4.0',
+              symbolOrPattern: 'ctx.on(..., true)',
+              file: 'lib/index.js',
+              line: 12,
+              snippet: "ctx.on('ready', fn, true)",
+            },
+          ],
+          warnings: {
+            hasNativeAddon: false,
+            hasDoubleMount: false,
+            shadowsCorePackages: [],
+            overridesPresetOrProjection: false,
+          },
+          recommendedAction: 'quarantine',
+        },
+        {
+          id: 'q-upgrade',
+          packageName: 'dsh-quarantined-with-update',
+          displayName: 'Quarantined With Update',
+          source: 'github',
+          currentVersion: '1.0.0',
+          enabled: false,
+          pinned: false,
+          quarantined: true,
+          fiberState: 'disabled',
+          risk: 'blocking',
+          reasons: ['已隔离'],
+          evidenceBadges: [],
+          declaredDshRange: '<0.4.0',
+          availableUpdate: {
+            latestCompatibleVersion: '1.3.0',
+            latestVersion: '1.3.0',
+            source: 'github',
+            compatibleWithCurrentDsh: true,
+          },
+          staticHits: [],
+          warnings: {
+            hasNativeAddon: false,
+            hasDoubleMount: false,
+            shadowsCorePackages: [],
+            overridesPresetOrProjection: false,
+          },
+          recommendedAction: 'quarantine',
+        },
+      ],
+      quarantined: [
+        {
+          id: 'q-upgrade',
+          packageName: 'dsh-quarantined-with-update',
+          displayName: 'Quarantined With Update',
+          previousVersion: '1.0.0',
+          previousEnabled: true,
+          quarantinedAt: '2026-12-31T00:00:00.000Z',
+          reason: 'incompatible',
+          targetDshVersion: '0.4.0-rc.2',
+        },
+      ],
+    });
+
+    const { rerender } = render(
+      <div className="du-root">
+        <DashboardView
+          status={status}
+          errorMessage="以下 1 个插件更新失败：dsh-context"
+          errorKind="action"
+          failedUpdatePlugins={status.plugins.slice(0, 1)}
+          onDismissError={onDismissError}
+          onRetryFailedPlugins={onRetryFailedPlugins}
+          onCheckUpdates={onCheckUpdates}
+          onRefresh={vi.fn()}
+          onOpenPreflight={vi.fn()}
+          onOpenSnapshots={vi.fn()}
+          onTogglePlugin={vi.fn()}
+          onTogglePin={vi.fn()}
+          onUpdatePlugin={vi.fn()}
+          onCheckQuarantinedPlugin={vi.fn()}
+        />
+      </div>,
+    );
+
+    // [P0-1]: Blocking plugin shows localized static hit reason, NOT positive peerDependencies text!
+    expect(screen.queryByText(/All 3 @deepseek-ai\/dsh\* peerDependencies/)).toBeNull();
+    expect(screen.getByText(/ctx\.on/)).toBeTruthy();
+
+    // [P0-4]: Quarantined plugin with availableUpdate.latestCompatibleVersion shows "升级并恢复" and v1.3.0
+    expect(screen.getByRole('button', { name: '升级并恢复' })).toBeTruthy();
+    expect(screen.getByText('v1.3.0')).toBeTruthy();
+
+    // [P1-2]: Up-to-date "检查更新" calls onCheckUpdates
+    await user.click(screen.getByRole('button', { name: '检查更新' }));
+    expect(onCheckUpdates).toHaveBeenCalledTimes(1);
+
+    // [P1-12]: Action error banner renders "重试失败插件 (1)" and "关闭"
+    const alertEl = screen.getByRole('alert');
+    await user.click(within(alertEl).getByRole('button', { name: '重试失败插件 (1)' }));
+    expect(onRetryFailedPlugins).toHaveBeenCalledTimes(1);
+    await user.click(within(alertEl).getByRole('button', { name: '关闭' }));
+    expect(onDismissError).toHaveBeenCalledTimes(1);
+
+    // [P2-3]: ArrowRight navigates tablist focus and selection
+    const allTab = screen.getByRole('tab', { name: /全部/ });
+    allTab.focus();
+    await user.keyboard('{ArrowRight}');
+    expect(screen.getByRole('tab', { name: /有更新/ }).getAttribute('aria-selected')).toBe('true');
+
+    // [P2-3]: Escape closes confirmForceEnablePkg alertdialog
+    await user.click(screen.getByRole('tab', { name: /全部/ }));
+    await user.click(
+      screen.getByRole('switch', { name: '切换 dsh-quarantined-with-update 启用状态' }),
+    );
+    expect(screen.getByRole('alertdialog', { name: '确认强制启用已隔离插件' })).toBeTruthy();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('alertdialog', { name: '确认强制启用已隔离插件' })).toBeNull();
+
+    // [P2-3]: True empty state when status.plugins is empty
+    rerender(
+      <div className="du-root">
+        <DashboardView
+          status={createMockStatus({ plugins: [] })}
+          onRefresh={vi.fn()}
+          onOpenPreflight={vi.fn()}
+          onOpenSnapshots={vi.fn()}
+          onTogglePlugin={vi.fn()}
+          onTogglePin={vi.fn()}
+          onUpdatePlugin={vi.fn()}
+          onCheckQuarantinedPlugin={vi.fn()}
+        />
+      </div>,
+    );
+    expect(
+      screen.getByText('当前 profile 尚未安装扩展插件，可直接检查 DSH 本体更新。'),
+    ).toBeTruthy();
+
+    // [P2-3]: Narrow modal style guards in DU_STYLES
+    const { DU_STYLES } = await import('../../src/client/styles.js');
+    expect(DU_STYLES).toMatch(
+      /\.du-root\s+\.du-ver-pill\s*\{[^}]*12px\/1\.4[^}]*overflow-wrap:\s*anywhere;/,
+    );
+    expect(DU_STYLES).toMatch(
+      /\.du-root\s+\.du-pver\s*\{[^}]*12px\/1\.4[^}]*overflow-wrap:\s*anywhere;/,
+    );
+    expect(DU_STYLES).toMatch(/\.du-root\s+\.du-drawer\s*\{[^}]*max-width:\s*100%;/);
+  });
 });

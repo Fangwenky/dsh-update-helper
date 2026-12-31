@@ -645,4 +645,44 @@ describe('PreflightView', () => {
     expect(payload.actions[0]?.targetVersion).toBe('github:Anionex/dsh-vision-toolkit#v0.1.56');
     expect(payload.actions[0]?.reason?.length).toBeLessThanOrEqual(500);
   });
+
+  it('[v0.2.5] localizes English host gates / breaking rules and disables submit when currentVersion === targetDshVersion', () => {
+    const sameVersionReport = createMockReport({
+      env: {
+        ...createMockReport().env,
+        dshVersion: '0.4.0',
+      },
+      targetDshVersion: '0.4.0',
+      breakingChangesSummary: [
+        'Cordis v4 ctx.on() boolean 3rd arg removed (cordis-ctx-on-boolean-third-arg)',
+      ],
+      hostGates: [
+        {
+          code: 'ACTIVE_LONG_CONNECTIONS',
+          severity: 'warning',
+          title: 'Active long-lived sessions detected',
+          detail: 'Close active terminal sessions before upgrading.',
+          remediation: 'Stop running sessions first.',
+          evidencePaths: ['/tmp/sessions'],
+        },
+      ],
+    });
+
+    render(
+      <div className="du-root">
+        <PreflightView report={sameVersionReport} onBack={vi.fn()} onSubmitUpgrade={vi.fn()} />
+      </div>,
+    );
+
+    // [P1-1]: English host gate & breaking change summary are rendered in Chinese
+    expect(screen.queryByText('Active long-lived sessions detected')).toBeNull();
+    expect(screen.getAllByText(/长连接|活跃会话/).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText(/ctx\.on/).length).toBeGreaterThanOrEqual(1);
+
+    // [P1-2]: Same-version guard disables bottom primary CTA
+    const sameVerBtn = screen.getByRole('button', {
+      name: '当前已是目标版本，无需升级',
+    }) as HTMLButtonElement;
+    expect(sameVerBtn.disabled).toBe(true);
+  });
 });

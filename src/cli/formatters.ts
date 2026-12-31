@@ -8,7 +8,7 @@ import type {
   UpgradePlan,
 } from '../core/types.js';
 
-export const CLI_VERSION = '0.2.4' as const;
+export const CLI_VERSION = '0.2.5' as const;
 
 const ESC = '\u001b';
 const BEL = '\u0007';
