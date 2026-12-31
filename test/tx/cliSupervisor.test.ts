@@ -554,4 +554,66 @@ describe('tx/cliSupervisor', () => {
     expect(tamperedRes.error).toContain('does not match installed dependency repository');
     expect(runner).not.toHaveBeenCalled();
   });
+
+  it('[P0-5] recognizes installed GitHub specs with #semver: or +build refs during co-upgrade without false non-github rejection', async () => {
+    const control = resolveProfileControlFiles(tmpDir, 'web');
+    await fs.promises.mkdir(control.profileDir, { recursive: true });
+    await fs.promises.writeFile(
+      control.packageJson,
+      JSON.stringify({
+        name: 'dsh-web-profile',
+        dependencies: {
+          'gh-semver-plugin': 'github:Alice/Semver-Repo#semver:^1.0.0',
+          'gh-build-plugin': 'https://github.com/Bob/Build-Repo.git#v1.0.0+build.7',
+        },
+      }),
+      'utf8',
+    );
+
+    const env = makeCliEnv(tmpDir);
+    const plan = await createUpgradePlan(
+      tmpDir,
+      {
+        reportId: 'rep-gh-legacy-refs',
+        profile: 'web',
+        targetDshVersion: '0.4.0-rc.2',
+        actions: [
+          {
+            id: 'gh-semver-plugin',
+            packageName: 'gh-semver-plugin',
+            action: 'co-upgrade',
+            currentVersion: '1.0.0',
+            targetVersion: 'github:Alice/Semver-Repo#v2.0.0',
+            source: 'github',
+          },
+          {
+            id: 'gh-build-plugin',
+            packageName: 'gh-build-plugin',
+            action: 'co-upgrade',
+            currentVersion: '1.0.0',
+            targetVersion: 'github:Bob/Build-Repo#v2.1.0',
+            source: 'github',
+          },
+        ],
+      },
+      env,
+    );
+    expect(plan.actions.map((a) => a.targetVersion)).toEqual([
+      'github:Alice/Semver-Repo#v2.0.0',
+      'github:Bob/Build-Repo#v2.1.0',
+    ]);
+
+    const runner: CommandRunner = vi.fn(async () => ({ stdout: 'ok', stderr: '', exitCode: 0 }));
+    const res = await runTransactionalPluginCoUpgrades({
+      dshHomeDir: tmpDir,
+      profile: 'web',
+      distribution: 'pnpm-global',
+      platform: 'linux',
+      commandRunner: runner,
+      actions: plan.actions,
+    });
+    expect(res.success).toBe(true);
+    expect(res.updatedPlugins).toEqual(['gh-semver-plugin', 'gh-build-plugin']);
+    expect(runner).toHaveBeenCalledTimes(2);
+  });
 });

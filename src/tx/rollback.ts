@@ -6,11 +6,13 @@ import {
   type DoctorReport,
   type DshDistributionKind,
   type DshPluginInventoryLike,
+  type QuarantineRecord,
   type RollbackInput,
   type RollbackResult,
   type SafeExecFileOptions,
   type SafeExecFileResult,
   type SnapshotManifest,
+  type UpgradeExecutionPhase,
   assertPathWithinRoot,
   atomicWriteFile,
   resolveProfileControlFiles,
@@ -39,6 +41,7 @@ import {
 } from './snapshotStore.js';
 import {
   MAX_CORDIS_YAML_BYTES,
+  applyQuarantineOverridesFile,
   findFatalRecoveryBakFiles,
   listCordisPatchEntries,
   mergeFatalRecoveryBackupYaml,
@@ -48,6 +51,8 @@ import {
 
 export type TransactionServiceErrorCode =
   | 'PLAN_NOT_FOUND'
+  | 'PENDING_PLAN_NOT_FOUND'
+  | 'PENDING_PLAN_NOT_CANCELLABLE'
   | 'INVALID_PLAN_ACTION'
   | 'PLUGIN_QUARANTINED'
   | 'USER_APPROVAL_REQUIRED'
@@ -271,6 +276,13 @@ export interface ExecuteRollbackOptions extends LockfileDeps {
   readonly canSelfUpgradeHostBinary?: boolean;
   /** Skip creating the automatic `pre-rollback` safety snapshot (default false). */
   readonly skipPreRollbackSnapshot?: boolean;
+  /**
+   * When true, keep existing `quarantine/<profile>.json` records and re-apply their
+   * `cordis.patch.yml` quarantine overrides after rolling back snapshot files.
+   * Used by Electron Desktop first-boot resume failure rollback so incompatible plugins
+   * stay safely isolated on the already-upgraded Desktop host.
+   */
+  readonly preserveQuarantine?: boolean;
   readonly commandRunner?: CommandRunner;
   readonly nodeExecPath?: string;
   readonly platform?: NodeJS.Platform;
@@ -432,10 +444,22 @@ async function performRollbackUnlocked(options: ExecuteRollbackOptions): Promise
   const helperPaths = resolveUpdateHelperPaths(options.dshHomeDir);
   const controlFiles = resolveProfileControlFiles(options.dshHomeDir, safeProfile);
   const restoredRelativeSet = new Set<string>();
+  const preserveQuarantine = options.preserveQuarantine === true;
+  let preservedQuarantineRecords: readonly QuarantineRecord[] = [];
+  if (preserveQuarantine) {
+    try {
+      preservedQuarantineRecords = await listQuarantined(options.dshHomeDir, safeProfile);
+    } catch {
+      preservedQuarantineRecords = [];
+    }
+  }
 
   // 4. Atomically restore allowlisted control-plane files straight from memory-verified buffers.
   for (const entry of manifest.files) {
     const rel = entry.relativePath as SnapshotAllowlistRelativePath;
+    if (preserveQuarantine && rel === 'profile-quarantine.json') {
+      continue;
+    }
     const verifiedBuf = integrity.verifiedContents.get(rel);
     if (!verifiedBuf) {
       return {
@@ -456,8 +480,9 @@ async function performRollbackUnlocked(options: ExecuteRollbackOptions): Promise
     restoredRelativeSet.add(rel);
   }
 
-  // If quarantine file did NOT exist at snapshot time, clear any quarantine records added afterward.
-  if (!restoredRelativeSet.has('profile-quarantine.json')) {
+  // If quarantine file did NOT exist at snapshot time, clear any quarantine records added afterward
+  // unless `preserveQuarantine` was explicitly requested (e.g., Desktop resume failure rollback).
+  if (!preserveQuarantine && !restoredRelativeSet.has('profile-quarantine.json')) {
     const quarantinePath = resolveQuarantineFile(options.dshHomeDir, safeProfile);
     if (fs.existsSync(quarantinePath)) {
       const emptyDoc = {
@@ -535,8 +560,28 @@ async function performRollbackUnlocked(options: ExecuteRollbackOptions): Promise
     }
   }
 
+  // [P0-3]: Re-apply preserved quarantine overrides after cordis.patch.yml rollback so
+  // incompatible plugins remain isolated on an already-upgraded Desktop host.
+  const preservedQuarantineSet = new Set<string>();
+  if (preserveQuarantine && preservedQuarantineRecords.length > 0) {
+    await applyQuarantineOverridesFile(
+      options.dshHomeDir,
+      controlFiles.cordisPatch,
+      preservedQuarantineRecords.map((record) => ({
+        packageName: record.packageName,
+        id: record.id,
+      })),
+    );
+    for (const record of preservedQuarantineRecords) {
+      preservedQuarantineSet.add(record.packageName);
+    }
+    warnings.push(
+      `Preserved quarantine for ${preservedQuarantineRecords.length} incompatible plugin(s): ${preservedQuarantineRecords.map((r) => r.packageName).join(', ')}.`,
+    );
+  }
+
   for (const pluginName of manifest.enabledPlugins) {
-    if (!restoredPlugins.includes(pluginName)) {
+    if (!preservedQuarantineSet.has(pluginName) && !restoredPlugins.includes(pluginName)) {
       restoredPlugins.push(pluginName);
     }
   }
@@ -650,6 +695,73 @@ async function performRollbackUnlocked(options: ExecuteRollbackOptions): Promise
       warnings,
       error: hostDowngradeError,
     };
+  }
+
+  // 8. [P0-6]: Clean up stale same-profile Desktop handoff pending plan and converge active
+  // execution-state.json on standalone rollbacks so Dashboard banners and future startups stay clean.
+  const nowIso = (options.now ?? (() => new Date()))().toISOString();
+  try {
+    const pendingPlanPath = assertPathWithinRoot(helperPaths.rootDir, helperPaths.pendingPlanFile);
+    const pendingRaw = await safeReadRegularFileUtf8(pendingPlanPath, {
+      maxBytes: 256 * 1024,
+      allowMissing: true,
+    });
+    if (pendingRaw !== null) {
+      const parsedPending = JSON.parse(pendingRaw) as { readonly profile?: unknown } | null;
+      if (
+        parsedPending &&
+        typeof parsedPending === 'object' &&
+        parsedPending.profile === safeProfile
+      ) {
+        await fs.promises.unlink(pendingPlanPath).catch(() => undefined);
+      }
+    }
+  } catch {
+    // Ignore malformed or missing pending-plan.json during rollback cleanup.
+  }
+
+  if (!options.lockHeld) {
+    const activePhases = new Set<UpgradeExecutionPhase>([
+      'awaiting-desktop-restart',
+      'prepared',
+      'running',
+    ]);
+    try {
+      const execStatePath = assertPathWithinRoot(
+        helperPaths.rootDir,
+        helperPaths.executionStateFile,
+      );
+      const execRaw = await safeReadRegularFileUtf8(execStatePath, {
+        maxBytes: 256 * 1024,
+        allowMissing: true,
+      });
+      if (execRaw !== null) {
+        const parsedExec = JSON.parse(execRaw) as Record<string, unknown> | null;
+        if (
+          parsedExec &&
+          typeof parsedExec === 'object' &&
+          !Array.isArray(parsedExec) &&
+          parsedExec.profile === safeProfile &&
+          typeof parsedExec.phase === 'string' &&
+          activePhases.has(parsedExec.phase as UpgradeExecutionPhase)
+        ) {
+          const converged = {
+            ...parsedExec,
+            phase: 'rolled-back',
+            progressPercent: 100,
+            updatedAt: nowIso,
+            finishedAt: nowIso,
+            currentLogLine: `Rolled back control plane to snapshot ${targetSnapshotId}; cleared active upgrade state.`,
+          };
+          await atomicWriteFile(execStatePath, `${JSON.stringify(converged, null, 2)}\n`, {
+            dirMode: 0o700,
+            fileMode: 0o600,
+          });
+        }
+      }
+    } catch {
+      // Ignore malformed or missing execution-state.json during rollback cleanup.
+    }
   }
 
   return {

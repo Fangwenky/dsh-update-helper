@@ -6,6 +6,7 @@ import {
   SecurityValidationError,
   assertPathWithinRoot,
   atomicWriteFile,
+  extractValidatedGitHubOwnerRepo,
   normalizePathForComparison,
   safeExecFile,
   sanitizeHttpsUrl,
@@ -606,5 +607,33 @@ describe('sha256Hex', () => {
     const expected = '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824';
     expect(sha256Hex('hello')).toBe(expected);
     expect(sha256Hex(new TextEncoder().encode('hello'))).toBe(expected);
+  });
+});
+
+describe('extractValidatedGitHubOwnerRepo [P0-5]', () => {
+  it('extracts validated owner/repo from legacy #semver: and +build GitHub specs', () => {
+    expect(extractValidatedGitHubOwnerRepo('github:Owner/My-Plugin#semver:^1.0.0')).toBe(
+      'Owner/My-Plugin',
+    );
+    expect(extractValidatedGitHubOwnerRepo('github:Owner/My-Plugin#v1.2.3+build.4')).toBe(
+      'Owner/My-Plugin',
+    );
+    expect(
+      extractValidatedGitHubOwnerRepo('git+https://github.com/Owner/My-Plugin.git#semver:^1.0.0'),
+    ).toBe('Owner/My-Plugin');
+    expect(
+      extractValidatedGitHubOwnerRepo('git@github.com:Owner/My-Plugin.git#v1.0.0+meta.1'),
+    ).toBe('Owner/My-Plugin');
+    expect(
+      extractValidatedGitHubOwnerRepo('https://github.com/Owner/My-Plugin#semver:>=1.0.0'),
+    ).toBe('Owner/My-Plugin');
+  });
+
+  it('rejects non-GitHub, traversal, and malformed specs', () => {
+    expect(extractValidatedGitHubOwnerRepo('^1.2.3')).toBeNull();
+    expect(extractValidatedGitHubOwnerRepo('https://evil.example/owner/repo')).toBeNull();
+    expect(extractValidatedGitHubOwnerRepo('github:../evil/repo#v1.0.0')).toBeNull();
+    expect(extractValidatedGitHubOwnerRepo('github:-bad/repo')).toBeNull();
+    expect(extractValidatedGitHubOwnerRepo('file:../local-plugin')).toBeNull();
   });
 });

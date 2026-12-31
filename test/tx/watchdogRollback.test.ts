@@ -389,4 +389,178 @@ describe('tx/watchdog, tx/rollback, safe-mode, doctor & TransactionService', () 
     const doctor = await service.runDoctor({ profile: 'web' });
     expect(doctor.healthy).toBe(true);
   });
+
+  it('[P0-6] standalone executeRollback cleans up same-profile pending-plan.json and converges active execution-state.json', async () => {
+    const control = resolveProfileControlFiles(tmpDir, 'desktop');
+    await fs.promises.mkdir(control.profileDir, { recursive: true });
+    await fs.promises.writeFile(
+      control.packageJson,
+      JSON.stringify({ name: 'desktop-profile', dependencies: { 'demo-plugin': '1.0.0' } }),
+      'utf8',
+    );
+    await fs.promises.writeFile(
+      control.cordisPatch,
+      '- insert:\n    - id: demo-plugin\n      name: demo-plugin\n',
+      'utf8',
+    );
+
+    const snap = await createSnapshot({
+      dshHomeDir: tmpDir,
+      profile: 'desktop',
+      trigger: 'manual',
+      dshVersion: '0.3.2',
+      distribution: 'electron-desktop',
+    });
+
+    const helperPaths = resolveUpdateHelperPaths(tmpDir);
+    await fs.promises.writeFile(
+      helperPaths.pendingPlanFile,
+      JSON.stringify({
+        planId: 'plan-stale-1',
+        snapshotId: snap.snapshotId,
+        createdAt: '2026-04-01T00:00:00.000Z',
+        updatedAt: '2026-04-01T00:00:00.000Z',
+        profile: 'desktop',
+        fromDshVersion: '0.3.2',
+        targetDshVersion: '0.4.0-rc.2',
+        coUpgradePlugins: [],
+        quarantinedPlugins: [],
+        status: 'awaiting-desktop-restart',
+      }),
+      'utf8',
+    );
+    await fs.promises.writeFile(
+      helperPaths.executionStateFile,
+      JSON.stringify({
+        executionId: 'exec-stale-1',
+        planId: 'plan-stale-1',
+        track: 'electron-desktop',
+        profile: 'desktop',
+        fromDshVersion: '0.3.2',
+        targetDshVersion: '0.4.0-rc.2',
+        phase: 'awaiting-desktop-restart',
+        progressPercent: 55,
+        snapshotId: snap.snapshotId,
+        steps: [],
+        startedAt: '2026-04-01T00:00:00.000Z',
+        updatedAt: '2026-04-01T00:00:00.000Z',
+      }),
+      'utf8',
+    );
+
+    const rb = await executeRollback({
+      dshHomeDir: tmpDir,
+      profile: 'desktop',
+      snapshotId: snap.snapshotId,
+      restoreDependencies: false,
+      skipPreRollbackSnapshot: true,
+    });
+    expect(rb.success).toBe(true);
+    expect(fs.existsSync(helperPaths.pendingPlanFile)).toBe(false);
+
+    const execState = JSON.parse(
+      await fs.promises.readFile(helperPaths.executionStateFile, 'utf8'),
+    );
+    expect(execState.phase).toBe('rolled-back');
+    expect(execState.finishedAt).toBeTruthy();
+  });
+
+  it('[P0-4] TransactionService.restoreQuarantined upgrades GitHub and npm quarantined plugins with pre-upgrade snapshot', async () => {
+    const control = resolveProfileControlFiles(tmpDir, 'desktop');
+    await fs.promises.mkdir(control.profileDir, { recursive: true });
+    await fs.promises.writeFile(
+      control.packageJson,
+      JSON.stringify({
+        name: 'desktop-profile',
+        dependencies: {
+          'gh-quar-plugin': 'github:Alice/Gh-Quar#v1.0.0',
+          'npm-quar-plugin': '^1.0.0',
+        },
+      }),
+      'utf8',
+    );
+    await fs.promises.writeFile(control.pnpmLock, 'lockfileVersion: 9.0\n', 'utf8');
+    await fs.promises.writeFile(
+      control.cordisPatch,
+      '- insert:\n    - id: gh-quar-plugin\n      name: gh-quar-plugin\n    - id: npm-quar-plugin\n      name: npm-quar-plugin\n',
+      'utf8',
+    );
+
+    await quarantinePlugins(tmpDir, 'desktop', [
+      {
+        id: 'gh-quar-plugin',
+        packageName: 'gh-quar-plugin',
+        previousVersion: '1.0.0',
+        previousEnabled: true,
+        reason: 'Incompatible',
+        targetDshVersion: '0.4.0-rc.2',
+      },
+      {
+        id: 'npm-quar-plugin',
+        packageName: 'npm-quar-plugin',
+        previousVersion: '1.0.0',
+        previousEnabled: true,
+        reason: 'Incompatible',
+        targetDshVersion: '0.4.0-rc.2',
+      },
+    ]);
+
+    const installedSpecs: string[] = [];
+    const runner: CommandRunner = vi.fn(async (_bin, args) => {
+      const spec = args[args.length - 1];
+      if (spec) installedSpecs.push(spec);
+      return { stdout: 'ok', stderr: '', exitCode: 0 };
+    });
+
+    const service = createTransactionService({
+      dshHomeDir: tmpDir,
+      platform: 'linux',
+      commandRunner: runner,
+      getEnvironment: async (): Promise<HostEnvironmentInfo> => ({
+        platform: 'linux',
+        arch: 'x64',
+        distribution: 'electron-desktop',
+        dshVersion: '0.4.0-rc.2',
+        dshChannel: 'next',
+        installDir: '/opt/dsh',
+        dshHomeDir: tmpDir,
+        activeProfile: 'desktop',
+        profileDir: resolveProfileDir(tmpDir, 'desktop'),
+        availableProfiles: ['desktop'],
+        nodeRuntime: {
+          executablePath: process.execPath,
+          version: process.versions.node,
+          source: 'desktop-bundled',
+        },
+        canSelfUpgradeHostBinary: false,
+        detectedAt: '2026-04-01T00:00:00.000Z',
+      }),
+    });
+
+    expect(await service.listSnapshots({ profile: 'desktop' })).toHaveLength(0);
+
+    const res = await service.restoreQuarantined({
+      profile: 'desktop',
+      packageNames: ['gh-quar-plugin', 'npm-quar-plugin'],
+      upgradeBeforeRestore: true,
+      upgradeTargets: {
+        'gh-quar-plugin': {
+          source: 'github',
+          targetVersion: '2.0.0',
+          githubSpec: 'github:Alice/Gh-Quar#v2.0.0',
+        },
+        'npm-quar-plugin': {
+          source: 'npm',
+          targetVersion: '2.1.0',
+        },
+      },
+    });
+
+    expect(res.failed).toEqual([]);
+    expect(res.restored).toEqual(['gh-quar-plugin', 'npm-quar-plugin']);
+    expect(installedSpecs).toEqual(['github:Alice/Gh-Quar#v2.0.0', 'npm-quar-plugin@2.1.0']);
+    // Automatic pre-upgrade safety snapshot was created once before upgrading
+    expect(await service.listSnapshots({ profile: 'desktop' })).toHaveLength(1);
+    expect(await service.listQuarantined({ profile: 'desktop' })).toEqual([]);
+  });
 });

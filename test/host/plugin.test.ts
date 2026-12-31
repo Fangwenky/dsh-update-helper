@@ -111,7 +111,7 @@ describe('Cordis Host plugin (soft dependencies, cross-version compat & teardown
     const handle = apply(ctx, { services: { preflight: undefined, tx: undefined } });
     expect(handle.degraded).toBe(true);
     expect(logger.warn).toHaveBeenCalledOnce();
-    expect(routes).toHaveLength(12);
+    expect(routes).toHaveLength(13);
     expect(tools).toHaveLength(7);
 
     // Every ctx.on call MUST use EventOptions object form (never boolean 3rd arg!)
@@ -152,7 +152,7 @@ describe('Cordis Host plugin (soft dependencies, cross-version compat & teardown
 
     // Mounts routes and tools when services are exposed only via remote.webserver / remote.tools
     const handle = apply(ctxDot, { services: { preflight: undefined, tx: undefined } });
-    expect(mockWeb.registerRoute).toHaveBeenCalledTimes(12);
+    expect(mockWeb.registerRoute).toHaveBeenCalledTimes(13);
     expect(mockTools.registerTool).toHaveBeenCalledTimes(7);
     handle.dispose();
   });
@@ -219,7 +219,7 @@ describe('Cordis Host plugin (soft dependencies, cross-version compat & teardown
       // Advancing timers must NOT trigger resume because timer was cancelled on dispose
       await vi.advanceTimersByTimeAsync(10_000);
       expect(tx.checkPendingDesktopPlan).not.toHaveBeenCalled();
-      expect(disposedRoutes).toHaveLength(12);
+      expect(disposedRoutes).toHaveLength(13);
       expect(disposedTools).toHaveLength(7);
     } finally {
       vi.useRealTimers();
@@ -289,7 +289,7 @@ describe('Cordis Host plugin (soft dependencies, cross-version compat & teardown
     for (const fn of scopedDisposers) {
       fn();
     }
-    expect(disposedRoutes).toHaveLength(12);
+    expect(disposedRoutes).toHaveLength(13);
     handle.dispose();
   });
 
@@ -376,7 +376,7 @@ describe('Cordis Host plugin (soft dependencies, cross-version compat & teardown
     expect(rootEffectCleanups).toHaveLength(1);
 
     rootEffectCleanups[0]?.();
-    expect(disposedRoutes).toHaveLength(12);
+    expect(disposedRoutes).toHaveLength(13);
     expect(disposedTools).toHaveLength(7);
   });
 });

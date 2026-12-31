@@ -38,6 +38,7 @@ export const API_ROUTES = {
   PLAN: `${API_BASE_PATH}/plan`,
   APPLY: `${API_BASE_PATH}/apply`,
   EXECUTION_STATE: `${API_BASE_PATH}/execution-state`,
+  PENDING_PLAN_CANCEL: `${API_BASE_PATH}/pending-plan/cancel`,
 } as const;
 
 export const MODEL_TOOL_NAMES = {
@@ -128,11 +129,33 @@ export interface RollbackInput {
   readonly approvedByUser?: boolean;
 }
 
+export interface QuarantineRestoreUpgradeTarget {
+  readonly targetVersion?: string;
+  readonly source?: 'npm' | 'github';
+  readonly githubSpec?: string;
+}
+
 export interface RestoreQuarantinedInput {
   readonly profile?: string;
   readonly packageNames?: readonly string[];
   readonly all?: boolean;
   readonly upgradeBeforeRestore?: boolean;
+  readonly upgradeTargets?: Readonly<Record<string, QuarantineRestoreUpgradeTarget>>;
+}
+
+export interface CancelPendingDesktopHandoffInput {
+  readonly profile?: string;
+  readonly approvedByUser?: boolean;
+}
+
+export interface CancelPendingDesktopHandoffResult {
+  readonly cancelled: boolean;
+  readonly planId: string;
+  readonly profile: string;
+  readonly snapshotId: string;
+  readonly restoredFromSnapshot: boolean;
+  readonly restoredPlugins: readonly string[];
+  readonly warnings: readonly string[];
 }
 
 export interface RestoreQuarantinedResult {
@@ -201,6 +224,9 @@ export interface TransactionService {
   runDoctor(options?: { readonly profile?: string; readonly fix?: boolean }): Promise<DoctorReport>;
   checkPendingDesktopPlan(): Promise<PendingDesktopPlan | null>;
   resumePendingDesktopPlan(): Promise<UpgradeExecutionState | null>;
+  cancelPendingDesktopHandoff?(
+    input?: CancelPendingDesktopHandoffInput,
+  ): Promise<CancelPendingDesktopHandoffResult>;
 }
 
 // ---------------------------------------------------------------------------
@@ -277,6 +303,10 @@ export interface CreatePlanRequestDto {
 export interface ApplyPlanRequestDto {
   readonly planId: string;
   readonly autoRollback?: boolean;
+}
+
+export interface CancelPendingPlanRequestDto {
+  readonly profile?: string;
 }
 
 // ---------------------------------------------------------------------------

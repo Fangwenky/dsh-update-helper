@@ -23,11 +23,13 @@ export const MAX_PLUGIN_SCAN_BYTES = 4 * 1024 * 1024; // 4 MiB total per plugin
 export const MAX_PLUGIN_SCAN_FILES = 500;
 export const MAX_WALK_ENTRIES = 5000;
 export const MAX_SCAN_DEPTH = 12;
-export const MAX_SCAN_LINE_LENGTH = 4096; // 4 KiB per-line ReDoS guard
+export const MAX_SCAN_LINE_LENGTH = 4096; // 4 KiB per-window ReDoS guard
+export const MAX_SCAN_LINE_OVERLAP = 256; // 256-char overlap across long-line windows
 export const MAX_SNIPPET_LENGTH = 160;
 const SNIPPET_CONTEXT_RADIUS = 200;
 const MAX_HITS_PER_PLUGIN = 50;
 const MAX_SHALLOW_CORE_ENTRIES = 100;
+const MAX_CALL_SCAN_WINDOW = 4096;
 
 const SKIPPED_DIR_NAMES = new Set([
   'node_modules',
@@ -38,7 +40,18 @@ const SKIPPED_DIR_NAMES = new Set([
   '.cache',
   '.turbo',
   '.next',
+  'test',
+  'tests',
+  '__tests__',
 ]);
+
+const SKIPPED_SOURCE_FILE_RE = /(?:^|\/)(?:[^/]+\.d\.[cm]?ts|[^/]+\.(?:test|spec)\.[cm]?[jt]sx?)$/i;
+
+const NATIVE_ADDON_PACKAGE_RE =
+  /^(?:node-gyp|prebuild-install|node-pre-gyp|@mapbox\/node-pre-gyp|node-gyp-build|cmake-js|napi-rs|@napi-rs\/.+)$/i;
+
+const NATIVE_ADDON_SCRIPT_RE =
+  /(?:\.node\b|binding\.gyp|\bnode-gyp\b|\bprebuild-install\b|\bnode-pre-gyp\b)/;
 
 export const CORE_SHADOW_PACKAGE_RE =
   /^@deepseek-ai\/(?:dsh|dsh-storage-domain|dsh-agent|dsh-core|cordis|dsh-host-.+|dsh-client-.+)$/;
@@ -141,6 +154,18 @@ export function loadBreakingRuleset(rulesPath: string = BUILTIN_RULES_PATH): Bre
       throw new Error(`Invalid affectedRange for rule ${rule.id}: ${rule.affectedRange}`);
     }
     sanitizeHttpsUrl(rule.upgradeGuideUrl);
+    if (
+      rule.titleZh !== undefined &&
+      (typeof rule.titleZh !== 'string' || rule.titleZh.trim().length === 0)
+    ) {
+      throw new Error(`Invalid titleZh for breaking rule ${rule.id}.`);
+    }
+    if (
+      rule.remediationZh !== undefined &&
+      (typeof rule.remediationZh !== 'string' || rule.remediationZh.trim().length === 0)
+    ) {
+      throw new Error(`Invalid remediationZh for breaking rule ${rule.id}.`);
+    }
     if (!Array.isArray(rule.fileGlobs) || rule.fileGlobs.length === 0) {
       throw new Error(`Breaking rule ${rule.id} must declare at least one fileGlob.`);
     }
@@ -469,18 +494,354 @@ function scanPackageManifestRule(
 }
 
 /**
- * Line-by-line bounded regex scanner that caps each scanned line at `MAX_SCAN_LINE_LENGTH` (4 KiB)
- * to eliminate quadratic ReDoS on minified bundles and extracts a bounded ±200 char context window
- * around each match before redaction.
+ * Strips JS/TS `//` single-line and `/* ... *\/` block comments in O(N) while strictly preserving
+ * string/template literals, character offsets, and `\n` line counts.
+ */
+export function stripJsCommentsPreservingLines(source: string): string {
+  const len = source.length;
+  const out: string[] = [];
+  let i = 0;
+  let state: 'normal' | 'single' | 'double' | 'template' | 'lineComment' | 'blockComment' =
+    'normal';
+
+  while (i < len) {
+    const ch = source[i] ?? '';
+    const next = i + 1 < len ? (source[i + 1] ?? '') : '';
+
+    if (state === 'normal') {
+      if (ch === "'") {
+        state = 'single';
+        out.push(ch);
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        state = 'double';
+        out.push(ch);
+        i += 1;
+        continue;
+      }
+      if (ch === '`') {
+        state = 'template';
+        out.push(ch);
+        i += 1;
+        continue;
+      }
+      if (ch === '/' && next === '/' && (i === 0 || source[i - 1] !== '\\')) {
+        state = 'lineComment';
+        out.push(' ', ' ');
+        i += 2;
+        continue;
+      }
+      if (ch === '/' && next === '*' && (i === 0 || source[i - 1] !== '\\')) {
+        state = 'blockComment';
+        out.push(' ', ' ');
+        i += 2;
+        continue;
+      }
+      out.push(ch);
+      i += 1;
+      continue;
+    }
+
+    if (state === 'single' || state === 'double' || state === 'template') {
+      out.push(ch);
+      if (ch === '\\' && i + 1 < len) {
+        out.push(next);
+        i += 2;
+        continue;
+      }
+      if (
+        (state === 'single' && ch === "'") ||
+        (state === 'double' && ch === '"') ||
+        (state === 'template' && ch === '`')
+      ) {
+        state = 'normal';
+      }
+      i += 1;
+      continue;
+    }
+
+    if (state === 'lineComment') {
+      if (ch === '\n' || ch === '\r') {
+        out.push(ch);
+        if (ch === '\n') {
+          state = 'normal';
+        }
+      } else {
+        out.push(' ');
+      }
+      i += 1;
+      continue;
+    }
+
+    // blockComment
+    if (ch === '*' && next === '/') {
+      out.push(' ', ' ');
+      state = 'normal';
+      i += 2;
+      continue;
+    }
+    out.push(ch === '\n' || ch === '\r' ? ch : ' ');
+    i += 1;
+  }
+
+  return out.join('');
+}
+
+function scanCtxOnBooleanThirdArg(
+  strippedContent: string,
+  rawContent: string,
+  relFile: string,
+  rule: BreakingRule,
+): StaticScanHit[] {
+  const hits: StaticScanHit[] = [];
+  const upgradeGuideUrl = sanitizeHttpsUrl(rule.upgradeGuideUrl);
+  const symbolOrPattern = rule.patterns[0]?.symbolOrPattern ?? 'ctx.on(event, fn, true)';
+  const callHeadRe = /\bctx\.(?:on|once)\s*\(/g;
+  const maxTotalOps = Math.max(strippedContent.length * 2, 65_536);
+
+  let totalOps = 0;
+  let currentLine = 1;
+  let lineCursor = 0;
+  let match: RegExpExecArray | null = callHeadRe.exec(strippedContent);
+
+  while (match !== null && hits.length < 20 && totalOps < maxTotalOps) {
+    const matchStart = match.index;
+    while (lineCursor < matchStart) {
+      if (strippedContent.charCodeAt(lineCursor) === 10) {
+        currentLine += 1;
+      }
+      lineCursor += 1;
+    }
+
+    const argsStart = matchStart + match[0].length;
+    const scanLimit = Math.min(strippedContent.length, argsStart + MAX_CALL_SCAN_WINDOW);
+    const topLevelArgs: string[] = [];
+    let currentArgStart = argsStart;
+    let parenDepth = 0;
+    let bracketDepth = 0;
+    let braceDepth = 0;
+    let quote: "'" | '"' | '`' | null = null;
+    let closeParenIdx = -1;
+
+    for (let pos = argsStart; pos < scanLimit && totalOps < maxTotalOps; pos += 1) {
+      totalOps += 1;
+      const ch = strippedContent[pos] ?? '';
+      if (quote !== null) {
+        if (ch === '\\') {
+          pos += 1;
+          continue;
+        }
+        if (ch === quote) {
+          quote = null;
+        }
+        continue;
+      }
+
+      if (ch === "'" || ch === '"' || ch === '`') {
+        quote = ch;
+        continue;
+      }
+      if (ch === '(') {
+        parenDepth += 1;
+        continue;
+      }
+      if (ch === '[') {
+        bracketDepth += 1;
+        continue;
+      }
+      if (ch === '{') {
+        braceDepth += 1;
+        continue;
+      }
+      if (ch === ']') {
+        if (bracketDepth > 0) bracketDepth -= 1;
+        continue;
+      }
+      if (ch === '}') {
+        if (braceDepth > 0) braceDepth -= 1;
+        continue;
+      }
+      if (ch === ')') {
+        if (parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+          topLevelArgs.push(strippedContent.slice(currentArgStart, pos));
+          closeParenIdx = pos;
+          break;
+        }
+        if (parenDepth > 0) parenDepth -= 1;
+        continue;
+      }
+      if (ch === ',' && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+        topLevelArgs.push(strippedContent.slice(currentArgStart, pos));
+        currentArgStart = pos + 1;
+      }
+    }
+
+    if (closeParenIdx !== -1 && topLevelArgs.length >= 3) {
+      const thirdArg = (topLevelArgs[2] ?? '').trim();
+      if (thirdArg === 'true' || thirdArg === 'false') {
+        const winStart = Math.max(0, matchStart - SNIPPET_CONTEXT_RADIUS);
+        const winEnd = Math.min(rawContent.length, closeParenIdx + 1 + SNIPPET_CONTEXT_RADIUS);
+        hits.push({
+          ruleId: rule.id,
+          severity: rule.severity,
+          introducedInDsh: rule.introducedInDsh,
+          symbolOrPattern,
+          file: relFile,
+          line: currentLine,
+          snippet: sanitizeScanSnippet(rawContent.slice(winStart, winEnd)),
+          upgradeGuideUrl,
+        });
+      }
+    }
+
+    match = callHeadRe.exec(strippedContent);
+  }
+
+  return hits;
+}
+
+function findTopLevelKeyLine(
+  rawJson: string,
+  keyName: string,
+): { readonly line: number; readonly lineText: string } {
+  const lines = rawJson.split(/\r?\n/);
+  const keyRe = new RegExp(`"${keyName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"\\s*:`);
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const text = lines[idx] ?? '';
+    if (keyRe.test(text)) {
+      return { line: idx + 1, lineText: text };
+    }
+  }
+  return { line: 1, lineText: `"${keyName}": ...` };
+}
+
+function scanPackageJsonForNativeAddon(
+  rawJson: string,
+  parsedPkg: Record<string, unknown>,
+  relFile: string,
+  rule: BreakingRule,
+): StaticScanHit[] {
+  const hits: StaticScanHit[] = [];
+  const upgradeGuideUrl = sanitizeHttpsUrl(rule.upgradeGuideUrl);
+
+  if (parsedPkg.gypfile === true) {
+    const loc = findTopLevelKeyLine(rawJson, 'gypfile');
+    hits.push({
+      ruleId: rule.id,
+      severity: rule.severity,
+      introducedInDsh: rule.introducedInDsh,
+      symbolOrPattern: 'package.json:gypfile',
+      file: relFile,
+      line: loc.line,
+      snippet: sanitizeScanSnippet(loc.lineText),
+      upgradeGuideUrl,
+    });
+  }
+
+  if (
+    parsedPkg.binary !== null &&
+    typeof parsedPkg.binary === 'object' &&
+    !Array.isArray(parsedPkg.binary)
+  ) {
+    const loc = findTopLevelKeyLine(rawJson, 'binary');
+    hits.push({
+      ruleId: rule.id,
+      severity: rule.severity,
+      introducedInDsh: rule.introducedInDsh,
+      symbolOrPattern: 'package.json:binary',
+      file: relFile,
+      line: loc.line,
+      snippet: sanitizeScanSnippet(loc.lineText),
+      upgradeGuideUrl,
+    });
+  }
+
+  if (
+    parsedPkg.scripts !== null &&
+    typeof parsedPkg.scripts === 'object' &&
+    !Array.isArray(parsedPkg.scripts)
+  ) {
+    for (const [scriptName, scriptCmd] of Object.entries(
+      parsedPkg.scripts as Record<string, unknown>,
+    )) {
+      if (typeof scriptCmd === 'string' && NATIVE_ADDON_SCRIPT_RE.test(scriptCmd)) {
+        const loc = findLineInManifestSection(rawJson, 'scripts', scriptName);
+        hits.push({
+          ruleId: rule.id,
+          severity: rule.severity,
+          introducedInDsh: rule.introducedInDsh,
+          symbolOrPattern: `scripts.${scriptName}`,
+          file: relFile,
+          line: loc.line,
+          snippet: sanitizeScanSnippet(loc.lineText),
+          upgradeGuideUrl,
+        });
+      }
+    }
+  }
+
+  for (const section of ['dependencies', 'optionalDependencies'] as const) {
+    const entries = extractManifestSectionPackages(parsedPkg, section);
+    for (const entry of entries) {
+      if (NATIVE_ADDON_PACKAGE_RE.test(entry.name) || NATIVE_ADDON_SCRIPT_RE.test(entry.spec)) {
+        const loc = findLineInManifestSection(rawJson, entry.section, entry.name);
+        hits.push({
+          ruleId: rule.id,
+          severity: rule.severity,
+          introducedInDsh: rule.introducedInDsh,
+          symbolOrPattern: `${entry.section}.${entry.name}`,
+          file: relFile,
+          line: loc.line,
+          snippet: sanitizeScanSnippet(loc.lineText),
+          upgradeGuideUrl,
+        });
+      }
+    }
+  }
+
+  return hits;
+}
+
+function lineMatchesSlidingWindow(line: string, regex: RegExp): boolean {
+  if (line.length <= MAX_SCAN_LINE_LENGTH) {
+    return regex.test(line);
+  }
+  const budget = Math.min(line.length, MAX_SCAN_FILE_BYTES);
+  const step = MAX_SCAN_LINE_LENGTH - MAX_SCAN_LINE_OVERLAP;
+  for (let start = 0; start < budget; start += step) {
+    const end = Math.min(budget, start + MAX_SCAN_LINE_LENGTH);
+    if (regex.test(line.slice(start, end))) {
+      return true;
+    }
+    if (end >= budget) {
+      break;
+    }
+  }
+  return false;
+}
+
+/**
+ * Line-by-line bounded regex scanner that scans long minified lines using overlapping 4 KiB
+ * sliding windows (256-char overlap, bounded by `MAX_SCAN_FILE_BYTES`) to prevent quadratic ReDoS
+ * without silently missing matches beyond byte 4096 in single-line bundles.
  */
 function scanTextAgainstRule(
   content: string,
   relFile: string,
   rule: BreakingRule,
+  rawContentForSnippet: string = content,
 ): StaticScanHit[] {
+  if (rule.id === 'cordis-ctx-on-boolean-third-arg') {
+    return scanCtxOnBooleanThirdArg(content, rawContentForSnippet, relFile, rule);
+  }
+
   const hits: StaticScanHit[] = [];
   const lines = content.split(/\r?\n/);
+  const rawLines = rawContentForSnippet === content ? lines : rawContentForSnippet.split(/\r?\n/);
   const upgradeGuideUrl = sanitizeHttpsUrl(rule.upgradeGuideUrl);
+  const step = MAX_SCAN_LINE_LENGTH - MAX_SCAN_LINE_OVERLAP;
 
   for (const pattern of rule.patterns) {
     const baseFlags = (pattern.flags ?? '').replace(/m/g, '');
@@ -489,41 +850,83 @@ function scanTextAgainstRule(
     let patternMatchCount = 0;
 
     for (let lineIdx = 0; lineIdx < lines.length && patternMatchCount < 20; lineIdx += 1) {
-      const rawLine = lines[lineIdx] ?? '';
-      if (rawLine.length === 0) {
+      const scanLine = lines[lineIdx] ?? '';
+      if (scanLine.length === 0) {
+        continue;
+      }
+      const rawLine = rawLines[lineIdx] ?? scanLine;
+
+      if (scanLine.length <= MAX_SCAN_LINE_LENGTH) {
+        regex.lastIndex = 0;
+        let match: RegExpExecArray | null = regex.exec(scanLine);
+        while (match !== null && patternMatchCount < 20) {
+          patternMatchCount += 1;
+          const winStart = Math.max(0, match.index - SNIPPET_CONTEXT_RADIUS);
+          const winEnd = Math.min(
+            rawLine.length,
+            match.index + match[0].length + SNIPPET_CONTEXT_RADIUS,
+          );
+          const snippetWindow = rawLine.slice(winStart, winEnd);
+
+          hits.push({
+            ruleId: rule.id,
+            severity: rule.severity,
+            introducedInDsh: rule.introducedInDsh,
+            symbolOrPattern: pattern.symbolOrPattern,
+            file: relFile,
+            line: lineIdx + 1,
+            snippet: sanitizeScanSnippet(snippetWindow),
+            upgradeGuideUrl,
+          });
+
+          if (match[0].length === 0) {
+            regex.lastIndex += 1;
+          }
+          match = regex.exec(scanLine);
+        }
         continue;
       }
 
-      // Skip or bound very long minified lines (> 4 KiB) to prevent O(N^2) regex backtracking
-      const lineToScan =
-        rawLine.length > MAX_SCAN_LINE_LENGTH ? rawLine.slice(0, MAX_SCAN_LINE_LENGTH) : rawLine;
+      // Sliding window scan for long minified single lines (> 4 KiB) with 256-char overlap
+      const budget = Math.min(scanLine.length, MAX_SCAN_FILE_BYTES);
+      const seenAbsoluteOffsets = new Set<number>();
+      for (let chunkStart = 0; chunkStart < budget && patternMatchCount < 20; chunkStart += step) {
+        const chunkEnd = Math.min(budget, chunkStart + MAX_SCAN_LINE_LENGTH);
+        const chunk = scanLine.slice(chunkStart, chunkEnd);
+        regex.lastIndex = 0;
+        let match: RegExpExecArray | null = regex.exec(chunk);
+        while (match !== null && patternMatchCount < 20) {
+          const absStart = chunkStart + match.index;
+          if (!seenAbsoluteOffsets.has(absStart)) {
+            seenAbsoluteOffsets.add(absStart);
+            patternMatchCount += 1;
+            const winStart = Math.max(0, absStart - SNIPPET_CONTEXT_RADIUS);
+            const winEnd = Math.min(
+              rawLine.length,
+              absStart + match[0].length + SNIPPET_CONTEXT_RADIUS,
+            );
+            const snippetWindow = rawLine.slice(winStart, winEnd);
 
-      regex.lastIndex = 0;
-      let match: RegExpExecArray | null = regex.exec(lineToScan);
-      while (match !== null && patternMatchCount < 20) {
-        patternMatchCount += 1;
-        const winStart = Math.max(0, match.index - SNIPPET_CONTEXT_RADIUS);
-        const winEnd = Math.min(
-          lineToScan.length,
-          match.index + match[0].length + SNIPPET_CONTEXT_RADIUS,
-        );
-        const snippetWindow = lineToScan.slice(winStart, winEnd);
+            hits.push({
+              ruleId: rule.id,
+              severity: rule.severity,
+              introducedInDsh: rule.introducedInDsh,
+              symbolOrPattern: pattern.symbolOrPattern,
+              file: relFile,
+              line: lineIdx + 1,
+              snippet: sanitizeScanSnippet(snippetWindow),
+              upgradeGuideUrl,
+            });
+          }
 
-        hits.push({
-          ruleId: rule.id,
-          severity: rule.severity,
-          introducedInDsh: rule.introducedInDsh,
-          symbolOrPattern: pattern.symbolOrPattern,
-          file: relFile,
-          line: lineIdx + 1,
-          snippet: sanitizeScanSnippet(snippetWindow),
-          upgradeGuideUrl,
-        });
-
-        if (match[0].length === 0) {
-          regex.lastIndex += 1;
+          if (match[0].length === 0) {
+            regex.lastIndex += 1;
+          }
+          match = regex.exec(chunk);
         }
-        match = regex.exec(lineToScan);
+        if (chunkEnd >= budget) {
+          break;
+        }
       }
     }
   }
@@ -798,15 +1201,16 @@ export function scanPluginDirectory(
 
       const isRootPackageJson = relPosix === 'package.json';
       const isCordisPatch = baseLower === 'cordis.patch.yml';
-      const matchingSourceRules = sourceCodeRules.filter((rule) =>
-        matchesAnyGlob(relPosix, rule.fileGlobs),
-      );
+      const isSkippedSourceFile = SKIPPED_SOURCE_FILE_RE.test(relPosix);
+      const matchingSourceRules = isSkippedSourceFile
+        ? []
+        : sourceCodeRules.filter((rule) => matchesAnyGlob(relPosix, rule.fileGlobs));
       // Scope cordis-patch rules inside plugin packages strictly to cordis.patch.yml
       const matchingPatchRules = isCordisPatch ? cordisPatchRules : [];
       const matchingFileTreeTextRules = isRootPackageJson
         ? fileTreeRules.filter((rule) => matchesAnyGlob(relPosix, rule.fileGlobs))
         : [];
-      const isSourceFile = /\.(?:js|mjs|cjs|ts|tsx)$/.test(lowerRel);
+      const isSourceFile = !isSkippedSourceFile && /\.(?:js|mjs|cjs|ts|tsx)$/.test(lowerRel);
 
       if (
         !isRootPackageJson &&
@@ -853,21 +1257,36 @@ export function scanPluginDirectory(
             pushHit(hit);
           }
         }
+        let parsedPkg: Record<string, unknown> | null = null;
         try {
-          const parsedPkg = JSON.parse(content) as Record<string, unknown>;
-          for (const shadowed of extractShadowedCorePackagesFromManifest(parsedPkg)) {
-            shadowedCorePackages.add(shadowed);
-          }
-          if (parsedPkg.gypfile === true) {
-            hasNativeAddon = true;
+          const parsedRaw: unknown = JSON.parse(content);
+          if (parsedRaw && typeof parsedRaw === 'object' && !Array.isArray(parsedRaw)) {
+            parsedPkg = parsedRaw as Record<string, unknown>;
+            for (const shadowed of extractShadowedCorePackagesFromManifest(parsedPkg)) {
+              shadowedCorePackages.add(shadowed);
+            }
+            if (parsedPkg.gypfile === true) {
+              hasNativeAddon = true;
+            }
           }
         } catch {
           // Ignore invalid package.json
         }
         for (const rule of matchingFileTreeTextRules) {
-          for (const hit of scanTextAgainstRule(content, relPosix, rule)) {
-            hasNativeAddon = true;
-            pushHit(hit);
+          if (rule.id === 'native-node-addon-detected') {
+            if (parsedPkg) {
+              for (const hit of scanPackageJsonForNativeAddon(content, parsedPkg, relPosix, rule)) {
+                hasNativeAddon = true;
+                pushHit(hit);
+              }
+            }
+          } else {
+            for (const hit of scanTextAgainstRule(content, relPosix, rule)) {
+              if (rule.category === 'native-addon') {
+                hasNativeAddon = true;
+              }
+              pushHit(hit);
+            }
           }
         }
       }
@@ -877,14 +1296,12 @@ export function scanPluginDirectory(
         hasDoubleMount = true;
       }
 
-      // 4. Preset / Projection override warning check (bounded line-by-line)
+      const sourceScanContent = isSourceFile ? stripJsCommentsPreservingLines(content) : content;
+
+      // 4. Preset / Projection override warning check (bounded sliding window, comment-stripped)
       if (isSourceFile && !overridesPresetOrProjection) {
-        for (const rawLine of content.split(/\r?\n/)) {
-          const slice =
-            rawLine.length > MAX_SCAN_LINE_LENGTH
-              ? rawLine.slice(0, MAX_SCAN_LINE_LENGTH)
-              : rawLine;
-          if (PRESET_OR_PROJECTION_OVERRIDE_RE.test(slice)) {
+        for (const scanLine of sourceScanContent.split(/\r?\n/)) {
+          if (lineMatchesSlidingWindow(scanLine, PRESET_OR_PROJECTION_OVERRIDE_RE)) {
             overridesPresetOrProjection = true;
             break;
           }
@@ -892,7 +1309,15 @@ export function scanPluginDirectory(
       }
 
       // 5. Text-based source-code & cordis-patch breaking rules
-      for (const rule of [...matchingSourceRules, ...matchingPatchRules]) {
+      for (const rule of matchingSourceRules) {
+        for (const hit of scanTextAgainstRule(sourceScanContent, relPosix, rule, content)) {
+          if (rule.category === 'native-addon') {
+            hasNativeAddon = true;
+          }
+          pushHit(hit);
+        }
+      }
+      for (const rule of matchingPatchRules) {
         for (const hit of scanTextAgainstRule(content, relPosix, rule)) {
           if (rule.category === 'native-addon') {
             hasNativeAddon = true;

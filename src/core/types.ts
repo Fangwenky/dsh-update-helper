@@ -462,6 +462,7 @@ export interface BreakingRulePattern {
 export interface BreakingRule {
   readonly id: string;
   readonly title: string;
+  readonly titleZh?: string;
   readonly category: BreakingRuleCategory;
   readonly severity: 'high' | 'medium' | 'info';
   readonly introducedInDsh: string;
@@ -473,6 +474,7 @@ export interface BreakingRule {
   readonly patterns: readonly BreakingRulePattern[];
   readonly description: string;
   readonly remediation: string;
+  readonly remediationZh?: string;
   readonly upgradeGuideUrl: string;
 }
 

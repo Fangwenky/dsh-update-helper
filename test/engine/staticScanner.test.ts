@@ -295,4 +295,150 @@ describe('staticScanner', () => {
     // .github/workflows/ci.yml must NOT trigger removed-profile-config-keys
     expect(result.hits.some((h) => h.ruleId === 'removed-profile-config-keys')).toBe(false);
   });
+
+  it('[P0-2] eliminates false positives for 2-arg ctx.on callbacks, official dot-separated services, comments, tests, .d.ts, and package.json description', () => {
+    const ruleset = loadBreakingRuleset();
+    const activeRules = selectActiveBreakingRules(ruleset, '0.3.0', '0.4.0-rc.2');
+    const pluginDir = createTempDir('dsh-scan-fp-');
+
+    writeFixture(
+      pluginDir,
+      'package.json',
+      JSON.stringify(
+        {
+          name: 'clean-modern-plugin',
+          version: '1.2.0',
+          description: 'Pure JS plugin, no node-gyp or native .node binary addon required',
+          peerDependencies: { '@deepseek-ai/dsh': '^0.4.0-rc.2' },
+        },
+        null,
+        2,
+      ),
+    );
+    writeFixture(
+      pluginDir,
+      'lib/index.js',
+      [
+        "// ctx.on('ready', legacyFn, true);",
+        '/* agentCarrier and ctx.theme.injectStyle("bad") */',
+        'export function apply(ctx) {',
+        "  ctx.inject(['connection.authentication', 'settings.section', 'storage.kv'], (c) => {",
+        "    c.on('ready', () => init(opts, true));",
+        "    c.once('loaded', () => { finish(a, false); });",
+        "    c.on('updated', handler, { prepend: true });",
+        '  });',
+        "  const url = 'https://example.com//not-a-comment';",
+        '  return url;',
+        '}',
+      ].join('\n'),
+    );
+    // Declaration and test files must NOT trigger source-code breaking hits
+    writeFixture(
+      pluginDir,
+      'lib/index.d.ts',
+      "export declare const old: typeof agentCarrier; ctx.on('x', fn, true);\n",
+    );
+    writeFixture(
+      pluginDir,
+      'lib/index.test.ts',
+      "ctx.on('ready', fn, true); console.log(agentCarrier);\n",
+    );
+    writeFixture(
+      pluginDir,
+      'lib/helper.spec.js',
+      "ctx.inject(['remote.pluginManager'], () => {});\n",
+    );
+    writeFixture(pluginDir, 'test/fixture.js', "ctx.on('ready', fn, true);\n");
+    writeFixture(pluginDir, '__tests__/compat.js', 'console.log(agentCarrier);\n');
+
+    const result = scanPluginDirectory(pluginDir, activeRules);
+    expect(result.hits).toHaveLength(0);
+    expect(result.warnings.hasNativeAddon).toBe(false);
+  });
+
+  it('[P0-2] accurately catches real 3rd-arg boolean ctx.on/once, remote.<svc>, structured native addon manifest, and minified bundles beyond 4 KiB', () => {
+    const ruleset = loadBreakingRuleset();
+    const activeRules = selectActiveBreakingRules(ruleset, '0.3.0', '0.4.0-rc.2');
+    const pluginDir = createTempDir('dsh-scan-tp-');
+
+    writeFixture(
+      pluginDir,
+      'package.json',
+      JSON.stringify(
+        {
+          name: 'real-breaking-plugin',
+          version: '1.0.0',
+          scripts: {
+            install: 'node-gyp rebuild',
+          },
+        },
+        null,
+        2,
+      ),
+    );
+    writeFixture(
+      pluginDir,
+      'lib/multi.js',
+      [
+        '/*',
+        ' * multi-line block comment',
+        ' * keeps exact line numbers',
+        ' */',
+        'export function apply(ctx) {',
+        "  ctx.on('ready', () => init(opts, true));",
+        '  ctx.once(',
+        "    'ready',",
+        '    () => run(a, b),',
+        '    false,',
+        '  );',
+        "  ctx.inject(['remote.pluginManager'], () => {});",
+        '}',
+      ].join('\n'),
+    );
+    // Single-line minified bundle: put a match straddling byte 4096 AND another match at byte ~7000
+    const padBeforeBoundary = 'const a=1;'.repeat(409); // 4090 bytes
+    const straddlingMatch = 'ctx.theme.injectStyle(".x{}");'; // straddles 4096
+    const padMiddle = 'const b=2;'.repeat(300); // 3000 bytes
+    const deepMatch = 'console.log(agentCarrier);';
+    writeFixture(
+      pluginDir,
+      'dist/bundle.min.js',
+      `${padBeforeBoundary}${straddlingMatch}${padMiddle}${deepMatch}`,
+    );
+
+    const start = Date.now();
+    const result = scanPluginDirectory(pluginDir, activeRules);
+    expect(Date.now() - start).toBeLessThan(1000);
+
+    // Real multi-line ctx.once(..., false) caught at exact line 7 (line 6 2-arg callback NOT flagged!)
+    const ctxOnHits = result.hits.filter((h) => h.ruleId === 'cordis-ctx-on-boolean-third-arg');
+    expect(ctxOnHits).toHaveLength(1);
+    expect(ctxOnHits[0]?.file).toBe('lib/multi.js');
+    expect(ctxOnHits[0]?.line).toBe(7);
+
+    // remote.pluginManager caught at line 12
+    const remoteHits = result.hits.filter(
+      (h) => h.ruleId === 'associated-service-dot-to-colon-separator',
+    );
+    expect(remoteHits).toHaveLength(1);
+    expect(remoteHits[0]?.line).toBe(12);
+
+    // Structured scripts.install: node-gyp rebuild caught
+    const nativeHits = result.hits.filter((h) => h.ruleId === 'native-node-addon-detected');
+    expect(nativeHits).toHaveLength(1);
+    expect(nativeHits[0]?.symbolOrPattern).toBe('scripts.install');
+    expect(result.warnings.hasNativeAddon).toBe(true);
+
+    // Both straddling-boundary and deep matches in single-line minified bundle caught!
+    expect(
+      result.hits.some(
+        (h) => h.file === 'dist/bundle.min.js' && h.ruleId === 'client-theme-inject-style-removed',
+      ),
+    ).toBe(true);
+    expect(
+      result.hits.some(
+        (h) => h.file === 'dist/bundle.min.js' && h.ruleId === 'dsh-agent-carrier-removed',
+      ),
+    ).toBe(true);
+  });
 });

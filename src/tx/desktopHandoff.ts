@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import semver from 'semver';
 import {
+  type CancelPendingDesktopHandoffResult,
   type HostEnvironmentInfo,
   type PendingDesktopPlan,
   type UpgradeExecutionState,
@@ -20,14 +21,15 @@ import {
   MAX_PLAN_STATE_FILE_BYTES,
   createInitialSteps,
   loadUpgradePlan,
+  readExecutionState,
   runTransactionalPluginCoUpgrades,
   updateStepInList,
   validatePlanAction,
   writeExecutionState,
 } from './cliSupervisor.js';
 import { type LockfileDeps, safeReadRegularFileUtf8, withLock } from './lockfile.js';
-import { quarantinePlugins } from './quarantineStore.js';
-import { type CommandRunner, executeRollback } from './rollback.js';
+import { quarantinePlugins, restoreQuarantinedPlugins } from './quarantineStore.js';
+import { type CommandRunner, TransactionServiceError, executeRollback } from './rollback.js';
 import { createSnapshot } from './snapshotStore.js';
 import { type WatchdogProbeOptions, runWatchdog } from './watchdog.js';
 
@@ -656,6 +658,7 @@ export async function resumePendingDesktopPlan(
               profile: pending.profile,
               snapshotId: pending.snapshotId,
               restoreHostBinary: false, // NEVER touch signed Desktop binary!
+              preserveQuarantine: true, // [P0-3]: Keep incompatible plugins quarantined on upgraded Desktop!
               currentDistribution: 'electron-desktop',
               canSelfUpgradeHostBinary: false,
               commandRunner: options.commandRunner,
@@ -667,10 +670,14 @@ export async function resumePendingDesktopPlan(
             });
             if (rb.success) {
               await clearPendingDesktopPlan(dshHomeDir);
+              const quarantineNote =
+                pending.quarantinedPlugins.length > 0
+                  ? ` Preserved quarantine for ${pending.quarantinedPlugins.length} incompatible plugin(s): ${pending.quarantinedPlugins.join(', ')}.`
+                  : '';
               await persist({
                 phase: 'rolled-back',
                 finishedAt: now().toISOString(),
-                currentLogLine: `Desktop resume failed (${errorMessage}); rolled back control plane to snapshot ${pending.snapshotId}.`,
+                currentLogLine: `Desktop resume failed (${errorMessage}); rolled back failed co-upgrade changes to snapshot ${pending.snapshotId}.${quarantineNote}`,
                 ...(failedPlugins ? { failedPlugins } : {}),
                 error: errorMessage,
               });
@@ -838,6 +845,134 @@ export async function resumePendingDesktopPlan(
       });
 
       return state;
+    },
+  );
+}
+
+export interface CancelPendingDesktopHandoffOptions extends LockfileDeps {
+  readonly dshHomeDir: string;
+  readonly profile?: string;
+}
+
+/**
+ * [P0-6]: Cancels an active `awaiting-desktop-restart` Desktop handoff plan, rolls back its
+ * pre-handoff control-plane snapshot (restoring pre-quarantined plugins), clears
+ * `pending-plan.json`, and converges active `execution-state.json` to terminal `rolled-back`.
+ */
+export async function cancelPendingDesktopHandoff(
+  options: CancelPendingDesktopHandoffOptions,
+): Promise<CancelPendingDesktopHandoffResult> {
+  const { dshHomeDir } = options;
+  const now = options.now ?? (() => new Date());
+  const requestedProfile =
+    options.profile !== undefined ? validateSafeIdentifier(options.profile, 'profile') : undefined;
+
+  const prePending = await checkPendingDesktopPlan(dshHomeDir);
+  if (!prePending || (requestedProfile !== undefined && prePending.profile !== requestedProfile)) {
+    throw new TransactionServiceError(
+      'PENDING_PLAN_NOT_FOUND',
+      requestedProfile
+        ? `No pending Desktop handoff plan found for profile "${requestedProfile}".`
+        : 'No pending Desktop handoff plan found.',
+    );
+  }
+
+  return withLock(
+    {
+      dshHomeDir,
+      operation: 'cancel-desktop-handoff',
+      profile: prePending.profile,
+      isPidAlive: options.isPidAlive,
+      now,
+      sleep: options.sleep,
+      currentPid: options.currentPid,
+      hostname: options.hostname,
+    },
+    async () => {
+      const pending = await checkPendingDesktopPlan(dshHomeDir);
+      if (!pending || (requestedProfile !== undefined && pending.profile !== requestedProfile)) {
+        throw new TransactionServiceError(
+          'PENDING_PLAN_NOT_FOUND',
+          requestedProfile
+            ? `No pending Desktop handoff plan found for profile "${requestedProfile}".`
+            : 'No pending Desktop handoff plan found.',
+        );
+      }
+
+      if (pending.status !== 'awaiting-desktop-restart') {
+        throw new TransactionServiceError(
+          'PENDING_PLAN_NOT_CANCELLABLE',
+          `Pending Desktop plan "${pending.planId}" is in status "${pending.status}" and cannot be cancelled.`,
+        );
+      }
+
+      const warnings: string[] = [];
+      let restoredFromSnapshot = false;
+      const restoredPlugins: string[] = [];
+
+      const rb = await executeRollback({
+        dshHomeDir,
+        profile: pending.profile,
+        snapshotId: pending.snapshotId,
+        restoreHostBinary: false,
+        restoreDependencies: false,
+        skipPreRollbackSnapshot: true,
+        currentDistribution: 'electron-desktop',
+        canSelfUpgradeHostBinary: false,
+        now,
+        lockHeld: true,
+      });
+
+      if (rb.success) {
+        restoredFromSnapshot = true;
+        restoredPlugins.push(...rb.restoredPlugins);
+        warnings.push(...rb.warnings);
+      } else {
+        warnings.push(
+          rb.error ?? `Unable to restore pre-handoff snapshot "${pending.snapshotId}".`,
+        );
+        if (pending.quarantinedPlugins.length > 0) {
+          const fallbackRestore = await restoreQuarantinedPlugins(
+            dshHomeDir,
+            pending.profile,
+            { packageNames: pending.quarantinedPlugins },
+            { now },
+          );
+          restoredPlugins.push(...fallbackRestore.restored);
+          for (const fail of fallbackRestore.failed) {
+            warnings.push(`Failed to unquarantine ${fail.packageName}: ${fail.error}`);
+          }
+        }
+      }
+
+      await clearPendingDesktopPlan(dshHomeDir);
+
+      const nowIso = now().toISOString();
+      const currentExec = await readExecutionState(dshHomeDir);
+      if (
+        currentExec &&
+        currentExec.profile === pending.profile &&
+        (currentExec.planId === pending.planId || currentExec.phase === 'awaiting-desktop-restart')
+      ) {
+        await writeExecutionState(dshHomeDir, {
+          ...currentExec,
+          phase: 'rolled-back',
+          progressPercent: 100,
+          updatedAt: nowIso,
+          finishedAt: nowIso,
+          currentLogLine: `Cancelled pending Desktop handoff plan "${pending.planId}" and restored pre-handoff control plane.`,
+        });
+      }
+
+      return {
+        cancelled: true,
+        planId: pending.planId,
+        profile: pending.profile,
+        snapshotId: pending.snapshotId,
+        restoredFromSnapshot,
+        restoredPlugins,
+        warnings,
+      };
     },
   );
 }
