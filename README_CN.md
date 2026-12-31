@@ -24,15 +24,15 @@
 
 `dsh-update-helper` 会自动识别当前 DSH 发行形态（`electron-desktop`、`npm-global`、`pnpm-global`、`npx-ephemeral`、`git-source`），并将升级路由到两条严格隔离的事务轨道：
 
-- **轨道 A（Web / CLI — `npm-global` 与 `pnpm-global`）**：创建 `<100 KB` 零密钥原子快照 → 隔离冲突插件（完整保留用户 `cordis.yml` 配置）→ 脱离父进程等待宿主释放句柄（`--wait-pid` + Windows 500 ms `.node` 句柄释放缓冲）→ 事务性协同更新适配插件 → 升级 `@deepseek-ai/dsh` → 启动 15–30 秒健康看门狗，异常即自动回滚。
-- **轨道 B（Electron Desktop）**：**绝对不修改已签名的 Electron 应用本体二进制。**先完成 `<100 KB` 快照与冲突插件预隔离，写入 `~/.dsh/update-helper/pending-plan.json`，提醒关闭长连接后交接给官方签名更新器完成本体升级；新版 Desktop 首次启动时，插件自动检测到 `pending-plan.json` 并续跑待协同升级插件与健康自检。
-- **日常独立插件更新（`v0.2.0`）**：即使 DeepSeek Harness 本体已是最新版本，也会自动并发检测全部 npm / GitHub 插件面向当前 DSH 版本的兼容更新（自动拦截需更高 DSH 版本的不兼容新版），并通过 `POST /dsh-update-helper/api/plugins/update` 支持单个与一键批量「安全更新插件」——更新前自动创建快照、失败免死锁自动回滚，且全程绝不修改 DSH 本体二进制（Desktop / Web / CLI 行为完全一致）。
+- **轨道 A（Web / CLI — `npm-global` 与 `pnpm-global`）**：创建零密钥控制面原子快照（常规文件单文件上限 `512 KB`，`pnpm-lock.yaml` 上限 `4 MiB`，单份快照总上限 `8 MiB`）→ 隔离冲突插件（完整保留用户 `cordis.yml` 配置）→ 脱离父进程等待宿主释放句柄（`--wait-pid` + Windows 500 ms `.node` 句柄释放缓冲）→ 事务性协同更新适配插件 → 升级 `@deepseek-ai/dsh` → 启动 15–30 秒健康看门狗，异常即自动回滚。
+- **轨道 B（Electron Desktop）**：**绝对不修改已签名的 Electron 应用本体二进制。**先完成零密钥控制面快照与冲突插件预隔离，写入 `~/.dsh/update-helper/pending-plan.json`，提醒关闭长连接后通过 Electron Desktop 官方 `window.dshDesktop.updates` 桥接能力在面板内**一键拉起官方签名更新器并实时展示下载/安装进度**；新版 Desktop 首次启动时，插件自动检测到 `pending-plan.json` 并续跑待协同升级插件与健康自检。
+- **日常独立插件更新（`v0.2.x`）**：即使 DeepSeek Harness 本体已是最新版本，也会自动并发检测全部 npm / GitHub 插件面向当前 DSH 版本的兼容更新（自动拦截需更高 DSH 版本的不兼容新版），并通过 `POST /dsh-update-helper/api/plugins/update` 支持单个与一键批量「安全更新插件」——批量更新具备**单插件故障隔离**能力（单个插件失败不会中断或连累同批其余健康插件，清晰呈现部分成功状态），且每次更新均带强制前置快照、失败免死锁自动回滚与零 DSH 本体二进制修改（Desktop / Web / CLI 行为完全一致）。
 
 ```mermaid
 flowchart TD
   Start["更新前体检 (Tier 1 精确 SemVer + Tier 2 静态扫描 + Tier 3 生态缓存 + 6 项主机安检)"]
   Plan["生成 Dry-Run 升级计划 UpgradePlan (绑定 planId + 显式用户审批)"]
-  Snap["Step 1: 创建 <100 KB 零密钥原子快照 (SHA-256 校验)"]
+  Snap["Step 1: 创建零密钥控制面快照 (SHA-256 校验, Lockfile <=4 MiB / 总上限 8 MiB)"]
   Quar["Step 2: 临时隔离阻塞插件 (保留 cordis.yml 与 !!js 防双挂载守卫)"]
 
   TrackA["轨道 A: Web / CLI (npm-global / pnpm-global)"]
@@ -41,7 +41,7 @@ flowchart TD
   HostUpA["Step 4: 升级 @deepseek-ai/dsh@target 并拉起新宿主"]
 
   TrackB["轨道 B: Electron Desktop (签名二进制不可变)"]
-  Pending["写入 pending-plan.json 并交接官方签名更新器重启"]
+  Pending["写入 pending-plan.json 并通过 dshDesktop.updates 拉起官方更新器"]
   FirstBoot["新版 Desktop 首启自动识别 pending-plan.json"]
   CoUpB["Step 3: 自动续跑队列中的插件协同升级"]
 
@@ -81,7 +81,7 @@ flowchart TD
 
 ![Desktop 交接进度与 436px 快照回滚抽屉](https://cdn.jsdelivr.net/gh/Fangwenky/dsh-update-helper@main/docs/screenshots/04-snapshot-drawer-and-progress.png)
 
-*轨道 B Electron Desktop 分步交接进度（原子快照 → 冲突预隔离 → 写入 `pending-plan.json` 待新版首启续跑 → 移交官方签名更新器），右侧叠加 436px **快照回滚与隔离恢复**抽屉，支持一键恢复已隔离插件及查看/回滚 `<100 KB` 零密钥控制面快照。*
+*轨道 B Electron Desktop 分步交接进度（原子快照 → 冲突预隔离 → 写入 `pending-plan.json` 待新版首启续跑 → 通过 `window.dshDesktop.updates` 在面板内一键拉起官方签名更新器并展示实时进度），右侧叠加 436px **快照回滚与隔离恢复**抽屉，支持一键恢复已隔离插件及查看/回滚零密钥控制面快照。*
 
 ### 主对话 `update_helper_preflight` 工具体检摘要卡
 
@@ -96,11 +96,11 @@ flowchart TD
 ### 1. 作为 DeepSeek Harness 插件安装
 
 ```bash
-# 直接从 GitHub 安装（v0.1.0 推荐）
-dsh plugin add github:Fangwenky/dsh-update-helper
-
-# 或从 npm 安装
+# 从 npm 官方源安装（推荐 —— 零 NPM_TOKEN 的 OIDC 可信发布，附带 Sigstore provenance 溯源证明）
 dsh plugin add dsh-update-helper
+
+# 或直接从 GitHub 安装最新开发版
+dsh plugin add github:Fangwenky/dsh-update-helper
 ```
 
 启用后，可通过以下任意入口在 DeepSeek Harness 中打开原生双主题管理面板：
@@ -142,10 +142,10 @@ dsh-update-helper doctor
 
 | 工具名称 | 安全门禁与行为 |
 | --- | --- |
-| `update_helper_snapshot` | 创建一份手动 `<100 KB` 零密钥控制面快照。必须经过宿主显式用户审批（`context.approved === true` 或审批钩子确认）。 |
+| `update_helper_snapshot` | 创建一份手动零密钥控制面快照（单文件常规上限 `512 KB`，`pnpm-lock.yaml` 上限 `4 MiB`，单份快照总上限 `8 MiB`）。必须经过宿主显式用户审批（`context.approved === true` 或审批钩子确认）。 |
 | `update_helper_apply_plan` | 执行已生成的 Dry-Run `UpgradePlan`。**缺失/无效 `planId` 或未获用户显式审批时一律强制拒绝执行。** |
 | `update_helper_rollback` | 在请求用户显式审批前先计算并展示目标快照与当前状态的版本及插件 diff。**在 Electron Desktop 环境下硬性拒绝 `restoreHostBinary: true`。** |
-| `update_helper_update_plugins` | 独立安全更新指定插件（`plugins: string[]`）或一键批量更新全部兼容且未锁定插件（`all: true`），绝不修改 DSH 本体二进制。未获宿主显式用户审批（`context.approved === true` 或审批钩子确认）前仅返回结构化变更预览（`fromVersion → toVersion`、跳过项及自动快照保护说明），审批后自动在线校验当前 DSH 兼容性并在失败时自动回滚。 |
+| `update_helper_update_plugins` | 独立安全更新指定插件（`plugins: string[]`）或一键批量更新全部兼容且未锁定插件（`all: true`），支持**批量单插件故障隔离**且绝不修改 DSH 本体二进制。未获宿主显式用户审批（`context.approved === true` 或审批钩子确认）前仅返回结构化变更预览（`fromVersion → toVersion`、跳过项及自动快照保护说明），审批后自动在线校验当前 DSH 兼容性，单个失败插件自动隔离回滚而不影响同批其余健康插件。 |
 
 ---
 
@@ -201,8 +201,9 @@ dsh-update-helper doctor [--profile <name>] [--fix] [--generate-rescue-scripts] 
 
 ## 安全与防崩保障体系
 
-- **零密钥 `<100 KB` 白名单快照**：`SnapshotStore` 仅允许复制 6 个控制面白名单文件（`global-cordis.patch.yml`、`profile-package.json`、`profile-pnpm-lock.yaml`、`profile-cordis.patch.yml`、`profile-compatibility.json`、`profile-quarantine.json`），目录权限强制 `0o700`、文件 `0o600`，回滚前先在内存中完成全文件 SHA-256 校验，自动保留最近 10 份，**绝不触碰 `.env`、凭证库、对话记录或本地工作区项目文件**。
-- **Electron 签名二进制绝对保护**：Desktop 轨绝不通过包管理器篡改应用二进制；调用 `rollback({ restoreHostBinary: true })` 会直接触发 `DESKTOP_HOST_BINARY_FORBIDDEN` 硬拦截。
+- **零密钥白名单快照（常规文件 `512 KB` / `pnpm-lock.yaml` `4 MiB` / 单快照总上限 `8 MiB`）**：`SnapshotStore` 仅允许复制 6 个控制面白名单文件（`global-cordis.patch.yml`、`profile-package.json`、`profile-pnpm-lock.yaml`、`profile-cordis.patch.yml`、`profile-compatibility.json`、`profile-quarantine.json`），硬性限制常规控制面文件单文件上限 `512 KB`、`pnpm-lock.yaml` 最大支持 `4 MiB`、单份快照总上限 `8 MiB`，目录权限强制 `0o700`、文件 `0o600`，回滚前先在内存中完成全文件 SHA-256 校验，自动保留最近 10 份，**绝不触碰 `.env`、凭证库、对话记录或本地工作区项目文件**。
+- **Electron 签名二进制绝对保护与面板内官方更新器桥接**：Desktop 轨绝不通过包管理器篡改应用二进制，而是通过 `window.dshDesktop.updates` 桥接在面板内一键拉起官方签名更新器并实时追踪下载/安装进度；调用 `rollback({ restoreHostBinary: true })` 会直接触发 `DESKTOP_HOST_BINARY_FORBIDDEN` 硬拦截。
+- **零 `NPM_TOKEN` 的 npm OIDC Trusted Publishing 与 Sigstore Provenance**：官方 npm 包在 GitHub Actions Node 24 LTS 环境下通过最小权限双 Job 流水线以 npm OIDC Trusted Publishing 签发（零长期 `NPM_TOKEN` 密钥），并附带可密码学验证的 Sigstore provenance 溯源证明（`npm audit signatures`）。
 - **零 `shell: true` 与严格输入校验**：所有 `node` / `npm` / `pnpm` 子进程统一使用参数数组调用（禁用 shell 与 Windows `.cmd`/`.bat` 包装脚本）；包名、SemVer 版本号、GitHub 规格、标识符及路径边界均执行严格白名单校验，杜绝命令注入与路径穿越。
 - **同源鉴权与抗 CSRF Host HTTP API**：`/dsh-update-helper/api/*` 下全部 12 条路由（含支持 `409 INCOMPATIBLE_PLUGIN_UPDATE` 防护的 `POST /dsh-update-helper/api/plugins/update`）均声明 `auth: 'required'`，严格校验 `Origin` / `Referer` / `Sec-Fetch-Site` 同源头，拦截原型污染与超大请求体，并对错误消息自动脱敏主机路径。
 - **完整保留 `!!js` 防双挂载守卫与用户配置**：隔离与安全模式通过 AST 级 YAML 补丁操作 `cordis.patch.yml`，完整保留注释与 `!!js` 守卫（且确保 `!e.disabled` 位于表达式末尾，杜绝 Cordis getter 递归栈溢出），绝不删除 `cordis.yml` 中的用户插件配置。
@@ -221,7 +222,7 @@ npm ci
 npm run lint          # Biome 代码检查（0 warning）
 npm run format:check  # Biome 格式化校验
 npm run typecheck     # Node + Client + Test 三套 TypeScript 类型检查
-npm test              # 全量单元测试 + 4 套跨模块端到端集成测试
+npm test              # 全量单元测试 + 5 套跨模块端到端与真实宿主兼容集成测试
 npm run build         # 编译 Host/CLI 并封装经典脚本 lib/client.js
 npm run check:dist    # 校验产物清单、经典脚本无 ESM 泄漏、cordis.patch.yml 与零硬编码色值
 ```
