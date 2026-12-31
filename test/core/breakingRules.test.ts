@@ -25,6 +25,7 @@ describe('data/breaking-rules.json', () => {
     expect(validateSemverVersion(ruleset.version)).toBe(ruleset.version);
     expect(validateSemverVersion(ruleset.minDshVersion)).toBe(ruleset.minDshVersion);
     expect(validateSemverVersion(ruleset.maxDshVersion)).toBe(ruleset.maxDshVersion);
+    expect(ruleset.maxDshVersion).toBe('0.4.0-rc.2');
     expect(sanitizeHttpsUrl(ruleset.sourceRepo)).toBe(ruleset.sourceRepo);
     expect(ruleset.rules.length).toBeGreaterThanOrEqual(10);
 
@@ -34,6 +35,8 @@ describe('data/breaking-rules.json', () => {
       expect(seenIds.has(rule.id)).toBe(false);
       seenIds.add(rule.id);
 
+      expect(rule.titleZh?.trim().length).toBeGreaterThan(0);
+      expect(rule.remediationZh?.trim().length).toBeGreaterThan(0);
       expect(validateSemverVersion(rule.introducedInDsh)).toBe(rule.introducedInDsh);
       expect(semver.validRange(rule.affectedRange)).not.toBeNull();
       expect(sanitizeHttpsUrl(rule.upgradeGuideUrl)).toBe(rule.upgradeGuideUrl);

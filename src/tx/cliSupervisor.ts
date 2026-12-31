@@ -20,7 +20,7 @@ import {
   assertPathWithinRoot,
   atomicWriteFile,
   deriveGitHubUpdateSpec,
-  normalizeGitHubPluginSpec,
+  extractValidatedGitHubOwnerRepo,
   resolvePlanFile,
   resolveProfileControlFiles,
   resolveUpdateHelperPaths,
@@ -306,14 +306,8 @@ function parseDependencySpecsFromPackageJson(raw: string): ReadonlyMap<string, s
 }
 
 function extractNormalizedGitHubOwnerRepo(spec: string): string | null {
-  const normalized = normalizeGitHubPluginSpec(spec);
-  if (!normalized) {
-    return null;
-  }
-  const withoutPrefix = normalized.slice('github:'.length);
-  const hashIdx = withoutPrefix.indexOf('#');
-  const ownerRepo = hashIdx >= 0 ? withoutPrefix.slice(0, hashIdx) : withoutPrefix;
-  return ownerRepo.toLowerCase();
+  const ownerRepo = extractValidatedGitHubOwnerRepo(spec);
+  return ownerRepo ? ownerRepo.toLowerCase() : null;
 }
 
 function assertGitHubSpecMatchesInstalledDep(

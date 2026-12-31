@@ -19,7 +19,9 @@ import {
   type PluginUpdateItemDto,
   type PreflightOptions,
   type PreflightService,
+  type QuarantineRestoreUpgradeTarget,
   type RestoreQuarantinedInput,
+  type RestoreQuarantinedResult,
   type RollbackInput,
   type StatusResponseDto,
   type TransactionService,
@@ -67,6 +69,7 @@ const LOCK_ERROR_CODES = new Set(['LOCK_CONFLICT', 'LOCK_HELD', 'ELOCKED', 'CONC
 const NOT_FOUND_ERROR_CODES = new Set([
   'NOT_FOUND',
   'PLAN_NOT_FOUND',
+  'PENDING_PLAN_NOT_FOUND',
   'SNAPSHOT_NOT_FOUND',
   'REPORT_NOT_FOUND',
   'PLUGIN_NOT_FOUND',
@@ -1178,6 +1181,32 @@ function mapErrorToResponse(
     );
   }
 
+  if (rawCode === 'PENDING_PLAN_NOT_FOUND') {
+    logger?.warn(
+      '[dsh-update-helper/httpApi] Pending desktop plan not found:',
+      routeLabel,
+      rawMessage,
+    );
+    return jsonError(
+      404,
+      'PENDING_PLAN_NOT_FOUND',
+      sanitizeErrorMessage(rawMessage) || 'No pending Desktop handoff plan found.',
+    );
+  }
+
+  if (rawCode === 'PENDING_PLAN_NOT_CANCELLABLE') {
+    logger?.warn(
+      '[dsh-update-helper/httpApi] Pending desktop plan not cancellable:',
+      routeLabel,
+      rawMessage,
+    );
+    return jsonError(
+      409,
+      'PENDING_PLAN_NOT_CANCELLABLE',
+      sanitizeErrorMessage(rawMessage) || 'Pending Desktop handoff plan cannot be cancelled.',
+    );
+  }
+
   if (rawCode === 'INVALID_PLUGIN_UPDATE_REQUEST') {
     logger?.warn(
       '[dsh-update-helper/httpApi] Invalid plugin update request:',
@@ -1925,7 +1954,7 @@ export function createHostHttpRoutes(
       }),
     },
 
-    // 5. POST /dsh-update-helper/api/plugins/quarantine-restore
+    // 6. POST /dsh-update-helper/api/plugins/quarantine-restore
     {
       method: 'POST',
       path: API_ROUTES.QUARANTINE_RESTORE,
@@ -1994,21 +2023,191 @@ export function createHostHttpRoutes(
         }
 
         const resolvedUpgrade = upgradeBeforeRestore ?? upgradeFirst;
+        let resolvedProfile = profile;
+        let resolvedPackageNames = uniqueNames;
+        let resolvedAll = all;
+        let upgradeTargets: Record<string, QuarantineRestoreUpgradeTarget> | undefined;
+        const preRejectedFailures: Array<{ readonly packageName: string; readonly error: string }> =
+          [];
+        const notQuarantinedFailures: Array<{
+          readonly packageName: string;
+          readonly error: string;
+        }> = [];
+
+        if (resolvedUpgrade === true) {
+          // [P0-1]: Fail closed whenever online compatibility verification cannot run.
+          if (!deps.preflight) {
+            throw new HttpApiError(
+              503,
+              'COMPATIBILITY_CHECK_UNAVAILABLE',
+              'Preflight service is unavailable; refusing unverified upgrade before quarantine restore.',
+            );
+          }
+
+          const preflight = deps.preflight;
+          resolvedProfile = profile ?? (await preflight.detectEnvironment()).activeProfile;
+
+          // [P2-4]: Check actual quarantine membership first so non-quarantined packages do not
+          // falsely fail with 409 INCOMPATIBLE_PLUGIN_UPDATE.
+          const quarantinedRecords = await tx.listQuarantined({ profile: resolvedProfile });
+          const quarantinedSet = new Set(quarantinedRecords.map((rec) => rec.packageName));
+
+          let targetNames: string[];
+          if (all === true) {
+            targetNames = quarantinedRecords.map((rec) => rec.packageName);
+          } else {
+            targetNames = [];
+            for (const pkg of uniqueNames ?? []) {
+              if (quarantinedSet.has(pkg)) {
+                targetNames.push(pkg);
+              } else {
+                notQuarantinedFailures.push({
+                  packageName: pkg,
+                  error: `Plugin "${pkg}" is not currently quarantined in profile "${resolvedProfile}".`,
+                });
+              }
+            }
+          }
+
+          if (targetNames.length === 0) {
+            if (notQuarantinedFailures.length > 0) {
+              return jsonOk(200, {
+                restored: [],
+                failed: notQuarantinedFailures,
+              });
+            }
+          } else {
+            // [P1-3]: Always verify compatibility online with a fresh preflight report before
+            // upgrading and restoring quarantined plugins (never trust potentially stale cache).
+            let report: PreflightReport;
+            try {
+              report = await preflight.runPreflight({
+                profile: resolvedProfile,
+                offline: false,
+                forceRefresh: true,
+              });
+              state.recordReport(report);
+            } catch (error) {
+              deps.logger?.warn(
+                '[dsh-update-helper/httpApi] Online compatibility verification failed for quarantine restore:',
+                error instanceof Error ? error.message : String(error),
+              );
+              throw new HttpApiError(
+                503,
+                'COMPATIBILITY_CHECK_UNAVAILABLE',
+                'Unable to verify upstream plugin compatibility online; refusing unverified upgrade before quarantine restore.',
+              );
+            }
+            if (report.offlineDegraded === true) {
+              throw new HttpApiError(
+                503,
+                'COMPATIBILITY_CHECK_UNAVAILABLE',
+                'Upstream plugin compatibility could not be verified online (offline degraded); refusing unverified upgrade before quarantine restore.',
+              );
+            }
+
+            const pluginByName = new Map(
+              report.plugins.map((assessment) => [assessment.packageName, assessment]),
+            );
+
+            const isBatchRequest = all === true || (uniqueNames?.length ?? 0) > 1;
+            const approvedNames: string[] = [];
+            const resolvedTargets: Record<string, QuarantineRestoreUpgradeTarget> = {};
+
+            for (const pkg of targetNames) {
+              const assessment = pluginByName.get(pkg);
+              const coCandidateForCurrentDsh =
+                assessment?.coUpgradeCandidate && report.targetDshVersion === report.env.dshVersion
+                  ? assessment.coUpgradeCandidate
+                  : undefined;
+              const available = assessment?.availableUpdate;
+
+              if (coCandidateForCurrentDsh) {
+                approvedNames.push(pkg);
+                resolvedTargets[pkg] = {
+                  targetVersion: validateSemverVersion(coCandidateForCurrentDsh.version),
+                  source: coCandidateForCurrentDsh.source,
+                  ...(coCandidateForCurrentDsh.githubSpec
+                    ? { githubSpec: validateGitHubPluginSpec(coCandidateForCurrentDsh.githubSpec) }
+                    : {}),
+                };
+                continue;
+              }
+
+              if (
+                available?.compatibleWithCurrentDsh === true &&
+                available.latestCompatibleVersion
+              ) {
+                const matchingGithubSpec =
+                  available.source === 'github' &&
+                  assessment?.coUpgradeCandidate?.source === 'github' &&
+                  assessment.coUpgradeCandidate.version === available.latestCompatibleVersion &&
+                  assessment.coUpgradeCandidate.githubSpec
+                    ? validateGitHubPluginSpec(assessment.coUpgradeCandidate.githubSpec)
+                    : undefined;
+                approvedNames.push(pkg);
+                resolvedTargets[pkg] = {
+                  targetVersion: validateSemverVersion(available.latestCompatibleVersion),
+                  source: available.source,
+                  ...(matchingGithubSpec ? { githubSpec: matchingGithubSpec } : {}),
+                };
+                continue;
+              }
+
+              const reason =
+                available?.incompatibilityReason ??
+                `Plugin ${pkg} has no compatible update available for DSH ${report.env.dshVersion}.`;
+              if (!isBatchRequest) {
+                throw new HttpApiError(409, 'INCOMPATIBLE_PLUGIN_UPDATE', reason);
+              }
+              preRejectedFailures.push({
+                packageName: pkg,
+                error: sanitizeErrorMessage(reason) || reason,
+              });
+            }
+
+            if (approvedNames.length === 0) {
+              throw new HttpApiError(
+                409,
+                'INCOMPATIBLE_PLUGIN_UPDATE',
+                preRejectedFailures.map((f) => `${f.packageName}: ${f.error}`).join('; ') ||
+                  'No quarantined plugins have compatible updates available for the current DSH version.',
+              );
+            }
+
+            resolvedPackageNames = approvedNames;
+            resolvedAll = undefined;
+            upgradeTargets = resolvedTargets;
+          }
+        }
 
         const input: RestoreQuarantinedInput = {
-          ...(profile !== undefined ? { profile } : {}),
-          ...(uniqueNames !== undefined ? { packageNames: uniqueNames } : {}),
-          ...(all !== undefined ? { all } : {}),
+          ...(resolvedProfile !== undefined ? { profile: resolvedProfile } : {}),
+          ...(resolvedPackageNames !== undefined ? { packageNames: resolvedPackageNames } : {}),
+          ...(resolvedAll !== undefined ? { all: resolvedAll } : {}),
           ...(resolvedUpgrade !== undefined ? { upgradeBeforeRestore: resolvedUpgrade } : {}),
+          ...(upgradeTargets !== undefined ? { upgradeTargets } : {}),
         };
 
-        const result = await tx.restoreQuarantined(input);
-        state.invalidateReports(profile);
-        return jsonOk(200, result);
+        const rawResult = await tx.restoreQuarantined(input);
+        const combinedFailures = [
+          ...rawResult.failed,
+          ...notQuarantinedFailures,
+          ...preRejectedFailures,
+        ];
+        const finalResult: RestoreQuarantinedResult =
+          combinedFailures.length > rawResult.failed.length
+            ? {
+                restored: rawResult.restored,
+                failed: combinedFailures,
+              }
+            : rawResult;
+        state.invalidateReports(resolvedProfile);
+        return jsonOk(200, finalResult);
       }),
     },
 
-    // 6. GET /dsh-update-helper/api/snapshots
+    // 7. GET /dsh-update-helper/api/snapshots
     {
       method: 'GET',
       path: API_ROUTES.SNAPSHOTS,
@@ -2021,7 +2220,7 @@ export function createHostHttpRoutes(
       }),
     },
 
-    // 7. POST /dsh-update-helper/api/snapshots
+    // 8. POST /dsh-update-helper/api/snapshots
     {
       method: 'POST',
       path: API_ROUTES.SNAPSHOTS,
@@ -2042,7 +2241,7 @@ export function createHostHttpRoutes(
       }),
     },
 
-    // 8. POST /dsh-update-helper/api/rollback
+    // 9. POST /dsh-update-helper/api/rollback
     {
       method: 'POST',
       path: API_ROUTES.ROLLBACK,
@@ -2088,7 +2287,7 @@ export function createHostHttpRoutes(
       }),
     },
 
-    // 9. POST /dsh-update-helper/api/plan
+    // 10. POST /dsh-update-helper/api/plan
     {
       method: 'POST',
       path: API_ROUTES.PLAN,
@@ -2186,7 +2385,7 @@ export function createHostHttpRoutes(
       }),
     },
 
-    // 10. POST /dsh-update-helper/api/apply
+    // 11. POST /dsh-update-helper/api/apply
     {
       method: 'POST',
       path: API_ROUTES.APPLY,
@@ -2218,7 +2417,7 @@ export function createHostHttpRoutes(
       }),
     },
 
-    // 11. GET /dsh-update-helper/api/execution-state
+    // 12. GET /dsh-update-helper/api/execution-state
     {
       method: 'GET',
       path: API_ROUTES.EXECUTION_STATE,
@@ -2227,6 +2426,31 @@ export function createHostHttpRoutes(
         const tx = requireTx(deps.tx);
         const executionState = await tx.getExecutionState();
         return jsonOk(200, { executionState });
+      }),
+    },
+
+    // 13. POST /dsh-update-helper/api/pending-plan/cancel
+    {
+      method: 'POST',
+      path: API_ROUTES.PENDING_PLAN_CANCEL,
+      auth: 'required',
+      handler: wrapRouteHandler(deps, async (req) => {
+        const tx = requireTx(deps.tx);
+        if (typeof tx.cancelPendingDesktopHandoff !== 'function') {
+          throw new HttpApiError(
+            503,
+            'SERVICE_UNAVAILABLE',
+            'Cancelling pending Desktop handoff plans is not available on the current TransactionService.',
+          );
+        }
+        const body = parseBodyObject(req.body, true);
+        const profile = parseOptionalProfile(body.profile);
+        const result = await tx.cancelPendingDesktopHandoff({
+          ...(profile !== undefined ? { profile } : {}),
+          approvedByUser: true,
+        });
+        state.invalidateReports(result.profile || profile);
+        return jsonOk(200, result);
       }),
     },
   ];

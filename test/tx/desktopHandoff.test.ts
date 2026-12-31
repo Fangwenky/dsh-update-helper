@@ -10,13 +10,14 @@ import {
 } from '../../src/core/index.js';
 import { createUpgradePlan, readExecutionState } from '../../src/tx/cliSupervisor.js';
 import {
+  cancelPendingDesktopHandoff,
   checkPendingDesktopPlan,
   executeDesktopHandoff,
   hasDesktopVersionProgressed,
   resumePendingDesktopPlan,
 } from '../../src/tx/desktopHandoff.js';
 import { listQuarantined } from '../../src/tx/quarantineStore.js';
-import type { CommandRunner } from '../../src/tx/rollback.js';
+import { type CommandRunner, TransactionServiceError } from '../../src/tx/rollback.js';
 
 function makeDesktopEnv(dshHomeDir: string, dshVersion = '0.3.2'): HostEnvironmentInfo {
   return {
@@ -221,5 +222,144 @@ describe('tx/desktopHandoff', () => {
     expect(hasDesktopVersionProgressed('0.4.0', '0.3.2', '0.4.0-alpha.1')).toBe(true);
     expect(hasDesktopVersionProgressed('0.3.2', '0.3.2', '0.4.0-alpha.1')).toBe(false);
     expect(hasDesktopVersionProgressed('0.3.1', '0.4.0', '0.3.2')).toBe(true);
+  });
+
+  it('[P0-3] preserves quarantine markers and records for incompatible plugins when Desktop first-boot resume fails and auto-rolls back', async () => {
+    const env = makeDesktopEnv(tmpDir, '0.3.2');
+    const plan = await createUpgradePlan(
+      tmpDir,
+      {
+        reportId: 'rep-desktop-p0-3',
+        profile: 'desktop',
+        targetDshVersion: '0.4.0-rc.2',
+        actions: [
+          {
+            id: 'blocking-plugin',
+            packageName: 'blocking-plugin',
+            action: 'quarantine',
+            currentVersion: '0.9.0',
+            reason: 'Incompatible with 0.4.0-rc.2',
+          },
+          {
+            id: 'co-upgrade-plugin',
+            packageName: 'co-upgrade-plugin',
+            action: 'co-upgrade',
+            currentVersion: '1.0.0',
+            targetVersion: '2.1.0',
+            source: 'npm',
+          },
+        ],
+      },
+      env,
+    );
+
+    const handoff = await executeDesktopHandoff({ dshHomeDir: tmpDir, plan, env });
+    expect(handoff.phase).toBe('awaiting-desktop-restart');
+    expect((await listQuarantined(tmpDir, 'desktop')).map((r) => r.packageName)).toEqual([
+      'blocking-plugin',
+    ]);
+
+    // Simulate failed co-upgrade on first boot of upgraded Desktop v0.4.0-rc.2
+    const failingRunner: CommandRunner = vi.fn(async (_bin, args) => {
+      if (args.includes('add')) {
+        return { stdout: '', stderr: 'E404 registry failure', exitCode: 1 };
+      }
+      return { stdout: 'ok', stderr: '', exitCode: 0 };
+    });
+
+    const resumed = await resumePendingDesktopPlan({
+      dshHomeDir: tmpDir,
+      currentDshVersion: '0.4.0-rc.2',
+      platform: 'darwin',
+      commandRunner: failingRunner,
+    });
+
+    expect(resumed?.phase).toBe('rolled-back');
+    expect(resumed?.currentLogLine).toContain('Preserved quarantine');
+    expect(await checkPendingDesktopPlan(tmpDir)).toBeNull();
+
+    // Critical P0-3 invariant: blocking-plugin MUST stay quarantined in BOTH quarantine store AND cordis.patch.yml!
+    const stillQuarantined = await listQuarantined(tmpDir, 'desktop');
+    expect(stillQuarantined.map((r) => r.packageName)).toEqual(['blocking-plugin']);
+
+    const control = resolveProfileControlFiles(tmpDir, 'desktop');
+    const cordisYaml = await fs.promises.readFile(control.cordisPatch, 'utf8');
+    expect(cordisYaml).toContain('dsh-update-helper:quarantine:blocking-plugin');
+    expect(cordisYaml).toContain('disabled: true');
+  });
+
+  it('[P0-6] cancelPendingDesktopHandoff rolls back pre-handoff snapshot, unquarantines plugins, clears pending-plan.json, and converges execution-state.json', async () => {
+    const env = makeDesktopEnv(tmpDir, '0.3.2');
+    const plan = await createUpgradePlan(
+      tmpDir,
+      {
+        reportId: 'rep-desktop-cancel',
+        profile: 'desktop',
+        targetDshVersion: '0.4.0-rc.2',
+        actions: [
+          {
+            id: 'blocking-plugin',
+            packageName: 'blocking-plugin',
+            action: 'quarantine',
+            currentVersion: '0.9.0',
+            reason: 'Incompatible',
+          },
+        ],
+      },
+      env,
+    );
+
+    const handoff = await executeDesktopHandoff({ dshHomeDir: tmpDir, plan, env });
+    expect(handoff.phase).toBe('awaiting-desktop-restart');
+    expect(await listQuarantined(tmpDir, 'desktop')).toHaveLength(1);
+
+    const cancelResult = await cancelPendingDesktopHandoff({
+      dshHomeDir: tmpDir,
+      profile: 'desktop',
+    });
+
+    expect(cancelResult.cancelled).toBe(true);
+    expect(cancelResult.planId).toBe(plan.planId);
+    expect(cancelResult.profile).toBe('desktop');
+    expect(cancelResult.restoredFromSnapshot).toBe(true);
+
+    // Pre-quarantined plugin restored, pending-plan removed, execution state converged to rolled-back
+    expect(await listQuarantined(tmpDir, 'desktop')).toEqual([]);
+    expect(await checkPendingDesktopPlan(tmpDir)).toBeNull();
+    expect((await readExecutionState(tmpDir))?.phase).toBe('rolled-back');
+
+    const control = resolveProfileControlFiles(tmpDir, 'desktop');
+    const cordisYaml = await fs.promises.readFile(control.cordisPatch, 'utf8');
+    expect(cordisYaml).not.toContain('dsh-update-helper:quarantine:blocking-plugin');
+
+    // Second cancel throws PENDING_PLAN_NOT_FOUND
+    await expect(
+      cancelPendingDesktopHandoff({ dshHomeDir: tmpDir, profile: 'desktop' }),
+    ).rejects.toThrow(TransactionServiceError);
+    await expect(
+      cancelPendingDesktopHandoff({ dshHomeDir: tmpDir, profile: 'desktop' }),
+    ).rejects.toMatchObject({ code: 'PENDING_PLAN_NOT_FOUND' });
+
+    // Non-awaiting pending plan throws PENDING_PLAN_NOT_CANCELLABLE
+    const helperPaths = resolveUpdateHelperPaths(tmpDir);
+    await fs.promises.writeFile(
+      helperPaths.pendingPlanFile,
+      JSON.stringify({
+        planId: 'plan-resuming',
+        snapshotId: handoff.snapshotId,
+        createdAt: '2026-04-01T00:00:00.000Z',
+        updatedAt: '2026-04-01T00:00:00.000Z',
+        profile: 'desktop',
+        fromDshVersion: '0.3.2',
+        targetDshVersion: '0.4.0-rc.2',
+        coUpgradePlugins: [],
+        quarantinedPlugins: [],
+        status: 'resuming',
+      }),
+      'utf8',
+    );
+    await expect(
+      cancelPendingDesktopHandoff({ dshHomeDir: tmpDir, profile: 'desktop' }),
+    ).rejects.toMatchObject({ code: 'PENDING_PLAN_NOT_CANCELLABLE' });
   });
 });

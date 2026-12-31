@@ -1082,4 +1082,187 @@ describe('PreflightEngine (PreflightService)', () => {
     const local = summary.report.plugins.find((p) => p.packageName === 'daily-local-plugin');
     expect(local?.availableUpdate).toBeUndefined();
   });
+
+  it('[P0-1] puts blocking high-severity static scan reason first even when SemVer peerDependencies satisfy target DSH', async () => {
+    const tmp = createTempDir('dsh-preflight-p0-1-');
+    const dshHome = path.join(tmp, 'dsh-home');
+    const profileDir = path.join(dshHome, 'profiles', 'desktop');
+    const fakeInstallDir = path.join(tmp, 'install');
+
+    writeFile(
+      fakeInstallDir,
+      'package.json',
+      JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.3.2' }),
+    );
+    writeFile(
+      profileDir,
+      'package.json',
+      JSON.stringify({
+        name: 'dsh-profile-desktop',
+        dependencies: { 'dsh-context': '^0.47.0' },
+      }),
+    );
+    writeFile(
+      profileDir,
+      'node_modules/dsh-context/package.json',
+      JSON.stringify({
+        name: 'dsh-context',
+        version: '0.47.0',
+        peerDependencies: {
+          '@deepseek-ai/dsh': '>=0.3.0 <0.5.0',
+          '@deepseek-ai/dsh-agent': '>=0.3.0 <0.5.0',
+          '@deepseek-ai/dsh-core': '>=0.3.0 <0.5.0',
+        },
+      }),
+    );
+    writeFile(
+      profileDir,
+      'node_modules/dsh-context/index.js',
+      "export function apply(ctx) { ctx.on('ready', () => {}, true); }\n",
+    );
+
+    const engine = createPreflightEngine({
+      dshHomeDir: dshHome,
+      hostDetectorDeps: {
+        platform: process.platform,
+        execPath: process.execPath,
+        versions: { node: '22.15.0' },
+        hostDshVersion: '0.3.2',
+        installDir: fakeInstallDir,
+        resolveDshPackageJsonPath: () => path.join(fakeInstallDir, 'package.json'),
+      },
+      registryClient: new RegistryClient({
+        fetchImpl: async () => ({ ok: false, status: 404, json: async () => ({}) }),
+      }),
+      communityCatalog: new CommunityCatalogClient({
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => [] }),
+      }),
+    });
+
+    const report = await engine.runPreflight({
+      targetDshVersion: '0.4.0-rc.2',
+      profile: 'desktop',
+      offline: true,
+    });
+
+    const ctxPlugin = report.plugins.find((p) => p.packageName === 'dsh-context');
+    expect(ctxPlugin).toBeDefined();
+    expect(ctxPlugin?.risk).toBe('blocking');
+    expect(ctxPlugin?.reasons[0]).toMatch(/^Static scan \[cordis-ctx-on-boolean-third-arg\]/);
+    expect(ctxPlugin?.reasons[0]).not.toContain('satisfy target DSH');
+    expect(ctxPlugin?.reasons.some((r) => r.includes('satisfy target DSH'))).toBe(true);
+  });
+
+  it('[P0-5] detects upstream updates for GitHub plugins with legacy #semver: or +build specs', async () => {
+    const tmp = createTempDir('dsh-preflight-p0-5-');
+    const dshHome = path.join(tmp, 'dsh-home');
+    const profileDir = path.join(dshHome, 'profiles', 'desktop');
+    const fakeInstallDir = path.join(tmp, 'install');
+    const makeJsonResponse = (body: unknown, status = 200) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      json: async () => body,
+      text: async () => JSON.stringify(body),
+    });
+
+    writeFile(
+      fakeInstallDir,
+      'package.json',
+      JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.3.2' }),
+    );
+    writeFile(
+      profileDir,
+      'package.json',
+      JSON.stringify({
+        name: 'dsh-profile-desktop',
+        dependencies: {
+          'gh-semver-plugin': 'github:Alice/Semver-Plugin#semver:^1.0.0',
+          'gh-build-plugin': 'github:Bob/Build-Plugin#v1.0.0+build.1',
+        },
+      }),
+    );
+    writeFile(
+      profileDir,
+      'node_modules/gh-semver-plugin/package.json',
+      JSON.stringify({
+        name: 'gh-semver-plugin',
+        version: '1.0.0',
+        engines: { dsh: '>=0.3.0 <0.4.0-0' },
+      }),
+    );
+    writeFile(
+      profileDir,
+      'node_modules/gh-build-plugin/package.json',
+      JSON.stringify({
+        name: 'gh-build-plugin',
+        version: '1.0.0',
+        engines: { dsh: '>=0.3.0 <0.4.0-0' },
+      }),
+    );
+
+    const registryClient = new RegistryClient({
+      fetchImpl: async (url) => {
+        const href = String(url);
+        if (href.includes('repos/Alice/Semver-Plugin/releases/latest')) {
+          return makeJsonResponse({
+            tag_name: 'v2.0.0',
+            published_at: '2026-07-01T00:00:00.000Z',
+          });
+        }
+        if (href.includes('raw.githubusercontent.com/Alice/Semver-Plugin/v2.0.0/package.json')) {
+          return makeJsonResponse({
+            name: 'gh-semver-plugin',
+            version: '2.0.0',
+            engines: { dsh: '>=0.4.0-rc.1 <0.5.0' },
+          });
+        }
+        if (href.includes('repos/Bob/Build-Plugin/releases/latest')) {
+          return makeJsonResponse({
+            tag_name: 'v2.1.0',
+            published_at: '2026-07-01T00:00:00.000Z',
+          });
+        }
+        if (href.includes('raw.githubusercontent.com/Bob/Build-Plugin/v2.1.0/package.json')) {
+          return makeJsonResponse({
+            name: 'gh-build-plugin',
+            version: '2.1.0',
+            engines: { dsh: '>=0.4.0-rc.1 <0.5.0' },
+          });
+        }
+        return makeJsonResponse({}, 404);
+      },
+    });
+
+    const engine = createPreflightEngine({
+      dshHomeDir: dshHome,
+      registryClient,
+      communityCatalog: new CommunityCatalogClient({
+        fetchImpl: async () => makeJsonResponse([], 200),
+      }),
+      hostDetectorDeps: {
+        platform: process.platform,
+        execPath: process.execPath,
+        versions: { node: '22.15.0' },
+        hostDshVersion: '0.3.2',
+        installDir: fakeInstallDir,
+        resolveDshPackageJsonPath: () => path.join(fakeInstallDir, 'package.json'),
+      },
+    });
+
+    const report = await engine.runPreflight({
+      targetDshVersion: '0.4.0-rc.2',
+      profile: 'desktop',
+      offline: false,
+    });
+
+    const semverPlugin = report.plugins.find((p) => p.packageName === 'gh-semver-plugin');
+    expect(semverPlugin?.risk).toBe('co-upgrade-available');
+    expect(semverPlugin?.coUpgradeCandidate?.version).toBe('2.0.0');
+    expect(semverPlugin?.coUpgradeCandidate?.githubSpec).toBe('github:Alice/Semver-Plugin#v2.0.0');
+
+    const buildPlugin = report.plugins.find((p) => p.packageName === 'gh-build-plugin');
+    expect(buildPlugin?.risk).toBe('co-upgrade-available');
+    expect(buildPlugin?.coUpgradeCandidate?.version).toBe('2.1.0');
+    expect(buildPlugin?.coUpgradeCandidate?.githubSpec).toBe('github:Bob/Build-Plugin#v2.1.0');
+  });
 });

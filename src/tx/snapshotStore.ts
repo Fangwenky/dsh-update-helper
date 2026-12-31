@@ -349,9 +349,9 @@ async function collectActiveProtectedSnapshotIds(dshHomeDir: string): Promise<Se
 }
 
 /**
- * Creates a zero-secret, `< 100 KB` (hard capped at 512 KB/file, 1 MB total) atomic control-plane
- * snapshot with `0o700` directory permissions, `O_NOFOLLOW` symlink rejection, SHA-256 checksums,
- * and automatic 10-snapshot rotation.
+ * Creates a zero-secret, atomic control-plane snapshot (hard capped at 512 KB per standard file,
+ * 4 MiB for `pnpm-lock.yaml`, and 8 MiB total) with `0o700` directory permissions, `O_NOFOLLOW`
+ * symlink rejection, SHA-256 checksums, and automatic 10-snapshot rotation.
  */
 export async function createSnapshot(params: CreateSnapshotParams): Promise<SnapshotManifest> {
   const safeProfile = validateSafeIdentifier(params.profile, 'profile');

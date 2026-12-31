@@ -221,6 +221,25 @@ function extractGitHubOwnerRepoRef(
 }
 
 /**
+ * Extracts and validates the `owner/repo` identity from any supported GitHub dependency specifier
+ * (`github:owner/repo(#ref)?`, `git@github.com:owner/repo(.git)?(#ref)?`,
+ * `(git+)?https://github.com/owner/repo(.git)?(#ref)?`, or `codeload.github.com`), even when an
+ * installed spec carries a legacy ref such as `#semver:^1.0.0` or `#v1.0.0+build.1`.
+ */
+export function extractValidatedGitHubOwnerRepo(depSpec: string): string | null {
+  const parsed = extractGitHubOwnerRepoRef(depSpec);
+  if (!parsed) {
+    return null;
+  }
+  try {
+    validateGitHubPluginSpec(`github:${parsed.ownerRepo}`);
+    return parsed.ownerRepo;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Normalizes any supported GitHub dependency specifier (`github:owner/repo(#ref)?`,
  * `git@github.com:owner/repo(.git)?(#ref)?`, `(git+)?https://github.com/owner/repo(.git)?(#ref)?`,
  * or `https://codeload.github.com/owner/repo/.../<ref>`) into a validated `github:owner/repo(#ref)?` spec.

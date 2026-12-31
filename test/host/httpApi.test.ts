@@ -260,6 +260,15 @@ function createMockServices() {
     })),
     checkPendingDesktopPlan: vi.fn(async () => null),
     resumePendingDesktopPlan: vi.fn(async () => null),
+    cancelPendingDesktopHandoff: vi.fn(async (input) => ({
+      cancelled: true,
+      planId: plan.planId,
+      profile: input?.profile ?? 'web',
+      snapshotId: snapshot.snapshotId,
+      restoredFromSnapshot: true,
+      restoredPlugins: ['legacy-plugin'],
+      warnings: [],
+    })),
   };
 
   return { preflight, tx, snapshot, plan, executionState, rollbackResult };
@@ -286,11 +295,11 @@ function sameOriginReq(
 }
 
 describe('Host HTTP API routes & auth contract', () => {
-  it('registers all 12 canonical routes with auth: required on every route', () => {
+  it('registers all 13 canonical routes with auth: required on every route', () => {
     const { preflight, tx } = createMockServices();
     const routes = createHostHttpRoutes({ preflight, tx });
 
-    expect(routes).toHaveLength(12);
+    expect(routes).toHaveLength(13);
     for (const route of routes) {
       expect(route.auth).toBe('required');
       expect(route.path.startsWith('/dsh-update-helper/api/')).toBe(true);
@@ -310,6 +319,7 @@ describe('Host HTTP API routes & auth contract', () => {
       `POST ${API_ROUTES.PLAN}`,
       `POST ${API_ROUTES.APPLY}`,
       `GET ${API_ROUTES.EXECUTION_STATE}`,
+      `POST ${API_ROUTES.PENDING_PLAN_CANCEL}`,
     ]);
   });
 
@@ -434,6 +444,54 @@ describe('Host HTTP API routes & auth contract', () => {
       pinned: true,
     });
 
+    vi.mocked(tx.listQuarantined).mockResolvedValueOnce([
+      {
+        id: 'legacy-plugin',
+        packageName: 'legacy-plugin',
+        displayName: 'Legacy Plugin',
+        previousVersion: '1.0.0',
+        previousEnabled: true,
+        quarantinedAt: '2026-12-26T05:00:00.000Z',
+        reason: 'Incompatible',
+        targetDshVersion: '0.4.0-alpha.1',
+      },
+    ]);
+    vi.mocked(preflight.runPreflight).mockResolvedValueOnce({
+      ...createMockReport('web'),
+      plugins: [
+        ...createMockReport('web').plugins,
+        {
+          id: 'legacy-plugin',
+          packageName: 'legacy-plugin',
+          displayName: 'Legacy Plugin',
+          source: 'npm',
+          currentVersion: '1.0.0',
+          enabled: false,
+          pinned: false,
+          quarantined: true,
+          fiberState: 'disabled',
+          risk: 'blocking',
+          reasons: ['Incompatible'],
+          evidenceBadges: ['engines.dsh'],
+          declaredDshRange: '>=0.2.1 <0.4.0',
+          availableUpdate: {
+            latestCompatibleVersion: '2.0.0',
+            latestVersion: '2.0.0',
+            source: 'npm',
+            compatibleWithCurrentDsh: true,
+          },
+          staticHits: [],
+          warnings: {
+            hasNativeAddon: false,
+            hasDoubleMount: false,
+            shadowsCorePackages: [],
+            overridesPresetOrProjection: false,
+          },
+          recommendedAction: 'quarantine',
+        },
+      ],
+    });
+
     const restoreRes = await dispatchHostHttpRequest(
       routes,
       sameOriginReq('POST', API_ROUTES.QUARANTINE_RESTORE, {
@@ -447,6 +505,12 @@ describe('Host HTTP API routes & auth contract', () => {
       profile: 'web',
       packageNames: ['legacy-plugin'],
       upgradeBeforeRestore: true,
+      upgradeTargets: {
+        'legacy-plugin': {
+          targetVersion: '2.0.0',
+          source: 'npm',
+        },
+      },
     });
 
     const listSnapRes = await dispatchHostHttpRequest(
@@ -653,10 +717,10 @@ describe('Host HTTP API routes & auth contract', () => {
       { preflight, tx },
     );
 
-    expect(registered).toHaveLength(12);
+    expect(registered).toHaveLength(13);
     teardown();
     teardown(); // idempotent
-    expect(disposeCalls).toHaveLength(12);
+    expect(disposeCalls).toHaveLength(13);
   });
 
   it('supports explicit allowedOrigins (including Electron custom protocols) over Sec-Fetch-Site while rejecting file://, trailing slashes, and no-cors (P1-1, P2-2)', async () => {
@@ -3033,6 +3097,363 @@ describe('Host HTTP API routes & auth contract', () => {
       profile: 'desktop',
       plugins: [{ packageName: 'rc-plugin', targetVersion: '1.90.0-rc.3', source: 'npm' }],
       approvedByUser: true,
+    });
+  });
+
+  it('[P0-4] quarantine-restore with upgradeBeforeRestore verifies online compatibility, forwards GitHub spec, and blocks incompatible/offline restores', async () => {
+    const { preflight, tx } = createMockServices();
+    const state = createHostRuntimeState();
+    const routes = createHostHttpRoutes({ preflight, tx, state });
+    vi.mocked(tx.listQuarantined).mockResolvedValue([
+      {
+        id: 'broken-plugin',
+        packageName: 'broken-plugin',
+        displayName: 'Broken Plugin',
+        previousVersion: '1.0.0',
+        previousEnabled: true,
+        quarantinedAt: '2026-12-26T05:00:00.000Z',
+        reason: 'Incompatible',
+        targetDshVersion: '0.4.0-rc.2',
+      },
+      {
+        id: 'gh-plugin',
+        packageName: 'gh-plugin',
+        displayName: 'GH Plugin',
+        previousVersion: '1.0.0',
+        previousEnabled: true,
+        quarantinedAt: '2026-12-26T05:00:00.000Z',
+        reason: 'Incompatible',
+        targetDshVersion: '0.4.0-rc.2',
+      },
+    ]);
+
+    // 1. No compatible update for quarantined plugin -> 409 INCOMPATIBLE_PLUGIN_UPDATE (refuses blind latest)
+    vi.mocked(preflight.runPreflight).mockResolvedValueOnce({
+      ...createMockReport('desktop'),
+      env: { ...createMockEnv('desktop'), dshVersion: '0.4.0-rc.2' },
+      targetDshVersion: '0.4.0-rc.2',
+      plugins: [
+        {
+          id: 'broken-plugin',
+          packageName: 'broken-plugin',
+          displayName: 'Broken Plugin',
+          source: 'npm',
+          currentVersion: '1.0.0',
+          enabled: false,
+          pinned: false,
+          quarantined: true,
+          fiberState: 'disabled',
+          risk: 'blocking',
+          reasons: ['Requires dsh <0.4.0'],
+          evidenceBadges: ['engines.dsh'],
+          declaredDshRange: '<0.4.0',
+          availableUpdate: {
+            latestVersion: '1.5.0',
+            source: 'npm',
+            compatibleWithCurrentDsh: false,
+            incompatibilityReason: 'Latest 1.5.0 still requires dsh <0.4.0.',
+          },
+          staticHits: [],
+          warnings: {
+            hasNativeAddon: false,
+            hasDoubleMount: false,
+            shadowsCorePackages: [],
+            overridesPresetOrProjection: false,
+          },
+          recommendedAction: 'quarantine',
+        },
+      ],
+    });
+
+    const rejectedRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.QUARANTINE_RESTORE, {
+        profile: 'desktop',
+        packageName: 'broken-plugin',
+        upgradeBeforeRestore: true,
+      }),
+    );
+    expect(rejectedRes.status).toBe(409);
+    expect((rejectedRes.body as { error: { code: string } }).error.code).toBe(
+      'INCOMPATIBLE_PLUGIN_UPDATE',
+    );
+    expect(tx.restoreQuarantined).not.toHaveBeenCalled();
+
+    // 2. Offline degraded preflight -> 503 COMPATIBILITY_CHECK_UNAVAILABLE
+    state.invalidateReports('desktop');
+    vi.mocked(preflight.runPreflight).mockResolvedValueOnce({
+      ...createMockReport('desktop'),
+      offlineDegraded: true,
+    });
+    const offlineRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.QUARANTINE_RESTORE, {
+        profile: 'desktop',
+        packageName: 'gh-plugin',
+        upgradeBeforeRestore: true,
+      }),
+    );
+    expect(offlineRes.status).toBe(503);
+    expect((offlineRes.body as { error: { code: string } }).error.code).toBe(
+      'COMPATIBILITY_CHECK_UNAVAILABLE',
+    );
+
+    // 3. Verified compatible GitHub candidate -> forwards source: 'github' and githubSpec to tx.restoreQuarantined
+    state.invalidateReports('desktop');
+    vi.mocked(preflight.runPreflight).mockResolvedValueOnce({
+      ...createMockReport('desktop'),
+      env: { ...createMockEnv('desktop'), dshVersion: '0.4.0-rc.2' },
+      targetDshVersion: '0.4.0-rc.2',
+      plugins: [
+        {
+          id: 'gh-plugin',
+          packageName: 'gh-plugin',
+          displayName: 'GH Plugin',
+          source: 'github',
+          currentVersion: '1.0.0',
+          enabled: false,
+          pinned: false,
+          quarantined: true,
+          fiberState: 'disabled',
+          risk: 'co-upgrade-available',
+          reasons: ['Requires dsh <0.4.0'],
+          evidenceBadges: ['engines.dsh'],
+          declaredDshRange: '<0.4.0',
+          coUpgradeCandidate: {
+            version: '2.0.0',
+            source: 'github',
+            githubRef: 'v2.0.0',
+            githubSpec: 'github:Alice/GH-Plugin#v2.0.0',
+          },
+          staticHits: [],
+          warnings: {
+            hasNativeAddon: false,
+            hasDoubleMount: false,
+            shadowsCorePackages: [],
+            overridesPresetOrProjection: false,
+          },
+          recommendedAction: 'co-upgrade',
+        },
+      ],
+    });
+
+    const ghRestoreRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.QUARANTINE_RESTORE, {
+        profile: 'desktop',
+        packageName: 'gh-plugin',
+        upgradeBeforeRestore: true,
+      }),
+    );
+    expect(ghRestoreRes.status).toBe(200);
+    expect(tx.restoreQuarantined).toHaveBeenCalledWith({
+      profile: 'desktop',
+      packageNames: ['gh-plugin'],
+      upgradeBeforeRestore: true,
+      upgradeTargets: {
+        'gh-plugin': {
+          targetVersion: '2.0.0',
+          source: 'github',
+          githubSpec: 'github:Alice/GH-Plugin#v2.0.0',
+        },
+      },
+    });
+  });
+
+  it('[P0-6] POST /api/pending-plan/cancel cancels active Desktop handoff and maps 404/409 domain errors cleanly', async () => {
+    const { preflight, tx } = createMockServices();
+    const routes = createHostHttpRoutes({ preflight, tx });
+
+    const okRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.PENDING_PLAN_CANCEL, { profile: 'desktop' }),
+    );
+    expect(okRes.status).toBe(200);
+    expect(tx.cancelPendingDesktopHandoff).toHaveBeenCalledWith({
+      profile: 'desktop',
+      approvedByUser: true,
+    });
+
+    const cancelSpy = tx.cancelPendingDesktopHandoff;
+    if (!cancelSpy) {
+      throw new Error('Expected cancelPendingDesktopHandoff mock');
+    }
+
+    vi.mocked(cancelSpy).mockRejectedValueOnce(
+      Object.assign(new Error('No pending plan'), { code: 'PENDING_PLAN_NOT_FOUND' }),
+    );
+    const notFoundRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.PENDING_PLAN_CANCEL, { profile: 'desktop' }),
+    );
+    expect(notFoundRes.status).toBe(404);
+    expect((notFoundRes.body as { error: { code: string } }).error.code).toBe(
+      'PENDING_PLAN_NOT_FOUND',
+    );
+
+    vi.mocked(cancelSpy).mockRejectedValueOnce(
+      Object.assign(new Error('Plan already resuming'), { code: 'PENDING_PLAN_NOT_CANCELLABLE' }),
+    );
+    const conflictRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.PENDING_PLAN_CANCEL, { profile: 'desktop' }),
+    );
+    expect(conflictRes.status).toBe(409);
+    expect((conflictRes.body as { error: { code: string } }).error.code).toBe(
+      'PENDING_PLAN_NOT_CANCELLABLE',
+    );
+  });
+
+  it('[Round2 P0-1, P1-3, P2-4] quarantine-restore fails closed without preflight, refreshes stale cache online, and reports non-quarantined packages cleanly', async () => {
+    // 1. [P0-1]: !deps.preflight + upgradeBeforeRestore: true MUST fail closed with 503
+    const { tx: txWithoutPreflight } = createMockServices();
+    const routesNoPreflight = createHostHttpRoutes({ tx: txWithoutPreflight });
+    const noPreflightRes = await dispatchHostHttpRequest(
+      routesNoPreflight,
+      sameOriginReq('POST', API_ROUTES.QUARANTINE_RESTORE, {
+        profile: 'desktop',
+        packageName: 'legacy-plugin',
+        upgradeBeforeRestore: true,
+      }),
+    );
+    expect(noPreflightRes.status).toBe(503);
+    expect((noPreflightRes.body as { error: { code: string } }).error.code).toBe(
+      'COMPATIBILITY_CHECK_UNAVAILABLE',
+    );
+    expect(txWithoutPreflight.restoreQuarantined).not.toHaveBeenCalled();
+
+    // 2. [P2-4]: Non-quarantined package returns 200 with clear failure (not 409 INCOMPATIBLE_PLUGIN_UPDATE)
+    const { preflight, tx } = createMockServices();
+    const state = createHostRuntimeState();
+    const routes = createHostHttpRoutes({ preflight, tx, state });
+    vi.mocked(tx.listQuarantined).mockResolvedValueOnce([]);
+
+    const nonQuarRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.QUARANTINE_RESTORE, {
+        profile: 'desktop',
+        packageName: 'not-quarantined-plugin',
+        upgradeBeforeRestore: true,
+      }),
+    );
+    expect(nonQuarRes.status).toBe(200);
+    expect(nonQuarRes.body).toEqual({
+      restored: [],
+      failed: [
+        {
+          packageName: 'not-quarantined-plugin',
+          error:
+            'Plugin "not-quarantined-plugin" is not currently quarantined in profile "desktop".',
+        },
+      ],
+    });
+    expect(preflight.runPreflight).not.toHaveBeenCalled();
+    expect(tx.restoreQuarantined).not.toHaveBeenCalled();
+
+    // 3. [P1-3]: Stale cached report in state MUST NOT be trusted; always calls fresh online preflight
+    state.recordReport({
+      ...createMockReport('desktop'),
+      env: { ...createMockEnv('desktop'), dshVersion: '0.3.2' },
+      targetDshVersion: '0.4.0-rc.2',
+      plugins: [
+        {
+          id: 'stale-plugin',
+          packageName: 'stale-plugin',
+          displayName: 'Stale Plugin',
+          source: 'npm',
+          currentVersion: '1.0.0',
+          enabled: false,
+          pinned: false,
+          quarantined: true,
+          fiberState: 'disabled',
+          risk: 'blocking',
+          reasons: ['Stale cached report says no update'],
+          evidenceBadges: ['engines.dsh'],
+          declaredDshRange: '<0.4.0-0',
+          staticHits: [],
+          warnings: {
+            hasNativeAddon: false,
+            hasDoubleMount: false,
+            shadowsCorePackages: [],
+            overridesPresetOrProjection: false,
+          },
+          recommendedAction: 'quarantine',
+        },
+      ],
+    });
+    vi.mocked(tx.listQuarantined).mockResolvedValueOnce([
+      {
+        id: 'stale-plugin',
+        packageName: 'stale-plugin',
+        displayName: 'Stale Plugin',
+        previousVersion: '1.0.0',
+        previousEnabled: true,
+        quarantinedAt: '2026-12-26T05:00:00.000Z',
+        reason: 'Incompatible',
+        targetDshVersion: '0.4.0-rc.2',
+      },
+    ]);
+    vi.mocked(preflight.runPreflight).mockResolvedValueOnce({
+      ...createMockReport('desktop'),
+      env: { ...createMockEnv('desktop'), dshVersion: '0.4.0-rc.2' },
+      targetDshVersion: '0.4.0-rc.2',
+      plugins: [
+        {
+          id: 'stale-plugin',
+          packageName: 'stale-plugin',
+          displayName: 'Stale Plugin',
+          source: 'npm',
+          currentVersion: '1.0.0',
+          enabled: false,
+          pinned: false,
+          quarantined: true,
+          fiberState: 'disabled',
+          risk: 'co-upgrade-available',
+          reasons: ['Requires dsh <0.4.0-0'],
+          evidenceBadges: ['engines.dsh'],
+          declaredDshRange: '<0.4.0-0',
+          availableUpdate: {
+            latestCompatibleVersion: '2.2.0',
+            latestVersion: '2.2.0',
+            source: 'npm',
+            compatibleWithCurrentDsh: true,
+          },
+          staticHits: [],
+          warnings: {
+            hasNativeAddon: false,
+            hasDoubleMount: false,
+            shadowsCorePackages: [],
+            overridesPresetOrProjection: false,
+          },
+          recommendedAction: 'co-upgrade',
+        },
+      ],
+    });
+
+    const freshRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.QUARANTINE_RESTORE, {
+        profile: 'desktop',
+        packageName: 'stale-plugin',
+        upgradeBeforeRestore: true,
+      }),
+    );
+    expect(freshRes.status).toBe(200);
+    expect(preflight.runPreflight).toHaveBeenCalledWith({
+      profile: 'desktop',
+      offline: false,
+      forceRefresh: true,
+    });
+    expect(tx.restoreQuarantined).toHaveBeenCalledWith({
+      profile: 'desktop',
+      packageNames: ['stale-plugin'],
+      upgradeBeforeRestore: true,
+      upgradeTargets: {
+        'stale-plugin': {
+          targetVersion: '2.2.0',
+          source: 'npm',
+        },
+      },
     });
   });
 });

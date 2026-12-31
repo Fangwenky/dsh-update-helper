@@ -35,6 +35,7 @@ import type {
   UserPreferences,
 } from '../core/types.js';
 import {
+  extractValidatedGitHubOwnerRepo,
   normalizeGitHubPluginSpec,
   sanitizeHttpsUrl,
   validateNpmPackageName,
@@ -470,6 +471,17 @@ async function defaultDiscoverPlugins(
         (dshMeta && typeof dshMeta.displayName === 'string' && dshMeta.displayName.trim()) ||
         packageName;
 
+      let githubSpec: string | undefined;
+      if (source === 'github') {
+        githubSpec = normalizeGitHubPluginSpec(depSpec) ?? undefined;
+        if (!githubSpec) {
+          const ownerRepo = extractValidatedGitHubOwnerRepo(depSpec);
+          if (ownerRepo) {
+            githubSpec = `github:${ownerRepo}`;
+          }
+        }
+      }
+
       discovered.push({
         id,
         packageName,
@@ -481,8 +493,7 @@ async function defaultDiscoverPlugins(
         quarantined,
         fiberState,
         installPath,
-        githubSpec:
-          source === 'github' ? (normalizeGitHubPluginSpec(depSpec) ?? undefined) : undefined,
+        githubSpec,
         manifest,
         profileCordisMountCount: patchSummary.mountCountByPackage.get(packageName) ?? 0,
       });
@@ -898,35 +909,45 @@ export class PreflightEngine implements PreflightService {
       const { plugin, isSelfPackage, semverResult, scanResult, hasHighStaticHit } = item;
       const coUpgradeCandidate = coUpgradeMap.get(plugin.packageName);
       const availableUpdate = availableUpdateMap.get(plugin.packageName);
-      const reasons: string[] = [...semverResult.reasons];
+      const blockingReasons: string[] = [];
+      const warningReasons: string[] = [];
+      const infoReasons: string[] = [];
+
+      const isBlockedBySemver = semverResult.status === 'incompatible';
+      if (isBlockedBySemver) {
+        blockingReasons.push(...semverResult.reasons);
+      } else {
+        infoReasons.push(...semverResult.reasons);
+      }
+
       if (isSelfPackage && semverResult.status === 'compatible') {
-        reasons.push('Built-in cross-version compatibility layer for DSH 0.2.x/0.3.x/0.4.x.');
+        infoReasons.push('Built-in cross-version compatibility layer for DSH 0.2.x/0.3.x/0.4.x.');
       }
 
       for (const hit of scanResult.hits) {
         if (hit.severity === 'high') {
-          reasons.push(
+          blockingReasons.push(
             `Static scan [${hit.ruleId}] at ${hit.file}:${hit.line} (${hit.symbolOrPattern}).`,
           );
         } else if (hit.severity === 'medium') {
-          reasons.push(
+          warningReasons.push(
             `Static warning [${hit.ruleId}] at ${hit.file}:${hit.line} (${hit.symbolOrPattern}).`,
           );
         }
       }
 
       if (scanResult.warnings.hasDoubleMount) {
-        reasons.push('Detected potential Cordis double-mount risk in cordis.patch.yml.');
+        warningReasons.push('Detected potential Cordis double-mount risk in cordis.patch.yml.');
       }
       if (scanResult.warnings.overridesPresetOrProjection) {
-        reasons.push('Plugin overrides or registers Preset/Projection extensions.');
+        warningReasons.push('Plugin overrides or registers Preset/Projection extensions.');
       }
 
       let risk: PluginRiskLevel;
-      if (semverResult.status === 'incompatible' || hasHighStaticHit) {
+      if (isBlockedBySemver || hasHighStaticHit) {
         if (coUpgradeCandidate) {
           risk = 'co-upgrade-available';
-          reasons.push(
+          infoReasons.push(
             `Compatible update v${coUpgradeCandidate.version} (${coUpgradeCandidate.source}) is available for DSH ${targetDshVersion}.`,
           );
         } else {
@@ -938,6 +959,8 @@ export class PreflightEngine implements PreflightService {
       } else {
         risk = 'compatible';
       }
+
+      const reasons: string[] = [...blockingReasons, ...warningReasons, ...infoReasons];
 
       let recommendedAction: PluginCompatibilityAssessment['recommendedAction'];
       if (risk === 'co-upgrade-available') {

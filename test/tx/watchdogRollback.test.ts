@@ -389,4 +389,340 @@ describe('tx/watchdog, tx/rollback, safe-mode, doctor & TransactionService', () 
     const doctor = await service.runDoctor({ profile: 'web' });
     expect(doctor.healthy).toBe(true);
   });
+
+  it('[P0-6] standalone executeRollback cleans up same-profile pending-plan.json and converges active execution-state.json', async () => {
+    const control = resolveProfileControlFiles(tmpDir, 'desktop');
+    await fs.promises.mkdir(control.profileDir, { recursive: true });
+    await fs.promises.writeFile(
+      control.packageJson,
+      JSON.stringify({ name: 'desktop-profile', dependencies: { 'demo-plugin': '1.0.0' } }),
+      'utf8',
+    );
+    await fs.promises.writeFile(
+      control.cordisPatch,
+      '- insert:\n    - id: demo-plugin\n      name: demo-plugin\n',
+      'utf8',
+    );
+
+    const snap = await createSnapshot({
+      dshHomeDir: tmpDir,
+      profile: 'desktop',
+      trigger: 'manual',
+      dshVersion: '0.3.2',
+      distribution: 'electron-desktop',
+    });
+
+    const helperPaths = resolveUpdateHelperPaths(tmpDir);
+    await fs.promises.writeFile(
+      helperPaths.pendingPlanFile,
+      JSON.stringify({
+        planId: 'plan-stale-1',
+        snapshotId: snap.snapshotId,
+        createdAt: '2026-04-01T00:00:00.000Z',
+        updatedAt: '2026-04-01T00:00:00.000Z',
+        profile: 'desktop',
+        fromDshVersion: '0.3.2',
+        targetDshVersion: '0.4.0-rc.2',
+        coUpgradePlugins: [],
+        quarantinedPlugins: [],
+        status: 'awaiting-desktop-restart',
+      }),
+      'utf8',
+    );
+    await fs.promises.writeFile(
+      helperPaths.executionStateFile,
+      JSON.stringify({
+        executionId: 'exec-stale-1',
+        planId: 'plan-stale-1',
+        track: 'electron-desktop',
+        profile: 'desktop',
+        fromDshVersion: '0.3.2',
+        targetDshVersion: '0.4.0-rc.2',
+        phase: 'awaiting-desktop-restart',
+        progressPercent: 55,
+        snapshotId: snap.snapshotId,
+        steps: [],
+        startedAt: '2026-04-01T00:00:00.000Z',
+        updatedAt: '2026-04-01T00:00:00.000Z',
+      }),
+      'utf8',
+    );
+
+    const rb = await executeRollback({
+      dshHomeDir: tmpDir,
+      profile: 'desktop',
+      snapshotId: snap.snapshotId,
+      restoreDependencies: false,
+      skipPreRollbackSnapshot: true,
+    });
+    expect(rb.success).toBe(true);
+    expect(fs.existsSync(helperPaths.pendingPlanFile)).toBe(false);
+
+    const execState = JSON.parse(
+      await fs.promises.readFile(helperPaths.executionStateFile, 'utf8'),
+    );
+    expect(execState.phase).toBe('rolled-back');
+    expect(execState.finishedAt).toBeTruthy();
+  });
+
+  it('[P0-4] TransactionService.restoreQuarantined upgrades GitHub and npm quarantined plugins with pre-upgrade snapshot', async () => {
+    const control = resolveProfileControlFiles(tmpDir, 'desktop');
+    await fs.promises.mkdir(control.profileDir, { recursive: true });
+    await fs.promises.writeFile(
+      control.packageJson,
+      JSON.stringify({
+        name: 'desktop-profile',
+        dependencies: {
+          'gh-quar-plugin': 'github:Alice/Gh-Quar#v1.0.0',
+          'npm-quar-plugin': '^1.0.0',
+        },
+      }),
+      'utf8',
+    );
+    await fs.promises.writeFile(control.pnpmLock, 'lockfileVersion: 9.0\n', 'utf8');
+    await fs.promises.writeFile(
+      control.cordisPatch,
+      '- insert:\n    - id: gh-quar-plugin\n      name: gh-quar-plugin\n    - id: npm-quar-plugin\n      name: npm-quar-plugin\n',
+      'utf8',
+    );
+
+    await quarantinePlugins(tmpDir, 'desktop', [
+      {
+        id: 'gh-quar-plugin',
+        packageName: 'gh-quar-plugin',
+        previousVersion: '1.0.0',
+        previousEnabled: true,
+        reason: 'Incompatible',
+        targetDshVersion: '0.4.0-rc.2',
+      },
+      {
+        id: 'npm-quar-plugin',
+        packageName: 'npm-quar-plugin',
+        previousVersion: '1.0.0',
+        previousEnabled: true,
+        reason: 'Incompatible',
+        targetDshVersion: '0.4.0-rc.2',
+      },
+    ]);
+
+    const installedSpecs: string[] = [];
+    const runner: CommandRunner = vi.fn(async (_bin, args) => {
+      const spec = args[args.length - 1];
+      if (spec) installedSpecs.push(spec);
+      return { stdout: 'ok', stderr: '', exitCode: 0 };
+    });
+
+    const service = createTransactionService({
+      dshHomeDir: tmpDir,
+      platform: 'linux',
+      commandRunner: runner,
+      getEnvironment: async (): Promise<HostEnvironmentInfo> => ({
+        platform: 'linux',
+        arch: 'x64',
+        distribution: 'electron-desktop',
+        dshVersion: '0.4.0-rc.2',
+        dshChannel: 'next',
+        installDir: '/opt/dsh',
+        dshHomeDir: tmpDir,
+        activeProfile: 'desktop',
+        profileDir: resolveProfileDir(tmpDir, 'desktop'),
+        availableProfiles: ['desktop'],
+        nodeRuntime: {
+          executablePath: process.execPath,
+          version: process.versions.node,
+          source: 'desktop-bundled',
+        },
+        canSelfUpgradeHostBinary: false,
+        detectedAt: '2026-04-01T00:00:00.000Z',
+      }),
+    });
+
+    expect(await service.listSnapshots({ profile: 'desktop' })).toHaveLength(0);
+
+    const res = await service.restoreQuarantined({
+      profile: 'desktop',
+      packageNames: ['gh-quar-plugin', 'npm-quar-plugin'],
+      upgradeBeforeRestore: true,
+      upgradeTargets: {
+        'gh-quar-plugin': {
+          source: 'github',
+          targetVersion: '2.0.0',
+          githubSpec: 'github:Alice/Gh-Quar#v2.0.0',
+        },
+        'npm-quar-plugin': {
+          source: 'npm',
+          targetVersion: '2.1.0',
+        },
+      },
+    });
+
+    expect(res.failed).toEqual([]);
+    expect(res.restored).toEqual(['gh-quar-plugin', 'npm-quar-plugin']);
+    expect(installedSpecs).toEqual(['github:Alice/Gh-Quar#v2.0.0', 'npm-quar-plugin@2.1.0']);
+    // Automatic pre-upgrade safety snapshot was created once before upgrading
+    expect(await service.listSnapshots({ profile: 'desktop' })).toHaveLength(1);
+    expect(await service.listQuarantined({ profile: 'desktop' })).toEqual([]);
+  });
+
+  it('[Round2 P0-1, P1-1, P2-1] refuses blind npm @latest and unpinned GitHub upgrades in restoreQuarantined, guards snapshot creation failure, and applies fallback quarantine names in rollback', async () => {
+    const control = resolveProfileControlFiles(tmpDir, 'desktop');
+    await fs.promises.mkdir(control.profileDir, { recursive: true });
+    await fs.promises.writeFile(
+      control.packageJson,
+      JSON.stringify({
+        name: 'desktop-profile',
+        dependencies: {
+          'gh-no-target': 'github:Alice/Gh-No-Target#v1.0.0',
+          'npm-no-target': '^1.0.0',
+        },
+      }),
+      'utf8',
+    );
+    await fs.promises.writeFile(control.pnpmLock, 'lockfileVersion: 9.0\n', 'utf8');
+    await fs.promises.writeFile(
+      control.cordisPatch,
+      '- insert:\n    - id: gh-no-target\n      name: gh-no-target\n    - id: npm-no-target\n      name: npm-no-target\n',
+      'utf8',
+    );
+
+    const preSnap = await createSnapshot({
+      dshHomeDir: tmpDir,
+      profile: 'desktop',
+      trigger: 'manual',
+      dshVersion: '0.3.2',
+      distribution: 'electron-desktop',
+    });
+
+    await quarantinePlugins(tmpDir, 'desktop', [
+      {
+        id: 'gh-no-target',
+        packageName: 'gh-no-target',
+        previousVersion: '1.0.0',
+        previousEnabled: true,
+        reason: 'Incompatible',
+        targetDshVersion: '0.4.0-rc.2',
+      },
+      {
+        id: 'npm-no-target',
+        packageName: 'npm-no-target',
+        previousVersion: '1.0.0',
+        previousEnabled: true,
+        reason: 'Incompatible',
+        targetDshVersion: '0.4.0-rc.2',
+      },
+    ]);
+
+    const runner: CommandRunner = vi.fn(async () => ({ stdout: 'ok', stderr: '', exitCode: 0 }));
+    const service = createTransactionService({
+      dshHomeDir: tmpDir,
+      platform: 'linux',
+      commandRunner: runner,
+      getEnvironment: async (): Promise<HostEnvironmentInfo> => ({
+        platform: 'linux',
+        arch: 'x64',
+        distribution: 'electron-desktop',
+        dshVersion: '0.4.0-rc.2',
+        dshChannel: 'next',
+        installDir: '/opt/dsh',
+        dshHomeDir: tmpDir,
+        activeProfile: 'desktop',
+        profileDir: resolveProfileDir(tmpDir, 'desktop'),
+        availableProfiles: ['desktop'],
+        nodeRuntime: {
+          executablePath: process.execPath,
+          version: process.versions.node,
+          source: 'desktop-bundled',
+        },
+        canSelfUpgradeHostBinary: false,
+        detectedAt: '2026-04-01T00:00:00.000Z',
+      }),
+    });
+
+    // 1. [P0-1]: Direct restoreQuarantined({ upgradeBeforeRestore: true }) with NO version target MUST refuse both npm & GitHub blind upgrades
+    const blindRes = await service.restoreQuarantined({
+      profile: 'desktop',
+      packageNames: ['npm-no-target', 'gh-no-target'],
+      upgradeBeforeRestore: true,
+    });
+    expect(blindRes.restored).toEqual([]);
+    expect(blindRes.failed).toHaveLength(2);
+    expect(blindRes.failed[0]?.error).toContain('verified target version');
+    expect(blindRes.failed[1]?.error).toContain('verified target version');
+    expect(runner).not.toHaveBeenCalled();
+    expect(await service.listQuarantined({ profile: 'desktop' })).toHaveLength(2);
+
+    // 1b. [P0-1]: Explicit unpinned github:owner/repo (without #ref) is also rejected
+    const unpinnedGhRes = await service.restoreQuarantined({
+      profile: 'desktop',
+      packageNames: ['gh-no-target'],
+      upgradeBeforeRestore: true,
+      upgradeTargets: {
+        'gh-no-target': {
+          source: 'github',
+          githubSpec: 'github:Alice/Gh-No-Target',
+        },
+      },
+    });
+    expect(unpinnedGhRes.restored).toEqual([]);
+    expect(unpinnedGhRes.failed).toHaveLength(1);
+    expect(unpinnedGhRes.failed[0]?.error).toContain('#ref');
+    expect(runner).not.toHaveBeenCalled();
+
+    // 2. [P1-1]: If createSnapshot fails (e.g., in-root symlink rejected by O_NOFOLLOW inside createSnapshot), NEVER proceed on subsequent items in batch
+    const inProfileTarget = path.join(control.profileDir, 'in-profile-cordis.yml');
+    await fs.promises.writeFile(inProfileTarget, '- insert: []\n', 'utf8');
+    const origCordis = await fs.promises.readFile(control.cordisPatch, 'utf8');
+    await fs.promises.unlink(control.cordisPatch);
+    let symlinkCreated = false;
+    try {
+      await fs.promises.symlink(inProfileTarget, control.cordisPatch);
+      symlinkCreated = true;
+    } catch {
+      await fs.promises.writeFile(control.cordisPatch, origCordis, 'utf8');
+    }
+    if (symlinkCreated) {
+      const snapFailRes = await service.restoreQuarantined({
+        profile: 'desktop',
+        packageNames: ['npm-no-target', 'gh-no-target'],
+        upgradeBeforeRestore: true,
+        upgradeTargets: {
+          'npm-no-target': { source: 'npm', targetVersion: '2.0.0' },
+          'gh-no-target': {
+            source: 'github',
+            targetVersion: '2.0.0',
+            githubSpec: 'github:Alice/Gh-No-Target#v2.0.0',
+          },
+        },
+      });
+      // Both plugins MUST fail because preUpgradeSnapshotCreated was NOT flipped to true after failure!
+      expect(snapFailRes.restored).toEqual([]);
+      expect(snapFailRes.failed).toHaveLength(2);
+      expect(runner).not.toHaveBeenCalled();
+      // Restore normal cordis.patch.yml for step 3
+      await fs.promises.unlink(control.cordisPatch);
+      await fs.promises.writeFile(control.cordisPatch, origCordis, 'utf8');
+    }
+
+    // 3. [P2-1]: Even if quarantine/desktop.json is missing/corrupt, preserveQuarantine + preservedQuarantinePackageNames still re-applies cordis.patch.yml quarantine overrides
+    const helperPaths = resolveUpdateHelperPaths(tmpDir);
+    await fs.promises.writeFile(
+      path.join(helperPaths.quarantineDir, 'desktop.json'),
+      '{corrupt-json',
+      'utf8',
+    );
+    const rb = await executeRollback({
+      dshHomeDir: tmpDir,
+      profile: 'desktop',
+      snapshotId: preSnap.snapshotId,
+      restoreDependencies: false,
+      skipPreRollbackSnapshot: true,
+      preserveQuarantine: true,
+      preservedQuarantinePackageNames: ['gh-no-target'],
+    });
+    expect(rb.success).toBe(true);
+    expect(rb.warnings.some((w) => w.includes('fallback package(s)'))).toBe(true);
+    const rolledCordis = await fs.promises.readFile(control.cordisPatch, 'utf8');
+    expect(rolledCordis).toContain('dsh-update-helper:quarantine:gh-no-target');
+    expect(rolledCordis).toContain('disabled: true');
+  });
 });

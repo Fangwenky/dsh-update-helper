@@ -9,6 +9,7 @@ export {
   SecurityValidationError,
   type SecurityValidationErrorCode,
   deriveGitHubUpdateSpec,
+  extractValidatedGitHubOwnerRepo,
   normalizeGitHubPluginSpec,
   sanitizeHttpsUrl,
   validateGitHubPluginSpec,

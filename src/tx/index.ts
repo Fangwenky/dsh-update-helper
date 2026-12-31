@@ -3,6 +3,8 @@ import path from 'node:path';
 import semver from 'semver';
 import {
   type ApplyPlanInput,
+  type CancelPendingDesktopHandoffInput,
+  type CancelPendingDesktopHandoffResult,
   type CreatePlanInput,
   type CreateSnapshotOptions,
   type DoctorReport,
@@ -31,11 +33,13 @@ import {
   assertPathWithinRoot,
   atomicWriteFile,
   deriveGitHubUpdateSpec,
+  extractValidatedGitHubOwnerRepo,
   resolveDshHomeDir,
   resolveProfileControlFiles,
   resolveProfileDir,
   resolveUpdateHelperPaths,
   sanitizeErrorMessage,
+  validateGitHubPluginSpec,
   validateNpmPackageName,
   validateSafeIdentifier,
   validateSemverVersion,
@@ -50,6 +54,7 @@ import {
   runTransactionalPluginCoUpgrades,
 } from './cliSupervisor.js';
 import {
+  cancelPendingDesktopHandoff,
   checkPendingDesktopPlan,
   executeDesktopHandoff,
   resumePendingDesktopPlan,
@@ -595,10 +600,119 @@ export function createTransactionService(
           profile,
           ...lockDeps,
         },
-        () =>
-          restoreQuarantinedPlugins(dshHomeDir, profile, input, {
+        async () => {
+          const controlFiles = resolveProfileControlFiles(dshHomeDir, profile);
+          const profileDeps = new Map<string, string>();
+          if (input.upgradeBeforeRestore) {
+            const profilePkgRaw = await safeReadRegularFileUtf8(controlFiles.packageJson, {
+              maxBytes: MAX_SNAPSHOT_FILE_BYTES,
+              allowMissing: true,
+            });
+            if (profilePkgRaw !== null) {
+              try {
+                const parsed = JSON.parse(profilePkgRaw) as {
+                  readonly dependencies?: Record<string, unknown>;
+                  readonly optionalDependencies?: Record<string, unknown>;
+                };
+                for (const section of [parsed.dependencies, parsed.optionalDependencies]) {
+                  if (section && typeof section === 'object' && !Array.isArray(section)) {
+                    for (const [depName, depSpec] of Object.entries(section)) {
+                      if (typeof depSpec === 'string') {
+                        profileDeps.set(depName, depSpec);
+                      }
+                    }
+                  }
+                }
+              } catch {
+                // Treat malformed package.json as empty dependencies map.
+              }
+            }
+          }
+
+          let preUpgradeSnapshotCreated = false;
+
+          return restoreQuarantinedPlugins(dshHomeDir, profile, input, {
             now,
             upgradePlugin: async (record) => {
+              const explicitTarget = input.upgradeTargets?.[record.packageName];
+              const depSpec = profileDeps.get(record.packageName);
+              const depSource = depSpec
+                ? classifyProfileDepSpec(depSpec, controlFiles.nodeModulesDir, record.packageName)
+                : undefined;
+              const effectiveSource: 'npm' | 'github' =
+                explicitTarget?.source ?? (depSource === 'github' ? 'github' : 'npm');
+
+              let resolvedTargetVersion: string;
+              if (effectiveSource === 'github') {
+                if (explicitTarget?.githubSpec !== undefined) {
+                  const validatedSpec = validateGitHubPluginSpec(explicitTarget.githubSpec);
+                  if (!validatedSpec.includes('#')) {
+                    throw new TransactionServiceError(
+                      'INCOMPATIBLE_PLUGIN_UPDATE',
+                      `Refusing unpinned GitHub upgrade for quarantined plugin "${record.packageName}" without an explicit #ref.`,
+                    );
+                  }
+                  if (depSpec !== undefined) {
+                    const installedRepo = extractValidatedGitHubOwnerRepo(depSpec)?.toLowerCase();
+                    const targetRepo =
+                      extractValidatedGitHubOwnerRepo(validatedSpec)?.toLowerCase();
+                    if (!installedRepo || !targetRepo || installedRepo !== targetRepo) {
+                      throw new TransactionServiceError(
+                        'INCOMPATIBLE_PLUGIN_UPDATE',
+                        `GitHub upgrade target for "${record.packageName}" does not match installed repository.`,
+                      );
+                    }
+                  }
+                  resolvedTargetVersion = validatedSpec;
+                } else if (depSpec !== undefined) {
+                  const desiredVersion =
+                    explicitTarget?.targetVersion ?? record.availableUpgradeVersion;
+                  if (desiredVersion === undefined) {
+                    throw new TransactionServiceError(
+                      'INCOMPATIBLE_PLUGIN_UPDATE',
+                      `Refusing unpinned GitHub upgrade for quarantined plugin "${record.packageName}" without a verified target version.`,
+                    );
+                  }
+                  const derivedSpec = deriveGitHubUpdateSpec(depSpec, desiredVersion);
+                  if (!derivedSpec || !derivedSpec.includes('#')) {
+                    throw new TransactionServiceError(
+                      'INCOMPATIBLE_PLUGIN_UPDATE',
+                      `Unable to derive a valid pinned GitHub upgrade specifier for quarantined plugin "${record.packageName}".`,
+                    );
+                  }
+                  resolvedTargetVersion = derivedSpec;
+                } else {
+                  throw new TransactionServiceError(
+                    'INCOMPATIBLE_PLUGIN_UPDATE',
+                    `GitHub quarantined plugin "${record.packageName}" is missing a valid GitHub upgrade target.`,
+                  );
+                }
+              } else {
+                const candidateVersion =
+                  explicitTarget?.targetVersion ?? record.availableUpgradeVersion;
+                if (candidateVersion === undefined) {
+                  throw new TransactionServiceError(
+                    'INCOMPATIBLE_PLUGIN_UPDATE',
+                    `Refusing unverified npm @latest upgrade for quarantined plugin "${record.packageName}" without a verified target version.`,
+                  );
+                }
+                resolvedTargetVersion = validateSemverVersion(candidateVersion);
+              }
+
+              if (!preUpgradeSnapshotCreated) {
+                await createSnapshot({
+                  dshHomeDir,
+                  profile,
+                  trigger: 'auto-upgrade',
+                  dshVersion: env.dshVersion,
+                  distribution: env.distribution,
+                  nodeVersion: env.nodeRuntime.version,
+                  note: `升级并解除隔离插件前自动快照: ${record.packageName}`.slice(0, 240),
+                  now,
+                });
+                preUpgradeSnapshotCreated = true;
+              }
+
               const upgradeResult = await runTransactionalPluginCoUpgrades({
                 dshHomeDir,
                 profile,
@@ -613,9 +727,8 @@ export function createTransactionService(
                     packageName: record.packageName,
                     action: 'co-upgrade',
                     currentVersion: record.previousVersion,
-                    ...(record.availableUpgradeVersion
-                      ? { targetVersion: record.availableUpgradeVersion }
-                      : {}),
+                    source: effectiveSource,
+                    targetVersion: resolvedTargetVersion,
                   },
                 ],
               });
@@ -625,7 +738,8 @@ export function createTransactionService(
                 );
               }
             },
-          }),
+          });
+        },
       );
     },
 
@@ -1206,6 +1320,27 @@ export function createTransactionService(
         platform: options.platform,
         isElectronRuntime: options.isElectronRuntime,
         watchdogProbe: resolveWatchdogProbe(),
+        ...lockDeps,
+      });
+    },
+
+    async cancelPendingDesktopHandoff(
+      input: CancelPendingDesktopHandoffInput = {},
+    ): Promise<CancelPendingDesktopHandoffResult> {
+      if (input.approvedByUser === false) {
+        throw new TransactionServiceError(
+          'USER_APPROVAL_REQUIRED',
+          'Cancelling a pending Desktop handoff plan requires explicit user approval.',
+        );
+      }
+      const env = await resolveEnv(input.profile);
+      const profile =
+        input.profile !== undefined
+          ? validateSafeIdentifier(input.profile, 'profile')
+          : env.activeProfile;
+      return cancelPendingDesktopHandoff({
+        dshHomeDir,
+        profile,
         ...lockDeps,
       });
     },
