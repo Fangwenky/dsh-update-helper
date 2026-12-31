@@ -7,7 +7,11 @@ import type {
   UpgradeStepStatus,
 } from '../../core/types.js';
 import { type UpdateHelperApiClient, isAbortLikeError, isValidExecutionState } from '../api.js';
-import { localizeUpgradeStepSummary, localizeUpgradeStepTitle } from '../localize.js';
+import {
+  localizeExecutionError,
+  localizeUpgradeStepSummary,
+  localizeUpgradeStepTitle,
+} from '../localize.js';
 
 export interface UpgradeProgressViewProps {
   readonly executionState: UpgradeExecutionState;
@@ -813,7 +817,7 @@ export function UpgradeProgressView({
               </span>
               <span>
                 {state.error
-                  ? `触发原因：${state.error}。`
+                  ? `触发原因：${localizeExecutionError(state.error)}。`
                   : '升级过程中检测到异常，系统已自动恢复至升级前快照。'}
                 对话记录与本地工作区文件未受任何影响。
               </span>
@@ -830,7 +834,7 @@ export function UpgradeProgressView({
           <div className="du-banner du-banner--err" role="alert">
             <div className="du-banner-body">
               <span className="du-banner-title">首启健康自检或升级步骤检测到异常</span>
-              {state.error && <div>{state.error}</div>}
+              {state.error && <div>{localizeExecutionError(state.error)}</div>}
               {failedPlugins.length > 0 && (
                 <div>
                   异常插件：
@@ -913,7 +917,11 @@ export function UpgradeProgressView({
                     <span className="du-tmeta">{formatStepMeta(step, isDesktopHandoff)}</span>
                   </div>
                   {localizedSummary && <div className="du-tdesc">{localizedSummary}</div>}
-                  {step.error && <div className="du-pdesc du-pdesc--err">{step.error}</div>}
+                  {step.error && (
+                    <div className="du-pdesc du-pdesc--err">
+                      {localizeExecutionError(step.error)}
+                    </div>
+                  )}
                   {inlineLog && <div className="du-log-line">{inlineLog}</div>}
                 </div>
               </div>

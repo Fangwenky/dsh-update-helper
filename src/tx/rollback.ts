@@ -61,7 +61,8 @@ export type TransactionServiceErrorCode =
   | 'NON_SELF_UPGRADABLE_HOST'
   | 'PREFERENCES_CORRUPT'
   | 'INVALID_PLUGIN_UPDATE_REQUEST'
-  | 'INCOMPATIBLE_PLUGIN_UPDATE';
+  | 'INCOMPATIBLE_PLUGIN_UPDATE'
+  | 'PNPM_MINIMUM_RELEASE_AGE_VIOLATION';
 
 export class TransactionServiceError extends Error {
   readonly code: TransactionServiceErrorCode;

@@ -733,6 +733,13 @@ export function createTransactionService(
                 ],
               });
               if (!upgradeResult.success) {
+                if (upgradeResult.errorCode) {
+                  throw new TransactionServiceError(
+                    upgradeResult.errorCode,
+                    upgradeResult.error ??
+                      `Failed to upgrade ${record.packageName} before restore.`,
+                  );
+                }
                 throw new Error(
                   upgradeResult.error ?? `Failed to upgrade ${record.packageName} before restore.`,
                 );
