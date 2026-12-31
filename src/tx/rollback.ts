@@ -283,6 +283,11 @@ export interface ExecuteRollbackOptions extends LockfileDeps {
    * stay safely isolated on the already-upgraded Desktop host.
    */
   readonly preserveQuarantine?: boolean;
+  /**
+   * Optional fallback list of quarantined package names (e.g., `pending.quarantinedPlugins`)
+   * used alongside `preserveQuarantine: true` if `quarantine/<profile>.json` is missing or unreadable.
+   */
+  readonly preservedQuarantinePackageNames?: readonly string[];
   readonly commandRunner?: CommandRunner;
   readonly nodeExecPath?: string;
   readonly platform?: NodeJS.Platform;
@@ -560,24 +565,51 @@ async function performRollbackUnlocked(options: ExecuteRollbackOptions): Promise
     }
   }
 
-  // [P0-3]: Re-apply preserved quarantine overrides after cordis.patch.yml rollback so
-  // incompatible plugins remain isolated on an already-upgraded Desktop host.
+  // [P0-3, P2-1]: Re-apply preserved quarantine overrides after cordis.patch.yml rollback so
+  // incompatible plugins remain isolated on an already-upgraded Desktop host even if
+  // `quarantine/<profile>.json` could not be read.
   const preservedQuarantineSet = new Set<string>();
-  if (preserveQuarantine && preservedQuarantineRecords.length > 0) {
-    await applyQuarantineOverridesFile(
-      options.dshHomeDir,
-      controlFiles.cordisPatch,
-      preservedQuarantineRecords.map((record) => ({
+  if (preserveQuarantine) {
+    const overridesByPackage = new Map<
+      string,
+      { readonly packageName: string; readonly id: string }
+    >();
+    for (const record of preservedQuarantineRecords) {
+      overridesByPackage.set(record.packageName, {
         packageName: record.packageName,
         id: record.id,
-      })),
-    );
-    for (const record of preservedQuarantineRecords) {
-      preservedQuarantineSet.add(record.packageName);
+      });
     }
-    warnings.push(
-      `Preserved quarantine for ${preservedQuarantineRecords.length} incompatible plugin(s): ${preservedQuarantineRecords.map((r) => r.packageName).join(', ')}.`,
-    );
+    const fallbackApplied: string[] = [];
+    for (const rawName of options.preservedQuarantinePackageNames ?? []) {
+      try {
+        const safePkg = validateNpmPackageName(rawName);
+        if (!overridesByPackage.has(safePkg)) {
+          overridesByPackage.set(safePkg, { packageName: safePkg, id: safePkg });
+          fallbackApplied.push(safePkg);
+        }
+      } catch {
+        // Ignore invalid fallback package names defensively.
+      }
+    }
+    const overridesToApply = [...overridesByPackage.values()];
+    if (overridesToApply.length > 0) {
+      await applyQuarantineOverridesFile(
+        options.dshHomeDir,
+        controlFiles.cordisPatch,
+        overridesToApply,
+      );
+      for (const entry of overridesToApply) {
+        preservedQuarantineSet.add(entry.packageName);
+      }
+      const fallbackSuffix =
+        fallbackApplied.length > 0
+          ? ` (including ${fallbackApplied.length} fallback package(s) from pending plan: ${fallbackApplied.join(', ')})`
+          : '';
+      warnings.push(
+        `Preserved quarantine for ${overridesToApply.length} incompatible plugin(s): ${overridesToApply.map((r) => r.packageName).join(', ')}${fallbackSuffix}.`,
+      );
+    }
   }
 
   for (const pluginName of manifest.enabledPlugins) {

@@ -642,10 +642,16 @@ export function createTransactionService(
               const effectiveSource: 'npm' | 'github' =
                 explicitTarget?.source ?? (depSource === 'github' ? 'github' : 'npm');
 
-              let resolvedTargetVersion: string | undefined;
+              let resolvedTargetVersion: string;
               if (effectiveSource === 'github') {
                 if (explicitTarget?.githubSpec !== undefined) {
                   const validatedSpec = validateGitHubPluginSpec(explicitTarget.githubSpec);
+                  if (!validatedSpec.includes('#')) {
+                    throw new TransactionServiceError(
+                      'INCOMPATIBLE_PLUGIN_UPDATE',
+                      `Refusing unpinned GitHub upgrade for quarantined plugin "${record.packageName}" without an explicit #ref.`,
+                    );
+                  }
                   if (depSpec !== undefined) {
                     const installedRepo = extractValidatedGitHubOwnerRepo(depSpec)?.toLowerCase();
                     const targetRepo =
@@ -661,11 +667,17 @@ export function createTransactionService(
                 } else if (depSpec !== undefined) {
                   const desiredVersion =
                     explicitTarget?.targetVersion ?? record.availableUpgradeVersion;
-                  const derivedSpec = deriveGitHubUpdateSpec(depSpec, desiredVersion);
-                  if (!derivedSpec) {
+                  if (desiredVersion === undefined) {
                     throw new TransactionServiceError(
                       'INCOMPATIBLE_PLUGIN_UPDATE',
-                      `Unable to derive a valid GitHub upgrade specifier for quarantined plugin "${record.packageName}".`,
+                      `Refusing unpinned GitHub upgrade for quarantined plugin "${record.packageName}" without a verified target version.`,
+                    );
+                  }
+                  const derivedSpec = deriveGitHubUpdateSpec(depSpec, desiredVersion);
+                  if (!derivedSpec || !derivedSpec.includes('#')) {
+                    throw new TransactionServiceError(
+                      'INCOMPATIBLE_PLUGIN_UPDATE',
+                      `Unable to derive a valid pinned GitHub upgrade specifier for quarantined plugin "${record.packageName}".`,
                     );
                   }
                   resolvedTargetVersion = derivedSpec;
@@ -678,13 +690,16 @@ export function createTransactionService(
               } else {
                 const candidateVersion =
                   explicitTarget?.targetVersion ?? record.availableUpgradeVersion;
-                if (candidateVersion !== undefined) {
-                  resolvedTargetVersion = validateSemverVersion(candidateVersion);
+                if (candidateVersion === undefined) {
+                  throw new TransactionServiceError(
+                    'INCOMPATIBLE_PLUGIN_UPDATE',
+                    `Refusing unverified npm @latest upgrade for quarantined plugin "${record.packageName}" without a verified target version.`,
+                  );
                 }
+                resolvedTargetVersion = validateSemverVersion(candidateVersion);
               }
 
               if (!preUpgradeSnapshotCreated) {
-                preUpgradeSnapshotCreated = true;
                 await createSnapshot({
                   dshHomeDir,
                   profile,
@@ -695,6 +710,7 @@ export function createTransactionService(
                   note: `升级并解除隔离插件前自动快照: ${record.packageName}`.slice(0, 240),
                   now,
                 });
+                preUpgradeSnapshotCreated = true;
               }
 
               const upgradeResult = await runTransactionalPluginCoUpgrades({
@@ -712,9 +728,7 @@ export function createTransactionService(
                     action: 'co-upgrade',
                     currentVersion: record.previousVersion,
                     source: effectiveSource,
-                    ...(resolvedTargetVersion !== undefined
-                      ? { targetVersion: resolvedTargetVersion }
-                      : {}),
+                    targetVersion: resolvedTargetVersion,
                   },
                 ],
               });

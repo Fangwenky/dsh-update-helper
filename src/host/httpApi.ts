@@ -2029,70 +2029,88 @@ export function createHostHttpRoutes(
         let upgradeTargets: Record<string, QuarantineRestoreUpgradeTarget> | undefined;
         const preRejectedFailures: Array<{ readonly packageName: string; readonly error: string }> =
           [];
+        const notQuarantinedFailures: Array<{
+          readonly packageName: string;
+          readonly error: string;
+        }> = [];
 
-        if (resolvedUpgrade === true && deps.preflight) {
+        if (resolvedUpgrade === true) {
+          // [P0-1]: Fail closed whenever online compatibility verification cannot run.
+          if (!deps.preflight) {
+            throw new HttpApiError(
+              503,
+              'COMPATIBILITY_CHECK_UNAVAILABLE',
+              'Preflight service is unavailable; refusing unverified upgrade before quarantine restore.',
+            );
+          }
+
           const preflight = deps.preflight;
           resolvedProfile = profile ?? (await preflight.detectEnvironment()).activeProfile;
 
+          // [P2-4]: Check actual quarantine membership first so non-quarantined packages do not
+          // falsely fail with 409 INCOMPATIBLE_PLUGIN_UPDATE.
+          const quarantinedRecords = await tx.listQuarantined({ profile: resolvedProfile });
+          const quarantinedSet = new Set(quarantinedRecords.map((rec) => rec.packageName));
+
           let targetNames: string[];
           if (all === true) {
-            const quarantinedRecords = await tx.listQuarantined({ profile: resolvedProfile });
             targetNames = quarantinedRecords.map((rec) => rec.packageName);
           } else {
-            targetNames = uniqueNames ?? [];
+            targetNames = [];
+            for (const pkg of uniqueNames ?? []) {
+              if (quarantinedSet.has(pkg)) {
+                targetNames.push(pkg);
+              } else {
+                notQuarantinedFailures.push({
+                  packageName: pkg,
+                  error: `Plugin "${pkg}" is not currently quarantined in profile "${resolvedProfile}".`,
+                });
+              }
+            }
           }
 
-          if (targetNames.length > 0) {
-            let report = state.getLatestReport(resolvedProfile);
-            let refreshedOnline = false;
-
-            const runOnlineQuarantinePreflight = async (
-              targetProfile: string,
-            ): Promise<PreflightReport> => {
-              let freshReport: PreflightReport;
-              try {
-                freshReport = await preflight.runPreflight({
-                  profile: targetProfile,
-                  offline: false,
-                });
-                state.recordReport(freshReport);
-              } catch (error) {
-                deps.logger?.warn(
-                  '[dsh-update-helper/httpApi] Online compatibility verification failed for quarantine restore:',
-                  error instanceof Error ? error.message : String(error),
-                );
-                throw new HttpApiError(
-                  503,
-                  'COMPATIBILITY_CHECK_UNAVAILABLE',
-                  'Unable to verify upstream plugin compatibility online; refusing unverified upgrade before quarantine restore.',
-                );
-              }
-              if (freshReport.offlineDegraded === true) {
-                throw new HttpApiError(
-                  503,
-                  'COMPATIBILITY_CHECK_UNAVAILABLE',
-                  'Upstream plugin compatibility could not be verified online (offline degraded); refusing unverified upgrade before quarantine restore.',
-                );
-              }
-              refreshedOnline = true;
-              return freshReport;
-            };
-
-            if (!report || report.offlineDegraded === true) {
-              report = await runOnlineQuarantinePreflight(resolvedProfile);
+          if (targetNames.length === 0) {
+            if (notQuarantinedFailures.length > 0) {
+              return jsonOk(200, {
+                restored: [],
+                failed: notQuarantinedFailures,
+              });
             }
-
-            let pluginByName = new Map(
-              report.plugins.map((assessment) => [assessment.packageName, assessment]),
-            );
-            if (!refreshedOnline && targetNames.some((pkg) => !pluginByName.has(pkg))) {
-              report = await runOnlineQuarantinePreflight(resolvedProfile);
-              pluginByName = new Map(
-                report.plugins.map((assessment) => [assessment.packageName, assessment]),
+          } else {
+            // [P1-3]: Always verify compatibility online with a fresh preflight report before
+            // upgrading and restoring quarantined plugins (never trust potentially stale cache).
+            let report: PreflightReport;
+            try {
+              report = await preflight.runPreflight({
+                profile: resolvedProfile,
+                offline: false,
+                forceRefresh: true,
+              });
+              state.recordReport(report);
+            } catch (error) {
+              deps.logger?.warn(
+                '[dsh-update-helper/httpApi] Online compatibility verification failed for quarantine restore:',
+                error instanceof Error ? error.message : String(error),
+              );
+              throw new HttpApiError(
+                503,
+                'COMPATIBILITY_CHECK_UNAVAILABLE',
+                'Unable to verify upstream plugin compatibility online; refusing unverified upgrade before quarantine restore.',
+              );
+            }
+            if (report.offlineDegraded === true) {
+              throw new HttpApiError(
+                503,
+                'COMPATIBILITY_CHECK_UNAVAILABLE',
+                'Upstream plugin compatibility could not be verified online (offline degraded); refusing unverified upgrade before quarantine restore.',
               );
             }
 
-            const isBatchRequest = all === true || targetNames.length > 1;
+            const pluginByName = new Map(
+              report.plugins.map((assessment) => [assessment.packageName, assessment]),
+            );
+
+            const isBatchRequest = all === true || (uniqueNames?.length ?? 0) > 1;
             const approvedNames: string[] = [];
             const resolvedTargets: Record<string, QuarantineRestoreUpgradeTarget> = {};
 
@@ -2172,11 +2190,16 @@ export function createHostHttpRoutes(
         };
 
         const rawResult = await tx.restoreQuarantined(input);
+        const combinedFailures = [
+          ...rawResult.failed,
+          ...notQuarantinedFailures,
+          ...preRejectedFailures,
+        ];
         const finalResult: RestoreQuarantinedResult =
-          preRejectedFailures.length > 0
+          combinedFailures.length > rawResult.failed.length
             ? {
                 restored: rawResult.restored,
-                failed: [...rawResult.failed, ...preRejectedFailures],
+                failed: combinedFailures,
               }
             : rawResult;
         state.invalidateReports(resolvedProfile);

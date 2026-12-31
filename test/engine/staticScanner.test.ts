@@ -441,4 +441,56 @@ describe('staticScanner', () => {
       ),
     ).toBe(true);
   });
+
+  it('[Round2 P1-2, P2-2, P2-3] handles regex literals, nested template ${...}, string-literal non-matches, and cmake-js/napi scripts', () => {
+    const ruleset = loadBreakingRuleset();
+    const activeRules = selectActiveBreakingRules(ruleset, '0.3.0', '0.4.0-rc.2');
+    const pluginDir = createTempDir('dsh-scan-round2-');
+
+    writeFixture(
+      pluginDir,
+      'package.json',
+      JSON.stringify(
+        {
+          name: 'round2-scanner-plugin',
+          version: '1.0.0',
+          scripts: {
+            buildNative: 'cmake-js compile',
+            buildNapi: 'napi build --release',
+          },
+        },
+        null,
+        2,
+      ),
+    );
+    writeFixture(
+      pluginDir,
+      'lib/regex-and-strings.js',
+      [
+        'export function apply(ctx) {',
+        '  const help = "Replace ctx.on(\'x\', fn, true) with EventOptions";',
+        "  const tplHelp = `Legacy syntax: ctx.once('x', fn, false)`;",
+        "  const r1 = /[/*]/; ctx.on('after-charclass', fn, true);",
+        "  ctx.on('msg', (s) => s.replace(/['\"]/g, ''), true);",
+        "  const r2 = /https?:\\/\\//; ctx.on('after-url-regex', fn, true);",
+        "  ctx.on('tpl', () => `${{ a: 1 }}`, false);",
+        '  return [help, tplHelp, r1, r2];',
+        '}',
+      ].join('\n'),
+    );
+
+    const result = scanPluginDirectory(pluginDir, activeRules);
+
+    const ctxOnHits = result.hits.filter((h) => h.ruleId === 'cordis-ctx-on-boolean-third-arg');
+    expect(ctxOnHits.map((h) => h.line)).toEqual([4, 5, 6, 7]);
+    // Lines 2 and 3 (inside double-quoted string and template raw text) MUST NOT trigger!
+    expect(ctxOnHits.some((h) => h.line === 2 || h.line === 3)).toBe(false);
+
+    const nativeHits = result.hits.filter((h) => h.ruleId === 'native-node-addon-detected');
+    expect(nativeHits.map((h) => h.symbolOrPattern).sort()).toEqual([
+      'scripts.buildNapi',
+      'scripts.buildNative',
+    ]);
+    expect(result.warnings.hasNativeAddon).toBe(true);
+  });
 });

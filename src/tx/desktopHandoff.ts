@@ -659,6 +659,7 @@ export async function resumePendingDesktopPlan(
               snapshotId: pending.snapshotId,
               restoreHostBinary: false, // NEVER touch signed Desktop binary!
               preserveQuarantine: true, // [P0-3]: Keep incompatible plugins quarantined on upgraded Desktop!
+              preservedQuarantinePackageNames: pending.quarantinedPlugins, // [P2-1]: Fallback isolation list
               currentDistribution: 'electron-desktop',
               canSelfUpgradeHostBinary: false,
               commandRunner: options.commandRunner,

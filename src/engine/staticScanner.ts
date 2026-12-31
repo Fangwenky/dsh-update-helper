@@ -51,7 +51,7 @@ const NATIVE_ADDON_PACKAGE_RE =
   /^(?:node-gyp|prebuild-install|node-pre-gyp|@mapbox\/node-pre-gyp|node-gyp-build|cmake-js|napi-rs|@napi-rs\/.+)$/i;
 
 const NATIVE_ADDON_SCRIPT_RE =
-  /(?:\.node\b|binding\.gyp|\bnode-gyp\b|\bprebuild-install\b|\bnode-pre-gyp\b)/;
+  /(?:\.node\b|binding\.gyp|\bnode-gyp\b|\bprebuild-install\b|\bnode-pre-gyp\b|\bcmake-js\b|\bnapi\b)/;
 
 export const CORE_SHADOW_PACKAGE_RE =
   /^@deepseek-ai\/(?:dsh|dsh-storage-domain|dsh-agent|dsh-core|cordis|dsh-host-.+|dsh-client-.+)$/;
@@ -493,70 +493,306 @@ function scanPackageManifestRule(
   return hits;
 }
 
+const REGEX_PREFIX_KEYWORDS = new Set([
+  'return',
+  'case',
+  'throw',
+  'in',
+  'of',
+  'typeof',
+  'void',
+  'delete',
+  'await',
+  'yield',
+  'new',
+  'do',
+  'else',
+  'instanceof',
+]);
+
+const REGEX_PREFIX_PUNCTUATORS = new Set([
+  '(',
+  '[',
+  '{',
+  '}',
+  ',',
+  ';',
+  ':',
+  '=',
+  '!',
+  '?',
+  '&',
+  '|',
+  '^',
+  '~',
+  '+',
+  '-',
+  '*',
+  '%',
+  '<',
+  '>',
+]);
+
+function isIdentStartChar(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95 || // _
+    code === 36 // $
+  );
+}
+
+function isIdentPartChar(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return isIdentStartChar(ch) || (code >= 48 && code <= 57);
+}
+
+function isWhitespaceChar(ch: string): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v';
+}
+
+interface LexedJsSource {
+  /** Original source with `//` and `/* ... *\/` comments replaced by spaces (1-to-1 offsets/lines). */
+  readonly commentStripped: string;
+  /**
+   * Comment-stripped source with string literals, regex literals, and template raw text chunks
+   * also masked to spaces (while keeping `${...}` expressions intact and balanced via `(` / `)`).
+   */
+  readonly codeOnly: string;
+}
+
 /**
- * Strips JS/TS `//` single-line and `/* ... *\/` block comments in O(N) while strictly preserving
- * string/template literals, character offsets, and `\n` line counts.
+ * Single-pass O(N) JS/TS lexical scanner that tracks strings, template literals with arbitrarily
+ * nested `${...}` brace expressions, regex literals (with `[...]` char classes and `\` escapes),
+ * and `//` / `/* ... *\/` comments while strictly preserving character offsets and `\n` line counts.
  */
-export function stripJsCommentsPreservingLines(source: string): string {
+function lexJsSourcePreservingLines(source: string): LexedJsSource {
   const len = source.length;
-  const out: string[] = [];
+  const commentStripped: string[] = [];
+  const codeOnly: string[] = [];
   let i = 0;
-  let state: 'normal' | 'single' | 'double' | 'template' | 'lineComment' | 'blockComment' =
-    'normal';
+  let state:
+    | 'normal'
+    | 'single'
+    | 'double'
+    | 'template'
+    | 'regex'
+    | 'lineComment'
+    | 'blockComment' = 'normal';
+  let regexAllowed = true;
+  let inRegexCharClass = false;
+  const templateBraceDepths: number[] = [];
+
+  const pushSpacePreservingNewline = (target: string[], ch: string): void => {
+    target.push(ch === '\n' || ch === '\r' ? ch : ' ');
+  };
 
   while (i < len) {
     const ch = source[i] ?? '';
     const next = i + 1 < len ? (source[i + 1] ?? '') : '';
 
     if (state === 'normal') {
+      if (isWhitespaceChar(ch)) {
+        commentStripped.push(ch);
+        codeOnly.push(ch);
+        i += 1;
+        continue;
+      }
+      if (ch === '/' && next === '/') {
+        state = 'lineComment';
+        commentStripped.push(' ', ' ');
+        codeOnly.push(' ', ' ');
+        i += 2;
+        continue;
+      }
+      if (ch === '/' && next === '*') {
+        state = 'blockComment';
+        commentStripped.push(' ', ' ');
+        codeOnly.push(' ', ' ');
+        i += 2;
+        continue;
+      }
+      if (ch === '/') {
+        if (regexAllowed) {
+          state = 'regex';
+          inRegexCharClass = false;
+          commentStripped.push(ch);
+          codeOnly.push(' ');
+          i += 1;
+          continue;
+        }
+        commentStripped.push(ch);
+        codeOnly.push(ch);
+        regexAllowed = true;
+        i += 1;
+        continue;
+      }
       if (ch === "'") {
         state = 'single';
-        out.push(ch);
+        commentStripped.push(ch);
+        codeOnly.push(' ');
         i += 1;
         continue;
       }
       if (ch === '"') {
         state = 'double';
-        out.push(ch);
+        commentStripped.push(ch);
+        codeOnly.push(' ');
         i += 1;
         continue;
       }
       if (ch === '`') {
         state = 'template';
-        out.push(ch);
+        commentStripped.push(ch);
+        codeOnly.push(' ');
         i += 1;
         continue;
       }
-      if (ch === '/' && next === '/' && (i === 0 || source[i - 1] !== '\\')) {
-        state = 'lineComment';
-        out.push(' ', ' ');
+      if ((ch === '+' && next === '+') || (ch === '-' && next === '-')) {
+        commentStripped.push(ch, next);
+        codeOnly.push(ch, next);
+        regexAllowed = false;
         i += 2;
         continue;
       }
-      if (ch === '/' && next === '*' && (i === 0 || source[i - 1] !== '\\')) {
-        state = 'blockComment';
-        out.push(' ', ' ');
-        i += 2;
+      if (isIdentStartChar(ch)) {
+        let end = i + 1;
+        while (end < len && isIdentPartChar(source[end] ?? '')) {
+          end += 1;
+        }
+        const word = source.slice(i, end);
+        commentStripped.push(word);
+        codeOnly.push(word);
+        regexAllowed = REGEX_PREFIX_KEYWORDS.has(word);
+        i = end;
         continue;
       }
-      out.push(ch);
+      if (ch === '{') {
+        if (templateBraceDepths.length > 0) {
+          const topIdx = templateBraceDepths.length - 1;
+          templateBraceDepths[topIdx] = (templateBraceDepths[topIdx] ?? 0) + 1;
+        }
+        commentStripped.push(ch);
+        codeOnly.push(ch);
+        regexAllowed = true;
+        i += 1;
+        continue;
+      }
+      if (ch === '}') {
+        if (templateBraceDepths.length > 0) {
+          const topIdx = templateBraceDepths.length - 1;
+          const depth = templateBraceDepths[topIdx] ?? 0;
+          if (depth > 0) {
+            templateBraceDepths[topIdx] = depth - 1;
+            commentStripped.push(ch);
+            codeOnly.push(ch);
+            regexAllowed = true;
+          } else {
+            templateBraceDepths.pop();
+            commentStripped.push(ch);
+            codeOnly.push(')');
+            state = 'template';
+          }
+          i += 1;
+          continue;
+        }
+        commentStripped.push(ch);
+        codeOnly.push(ch);
+        regexAllowed = true;
+        i += 1;
+        continue;
+      }
+      commentStripped.push(ch);
+      codeOnly.push(ch);
+      regexAllowed = REGEX_PREFIX_PUNCTUATORS.has(ch);
       i += 1;
       continue;
     }
 
-    if (state === 'single' || state === 'double' || state === 'template') {
-      out.push(ch);
+    if (state === 'single' || state === 'double') {
       if (ch === '\\' && i + 1 < len) {
-        out.push(next);
+        commentStripped.push(ch, next);
+        codeOnly.push(' ');
+        pushSpacePreservingNewline(codeOnly, next);
         i += 2;
         continue;
       }
-      if (
-        (state === 'single' && ch === "'") ||
-        (state === 'double' && ch === '"') ||
-        (state === 'template' && ch === '`')
-      ) {
+      if (ch === '\n' || ch === '\r') {
+        // Fail-safe recovery on unterminated single/double-quoted strings
+        commentStripped.push(ch);
+        codeOnly.push(ch);
         state = 'normal';
+        regexAllowed = true;
+        i += 1;
+        continue;
+      }
+      commentStripped.push(ch);
+      codeOnly.push(' ');
+      if ((state === 'single' && ch === "'") || (state === 'double' && ch === '"')) {
+        state = 'normal';
+        regexAllowed = false;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (state === 'template') {
+      if (ch === '\\' && i + 1 < len) {
+        commentStripped.push(ch, next);
+        codeOnly.push(' ');
+        pushSpacePreservingNewline(codeOnly, next);
+        i += 2;
+        continue;
+      }
+      if (ch === '$' && next === '{') {
+        templateBraceDepths.push(0);
+        commentStripped.push('$', '{');
+        codeOnly.push(' ', '(');
+        state = 'normal';
+        regexAllowed = true;
+        i += 2;
+        continue;
+      }
+      if (ch === '`') {
+        commentStripped.push(ch);
+        codeOnly.push(' ');
+        state = 'normal';
+        regexAllowed = false;
+        i += 1;
+        continue;
+      }
+      commentStripped.push(ch);
+      pushSpacePreservingNewline(codeOnly, ch);
+      i += 1;
+      continue;
+    }
+
+    if (state === 'regex') {
+      if (ch === '\n' || ch === '\r') {
+        // JS regex literals cannot span unescaped newlines; recover safely.
+        commentStripped.push(ch);
+        codeOnly.push(ch);
+        state = 'normal';
+        regexAllowed = true;
+        i += 1;
+        continue;
+      }
+      if (ch === '\\' && i + 1 < len && next !== '\n' && next !== '\r') {
+        commentStripped.push(ch, next);
+        codeOnly.push(' ', ' ');
+        i += 2;
+        continue;
+      }
+      commentStripped.push(ch);
+      codeOnly.push(' ');
+      if (ch === '[' && !inRegexCharClass) {
+        inRegexCharClass = true;
+      } else if (ch === ']' && inRegexCharClass) {
+        inRegexCharClass = false;
+      } else if (ch === '/' && !inRegexCharClass) {
+        state = 'normal';
+        regexAllowed = false;
       }
       i += 1;
       continue;
@@ -564,12 +800,14 @@ export function stripJsCommentsPreservingLines(source: string): string {
 
     if (state === 'lineComment') {
       if (ch === '\n' || ch === '\r') {
-        out.push(ch);
+        commentStripped.push(ch);
+        codeOnly.push(ch);
         if (ch === '\n') {
           state = 'normal';
         }
       } else {
-        out.push(' ');
+        commentStripped.push(' ');
+        codeOnly.push(' ');
       }
       i += 1;
       continue;
@@ -577,20 +815,33 @@ export function stripJsCommentsPreservingLines(source: string): string {
 
     // blockComment
     if (ch === '*' && next === '/') {
-      out.push(' ', ' ');
+      commentStripped.push(' ', ' ');
+      codeOnly.push(' ', ' ');
       state = 'normal';
       i += 2;
       continue;
     }
-    out.push(ch === '\n' || ch === '\r' ? ch : ' ');
+    pushSpacePreservingNewline(commentStripped, ch);
+    pushSpacePreservingNewline(codeOnly, ch);
     i += 1;
   }
 
-  return out.join('');
+  return {
+    commentStripped: commentStripped.join(''),
+    codeOnly: codeOnly.join(''),
+  };
+}
+
+/**
+ * Strips JS/TS `//` single-line and `/* ... *\/` block comments in O(N) while strictly preserving
+ * string, template (including nested `${...}`), and regex literals, character offsets, and `\n` line counts.
+ */
+export function stripJsCommentsPreservingLines(source: string): string {
+  return lexJsSourcePreservingLines(source).commentStripped;
 }
 
 function scanCtxOnBooleanThirdArg(
-  strippedContent: string,
+  codeOnlyContent: string,
   rawContent: string,
   relFile: string,
   rule: BreakingRule,
@@ -599,50 +850,35 @@ function scanCtxOnBooleanThirdArg(
   const upgradeGuideUrl = sanitizeHttpsUrl(rule.upgradeGuideUrl);
   const symbolOrPattern = rule.patterns[0]?.symbolOrPattern ?? 'ctx.on(event, fn, true)';
   const callHeadRe = /\bctx\.(?:on|once)\s*\(/g;
-  const maxTotalOps = Math.max(strippedContent.length * 2, 65_536);
+  const maxTotalOps = Math.max(codeOnlyContent.length * 2, 65_536);
 
   let totalOps = 0;
   let currentLine = 1;
   let lineCursor = 0;
-  let match: RegExpExecArray | null = callHeadRe.exec(strippedContent);
+  let match: RegExpExecArray | null = callHeadRe.exec(codeOnlyContent);
 
   while (match !== null && hits.length < 20 && totalOps < maxTotalOps) {
     const matchStart = match.index;
     while (lineCursor < matchStart) {
-      if (strippedContent.charCodeAt(lineCursor) === 10) {
+      if (codeOnlyContent.charCodeAt(lineCursor) === 10) {
         currentLine += 1;
       }
       lineCursor += 1;
     }
 
     const argsStart = matchStart + match[0].length;
-    const scanLimit = Math.min(strippedContent.length, argsStart + MAX_CALL_SCAN_WINDOW);
+    const scanLimit = Math.min(codeOnlyContent.length, argsStart + MAX_CALL_SCAN_WINDOW);
     const topLevelArgs: string[] = [];
     let currentArgStart = argsStart;
     let parenDepth = 0;
     let bracketDepth = 0;
     let braceDepth = 0;
-    let quote: "'" | '"' | '`' | null = null;
     let closeParenIdx = -1;
 
+    // Strings, template text, comments, and regex literals are already masked in `codeOnlyContent`.
     for (let pos = argsStart; pos < scanLimit && totalOps < maxTotalOps; pos += 1) {
       totalOps += 1;
-      const ch = strippedContent[pos] ?? '';
-      if (quote !== null) {
-        if (ch === '\\') {
-          pos += 1;
-          continue;
-        }
-        if (ch === quote) {
-          quote = null;
-        }
-        continue;
-      }
-
-      if (ch === "'" || ch === '"' || ch === '`') {
-        quote = ch;
-        continue;
-      }
+      const ch = codeOnlyContent[pos] ?? '';
       if (ch === '(') {
         parenDepth += 1;
         continue;
@@ -665,7 +901,7 @@ function scanCtxOnBooleanThirdArg(
       }
       if (ch === ')') {
         if (parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
-          topLevelArgs.push(strippedContent.slice(currentArgStart, pos));
+          topLevelArgs.push(codeOnlyContent.slice(currentArgStart, pos));
           closeParenIdx = pos;
           break;
         }
@@ -673,7 +909,7 @@ function scanCtxOnBooleanThirdArg(
         continue;
       }
       if (ch === ',' && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
-        topLevelArgs.push(strippedContent.slice(currentArgStart, pos));
+        topLevelArgs.push(codeOnlyContent.slice(currentArgStart, pos));
         currentArgStart = pos + 1;
       }
     }
@@ -696,7 +932,7 @@ function scanCtxOnBooleanThirdArg(
       }
     }
 
-    match = callHeadRe.exec(strippedContent);
+    match = callHeadRe.exec(codeOnlyContent);
   }
 
   return hits;
@@ -832,9 +1068,11 @@ function scanTextAgainstRule(
   relFile: string,
   rule: BreakingRule,
   rawContentForSnippet: string = content,
+  codeOnlyContent?: string,
 ): StaticScanHit[] {
   if (rule.id === 'cordis-ctx-on-boolean-third-arg') {
-    return scanCtxOnBooleanThirdArg(content, rawContentForSnippet, relFile, rule);
+    const codeOnly = codeOnlyContent ?? lexJsSourcePreservingLines(content).codeOnly;
+    return scanCtxOnBooleanThirdArg(codeOnly, rawContentForSnippet, relFile, rule);
   }
 
   const hits: StaticScanHit[] = [];
@@ -1296,7 +1534,8 @@ export function scanPluginDirectory(
         hasDoubleMount = true;
       }
 
-      const sourceScanContent = isSourceFile ? stripJsCommentsPreservingLines(content) : content;
+      const lexedSource = isSourceFile ? lexJsSourcePreservingLines(content) : null;
+      const sourceScanContent = lexedSource ? lexedSource.commentStripped : content;
 
       // 4. Preset / Projection override warning check (bounded sliding window, comment-stripped)
       if (isSourceFile && !overridesPresetOrProjection) {
@@ -1310,7 +1549,13 @@ export function scanPluginDirectory(
 
       // 5. Text-based source-code & cordis-patch breaking rules
       for (const rule of matchingSourceRules) {
-        for (const hit of scanTextAgainstRule(sourceScanContent, relPosix, rule, content)) {
+        for (const hit of scanTextAgainstRule(
+          sourceScanContent,
+          relPosix,
+          rule,
+          content,
+          lexedSource?.codeOnly,
+        )) {
           if (rule.category === 'native-addon') {
             hasNativeAddon = true;
           }
