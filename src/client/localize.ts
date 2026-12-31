@@ -261,7 +261,7 @@ export function localizePluginReason(
   }
 
   // 10. Simple "vX.Y.Z requires dsh <range>" or "Requires dsh <range>"
-  const reqMatch = /^(?:v?([^\s]+)\s+)?requires\s+dsh\s+(.+?)\.?$/i.exec(trimmed);
+  const reqMatch = /^(?:v?(\d+\.\d+\.\d+[^\s]*)\s+)?requires\s+dsh\s+(.+?)\.?$/i.exec(trimmed);
   if (reqMatch) {
     const verPart = reqMatch[1] ? `${formatVersionPrefix(reqMatch[1])} ` : '';
     return `${verPart}要求 DSH 版本满足 ${reqMatch[2]}`;
@@ -396,6 +396,9 @@ export function resolveQuarantineUpgradeVersion(
   plugin?: Pick<PluginCompatibilityAssessment, 'availableUpdate' | 'coUpgradeCandidate'>,
   record?: QuarantineRecord,
 ): string | undefined {
+  if (plugin?.availableUpdate?.compatibleWithCurrentDsh === false) {
+    return undefined;
+  }
   if (
     plugin?.availableUpdate?.compatibleWithCurrentDsh &&
     plugin.availableUpdate.latestCompatibleVersion

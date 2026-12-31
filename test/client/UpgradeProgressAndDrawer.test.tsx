@@ -666,6 +666,34 @@ describe('UpgradeProgressView', () => {
     expect(logLines).toHaveLength(1);
     expect(logLines[0]?.textContent).toBe(distinctDetailLog);
   });
+
+  it('[v0.2.5 Round 2 P1-1] renders dismissible error banner in UpgradeProgressView when errorMessage is provided', async () => {
+    const user = userEvent.setup();
+    const onDismissError = vi.fn();
+
+    render(
+      <div className="du-root">
+        <UpgradeProgressView
+          executionState={createWebExecutionState({
+            track: 'electron-desktop',
+            profile: 'desktop',
+            phase: 'awaiting-desktop-restart',
+            progressPercent: 55,
+            currentStepId: 'host-upgrade',
+          })}
+          errorMessage="当前交接计划正在恢复中或已结束，无法取消。"
+          onDismissError={onDismissError}
+          onBack={vi.fn()}
+          onOpenSnapshots={vi.fn()}
+        />
+      </div>,
+    );
+
+    const alertBanner = screen.getByRole('alert');
+    expect(alertBanner.textContent).toContain('当前交接计划正在恢复中或已结束，无法取消。');
+    await user.click(within(alertBanner).getByRole('button', { name: '关闭' }));
+    expect(onDismissError).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('SnapshotDrawer', () => {

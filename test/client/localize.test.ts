@@ -227,6 +227,12 @@ describe('client/localize', () => {
       ),
     ).toContain('均满足目标版本');
 
+    // [Round 2 P2-2]: Narrowed semver capture prevents non-version words like "Latest" becoming "vLatest"
+    expect(localizePluginReason('v1.2.3 requires dsh >=0.4.0', [])).toBe(
+      'v1.2.3 要求 DSH 版本满足 >=0.4.0',
+    );
+    expect(localizePluginReason('Latest requires dsh >=0.4.0', [])).not.toContain('vLatest');
+
     expect(localizeApiErrorMessage('LOCK_CONFLICT', 'Another transaction holds lock')).toContain(
       '当前有其他升级或插件操作正在执行',
     );
@@ -274,9 +280,17 @@ describe('client/localize', () => {
         source: 'npm',
         compatibleWithCurrentDsh: false,
       },
+      coUpgradeCandidate: {
+        version: '3.0.0',
+        source: 'npm',
+      },
     });
+    // [Round 2 P1-2]: Must NOT fall back to coUpgradeCandidate or stale QuarantineRecord when incompatible with current DSH
     expect(
-      resolveQuarantineUpgradeVersion(pluginWithIncompatibleAvailable, baseRecord),
+      resolveQuarantineUpgradeVersion(pluginWithIncompatibleAvailable, {
+        ...baseRecord,
+        availableUpgradeVersion: '2.0.5',
+      }),
     ).toBeUndefined();
 
     const pluginWithCoUpgrade = createPlugin({

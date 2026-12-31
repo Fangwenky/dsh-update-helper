@@ -1324,8 +1324,10 @@ describe('SettingsPanel lifecycle, zero-loop guard, and end-to-end flow', () => 
       cancelled: true,
       profile: 'desktop',
       planId: 'plan-desktop-1',
-      snapshotRolledBack: true,
+      snapshotId: 'snap-desktop-1',
+      restoredFromSnapshot: true,
       restoredPlugins: ['dsh-q-check'],
+      warnings: ['Snapshot rollback fell back to manual unquarantine'],
     });
 
     const handoffApi: UpdateHelperApiClient = {
@@ -1368,7 +1370,80 @@ describe('SettingsPanel lifecycle, zero-loop guard, and end-to-end flow', () => 
     await waitFor(() => {
       expect(cancelHandoffMock).toHaveBeenCalledWith({ profile: 'desktop' });
       expect(screen.getByText(/已取消本次 Desktop 升级交接/)).toBeTruthy();
+      expect(screen.getByText(/已回退解除隔离，请注意核对状态/)).toBeTruthy();
       expect(screen.getByRole('heading', { name: 'DSH 更新助手' })).toBeTruthy();
     });
+  });
+
+  it('[v0.2.5 Round 2 P1-1] displays dismissible Chinese error banner in UpgradeProgressView when cancelling Desktop handoff fails', async () => {
+    const user = userEvent.setup();
+    const { UpdateHelperApiError } = await import('../../src/client/api.js');
+    const { report, statusDto, plan } = createPanelFixtures();
+
+    const handoffExec: UpgradeExecutionState = {
+      executionId: 'exec-desktop-err',
+      planId: 'plan-desktop-err',
+      track: 'electron-desktop',
+      profile: 'desktop',
+      fromDshVersion: '0.3.2',
+      targetDshVersion: '0.4.0',
+      phase: 'awaiting-desktop-restart',
+      progressPercent: 55,
+      snapshotId: 'snap-desktop-err',
+      currentStepId: 'host-upgrade',
+      steps: [
+        { id: 'snapshot', title: 'Create snapshot', status: 'completed' },
+        { id: 'quarantine', title: 'Quarantine', status: 'completed' },
+        { id: 'co-upgrade', title: 'Co-upgrade', status: 'pending' },
+        { id: 'host-upgrade', title: 'Handoff', status: 'waiting-user' },
+        { id: 'watchdog', title: 'Watchdog', status: 'pending' },
+      ],
+      startedAt: '2026-12-31T00:00:00.000Z',
+      updatedAt: '2026-12-31T00:00:05.000Z',
+    };
+
+    const failApi: UpdateHelperApiClient = {
+      getStatus: vi.fn().mockResolvedValue({ ...statusDto, executionState: handoffExec }),
+      runPreflight: vi.fn().mockResolvedValue(report),
+      togglePlugin: vi.fn(),
+      setPluginPinned: vi.fn(),
+      updatePlugins: vi.fn(),
+      restoreQuarantined: vi.fn(),
+      listSnapshots: vi.fn().mockResolvedValue([]),
+      createSnapshot: vi.fn(),
+      rollback: vi.fn(),
+      createPlan: vi.fn().mockResolvedValue(plan),
+      applyPlan: vi.fn(),
+      getExecutionState: vi.fn().mockResolvedValue(handoffExec),
+      cancelPendingDesktopHandoff: vi
+        .fn()
+        .mockRejectedValueOnce(
+          new UpdateHelperApiError('PENDING_PLAN_NOT_CANCELLABLE', 'Plan is already resuming', 409),
+        ),
+    };
+
+    render(<SettingsPanel api={failApi} />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '查看升级进度' })).toBeTruthy();
+    });
+    await user.click(screen.getByRole('button', { name: '查看升级进度' }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '取消本次交接并恢复预隔离' })).toBeTruthy();
+    });
+    await user.click(screen.getByRole('button', { name: '取消本次交接并恢复预隔离' }));
+    const confirmDialog = screen.getByRole('alertdialog', {
+      name: '确认取消本次 Desktop 升级交接',
+    });
+    await user.click(within(confirmDialog).getByRole('button', { name: '确认取消并恢复预隔离' }));
+
+    await waitFor(() => {
+      const alertBanner = screen.getByRole('alert');
+      expect(alertBanner.textContent).toContain('当前交接计划正在恢复中或已结束，无法取消。');
+    });
+
+    await user.click(within(screen.getByRole('alert')).getByRole('button', { name: '关闭' }));
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 });

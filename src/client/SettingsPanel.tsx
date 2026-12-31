@@ -670,10 +670,17 @@ export function SettingsPanel({
       }
       setExecutionState(null);
       setView('dashboard');
-      setNoticeMessage(
+      const baseNotice =
         result.restoredPlugins.length > 0
           ? `已取消本次 Desktop 升级交接，并恢复交接前快照与预隔离插件（${result.restoredPlugins.join('、')}）。`
-          : '已取消本次 Desktop 升级交接并恢复至交接前状态。',
+          : '已取消本次 Desktop 升级交接并恢复至交接前状态。';
+      const warningCount = Array.isArray(result.warnings)
+        ? result.warnings.filter(Boolean).length
+        : 0;
+      setNoticeMessage(
+        warningCount > 0
+          ? `${baseNotice}（有 ${warningCount} 项警告，已回退解除隔离，请注意核对状态）`
+          : baseNotice,
       );
       await loadStatus(true);
     } catch (error) {
@@ -923,6 +930,8 @@ export function SettingsPanel({
             isRollbackBusy={busySnapshotId !== null}
             isIsolateBusy={isIsolatingFailed}
             isCancellingHandoff={isCancellingHandoff}
+            errorMessage={errorMessage}
+            onDismissError={() => setErrorMessage(null)}
             onStateChange={setExecutionState}
             onBack={() => {
               setErrorMessage(null);
@@ -959,6 +968,8 @@ export function SettingsPanel({
             failedUpdatePlugins={status.plugins.filter(
               (plugin) =>
                 failedUpdatePackageNames.includes(plugin.packageName) &&
+                !plugin.quarantined &&
+                plugin.availableUpdate?.compatibleWithCurrentDsh === true &&
                 Boolean(plugin.availableUpdate?.latestCompatibleVersion),
             )}
             onDismissError={() => {
@@ -969,6 +980,8 @@ export function SettingsPanel({
               const retryTargets = status.plugins.filter(
                 (plugin) =>
                   failedUpdatePackageNames.includes(plugin.packageName) &&
+                  !plugin.quarantined &&
+                  plugin.availableUpdate?.compatibleWithCurrentDsh === true &&
                   Boolean(plugin.availableUpdate?.latestCompatibleVersion),
               );
               if (retryTargets.length === 1 && retryTargets[0]) {

@@ -16,6 +16,8 @@ export interface UpgradeProgressViewProps {
   readonly isRollbackBusy?: boolean;
   readonly isIsolateBusy?: boolean;
   readonly isCancellingHandoff?: boolean;
+  readonly errorMessage?: string | null;
+  readonly onDismissError?: () => void;
   readonly onStateChange?: (nextState: UpgradeExecutionState) => void;
   readonly onBack: () => void;
   readonly onOpenSnapshots: () => void;
@@ -258,6 +260,8 @@ export function UpgradeProgressView({
   isRollbackBusy = false,
   isIsolateBusy = false,
   isCancellingHandoff = false,
+  errorMessage,
+  onDismissError,
   onStateChange,
   onBack,
   onOpenSnapshots,
@@ -660,6 +664,24 @@ export function UpgradeProgressView({
             <div className={progressBarClass} style={{ width: `${progress}%` }} />
           </div>
         </header>
+
+        {errorMessage && (
+          <div className="du-banner du-banner--err" role="alert">
+            <div className="du-banner-body">
+              <span className="du-banner-title">操作未能完成</span>
+              <span>{errorMessage}</span>
+            </div>
+            {onDismissError && (
+              <button
+                type="button"
+                className="du-btn du-btn--sm du-btn--ghost"
+                onClick={onDismissError}
+              >
+                关闭
+              </button>
+            )}
+          </div>
+        )}
 
         {reconnecting && state.track === 'cli-detached' && (
           <output className="du-banner du-banner--info">
