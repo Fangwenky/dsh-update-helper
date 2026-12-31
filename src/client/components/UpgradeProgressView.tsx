@@ -802,8 +802,15 @@ export function UpgradeProgressView({
         <section className="du-timeline" aria-label="五步安全升级流水">
           {steps.map((step, index) => {
             const isPrimaryActive = step.id === primaryActiveStepId;
+            const normalizedSummary = step.summary?.trim();
+            const normalizedCurrentLog = state.currentLogLine?.trim();
+            const normalizedDetailLog = step.detailLog?.trim();
             const inlineLog = isPrimaryActive
-              ? (state.currentLogLine ?? step.detailLog)
+              ? normalizedCurrentLog && normalizedCurrentLog !== normalizedSummary
+                ? state.currentLogLine
+                : normalizedDetailLog && normalizedDetailLog !== normalizedSummary
+                  ? step.detailLog
+                  : undefined
               : undefined;
 
             return (

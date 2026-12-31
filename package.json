@@ -1,6 +1,6 @@
 {
   "name": "dsh-update-helper",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Upgrade preflight guard, co-update orchestrator & rollback rescue CLI for DeepSeek Harness (Desktop & Web).",
   "type": "module",
   "license": "MIT",

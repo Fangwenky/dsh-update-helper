@@ -567,6 +567,75 @@ describe('UpgradeProgressView', () => {
     expect(screen.getByText(/再点击 DeepSeek Harness 官方更新弹窗安装/)).toBeTruthy();
     expect(screen.getByRole('button', { name: '重新检查状态' })).toBeTruthy();
   });
+
+  it('[v0.2.4] suppresses duplicate inline log box on Step 4 when currentLogLine matches step.summary verbatim, while preserving distinct detailLog', () => {
+    const handoffGuidance =
+      'Handoff ready for DeepSeek Harness Desktop v0.4.0. Close active long connections (MCP/SSE/terminal sessions), then trigger the official Desktop updater to restart. Co-upgrades will resume automatically on first boot.';
+
+    const duplicatedDesktopState = createWebExecutionState({
+      track: 'electron-desktop',
+      profile: 'desktop',
+      phase: 'awaiting-desktop-restart',
+      progressPercent: 55,
+      currentStepId: 'host-upgrade',
+      currentLogLine: handoffGuidance,
+      steps: [
+        { id: 'snapshot', title: '创建配置与版本快照', status: 'completed', durationMs: 300 },
+        { id: 'quarantine', title: '临时隔离不兼容插件', status: 'skipped' },
+        {
+          id: 'co-upgrade',
+          title: '协同更新适配插件',
+          status: 'pending',
+          summary:
+            'Queued 1 plugin co-upgrade(s) for automatic first-boot resume (no manual action needed).',
+        },
+        {
+          id: 'host-upgrade',
+          title: '移交 Desktop 官方签名更新器',
+          status: 'waiting-user',
+          summary: handoffGuidance,
+        },
+        { id: 'watchdog', title: '首启健康自检', status: 'pending' },
+      ],
+    });
+
+    const { container, rerender } = render(
+      <div className="du-root">
+        <UpgradeProgressView
+          executionState={duplicatedDesktopState}
+          onBack={vi.fn()}
+          onOpenSnapshots={vi.fn()}
+        />
+      </div>,
+    );
+
+    // Summary is rendered once in .du-tdesc; NO duplicate .du-log-line box!
+    expect(screen.getAllByText(handoffGuidance)).toHaveLength(1);
+    expect(container.querySelectorAll('.du-log-line')).toHaveLength(0);
+
+    // When a distinct step.detailLog exists alongside duplicated currentLogLine,
+    // fall back to showing the distinct detailLog once without duplicating summary.
+    const distinctDetailLog = 'wrote ~/.dsh/update-helper/pending-plan.json';
+    rerender(
+      <div className="du-root">
+        <UpgradeProgressView
+          executionState={{
+            ...duplicatedDesktopState,
+            steps: duplicatedDesktopState.steps.map((step) =>
+              step.id === 'host-upgrade' ? { ...step, detailLog: distinctDetailLog } : step,
+            ),
+          }}
+          onBack={vi.fn()}
+          onOpenSnapshots={vi.fn()}
+        />
+      </div>,
+    );
+
+    expect(screen.getAllByText(handoffGuidance)).toHaveLength(1);
+    const logLines = container.querySelectorAll('.du-log-line');
+    expect(logLines).toHaveLength(1);
+    expect(logLines[0]?.textContent).toBe(distinctDetailLog);
+  });
 });
 
 describe('SnapshotDrawer', () => {

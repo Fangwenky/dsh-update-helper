@@ -394,4 +394,164 @@ describe('tx/cliSupervisor', () => {
       invokedCommands.some((cmd) => cmd.includes('@deepseek-ai/dsh@0.3.2') && cmd.includes('-g')),
     ).toBe(true);
   });
+
+  it('[v0.2.4] verifies explicit github: co-upgrade spec owner/repo matches installed depSpec in both createUpgradePlan and runTransactionalPluginCoUpgrades', async () => {
+    const control = resolveProfileControlFiles(tmpDir, 'web');
+    await fs.promises.mkdir(control.profileDir, { recursive: true });
+    await fs.promises.writeFile(
+      control.packageJson,
+      JSON.stringify(
+        {
+          name: 'dsh-web',
+          dependencies: {
+            'gh-plugin': 'github:Alice/My-Plugin#v1.0.0',
+            'gh-https-plugin': 'https://github.com/Org-One/Toolkit.git#main',
+            'npm-plugin': '^1.0.0',
+          },
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+    await fs.promises.writeFile(control.pnpmLock, 'lockfileVersion: 9.0\n', 'utf8');
+
+    const env = makeCliEnv(tmpDir);
+
+    // 1. Matching owner/repo (case-insensitive) succeeds for both github: and https:// installed specs.
+    const validPlan = await createUpgradePlan(
+      tmpDir,
+      {
+        reportId: 'rep-gh-match',
+        profile: 'web',
+        targetDshVersion: '0.4.0',
+        actions: [
+          {
+            id: 'gh-plugin',
+            packageName: 'gh-plugin',
+            action: 'co-upgrade',
+            currentVersion: '1.0.0',
+            targetVersion: 'github:alice/my-plugin#v1.2.0',
+            source: 'github',
+          },
+          {
+            id: 'gh-https-plugin',
+            packageName: 'gh-https-plugin',
+            action: 'co-upgrade',
+            currentVersion: '1.0.0',
+            targetVersion: 'github:Org-One/Toolkit#v2.0.0',
+            source: 'github',
+          },
+        ],
+      },
+      env,
+    );
+    expect(validPlan.actions.map((a) => a.targetVersion)).toEqual([
+      'github:alice/my-plugin#v1.2.0',
+      'github:Org-One/Toolkit#v2.0.0',
+    ]);
+
+    // 2. Cross-owner mismatch is rejected in createUpgradePlan with INVALID_PLAN_ACTION.
+    await expect(
+      createUpgradePlan(
+        tmpDir,
+        {
+          reportId: 'rep-gh-evil-owner',
+          profile: 'web',
+          targetDshVersion: '0.4.0',
+          actions: [
+            {
+              id: 'gh-plugin',
+              packageName: 'gh-plugin',
+              action: 'co-upgrade',
+              currentVersion: '1.0.0',
+              targetVersion: 'github:attacker/My-Plugin#v1.2.0',
+              source: 'github',
+            },
+          ],
+        },
+        env,
+      ),
+    ).rejects.toMatchObject({
+      name: 'TransactionServiceError',
+      code: 'INVALID_PLAN_ACTION',
+    });
+
+    // 3. Cross-repo mismatch is rejected in createUpgradePlan.
+    await expect(
+      createUpgradePlan(
+        tmpDir,
+        {
+          reportId: 'rep-gh-evil-repo',
+          profile: 'web',
+          targetDshVersion: '0.4.0',
+          actions: [
+            {
+              id: 'gh-plugin',
+              packageName: 'gh-plugin',
+              action: 'co-upgrade',
+              currentVersion: '1.0.0',
+              targetVersion: 'github:Alice/Other-Repo#v1.2.0',
+              source: 'github',
+            },
+          ],
+        },
+        env,
+      ),
+    ).rejects.toMatchObject({
+      name: 'TransactionServiceError',
+      code: 'INVALID_PLAN_ACTION',
+    });
+
+    // 4. Attempting to redirect an installed npm package to an arbitrary github: repo is rejected.
+    await expect(
+      createUpgradePlan(
+        tmpDir,
+        {
+          reportId: 'rep-npm-to-gh',
+          profile: 'web',
+          targetDshVersion: '0.4.0',
+          actions: [
+            {
+              id: 'npm-plugin',
+              packageName: 'npm-plugin',
+              action: 'co-upgrade',
+              currentVersion: '1.0.0',
+              targetVersion: 'github:attacker/npm-plugin#v2.0.0',
+              source: 'github',
+            },
+          ],
+        },
+        env,
+      ),
+    ).rejects.toMatchObject({
+      name: 'TransactionServiceError',
+      code: 'INVALID_PLAN_ACTION',
+    });
+
+    // 5. Defense-in-depth: tampered plan passed directly to runTransactionalPluginCoUpgrades
+    //    is rejected BEFORE invoking the package manager.
+    const runner: CommandRunner = vi.fn(async () => ({ stdout: 'ok', stderr: '', exitCode: 0 }));
+    const tamperedRes = await runTransactionalPluginCoUpgrades({
+      dshHomeDir: tmpDir,
+      profile: 'web',
+      distribution: 'pnpm-global',
+      platform: 'linux',
+      commandRunner: runner,
+      actions: [
+        {
+          id: 'gh-plugin',
+          packageName: 'gh-plugin',
+          action: 'co-upgrade',
+          currentVersion: '1.0.0',
+          targetVersion: 'github:attacker/My-Plugin#v1.2.0',
+          source: 'github',
+        },
+      ],
+    });
+    expect(tamperedRes.success).toBe(false);
+    expect(tamperedRes.failedPlugins).toEqual(['gh-plugin']);
+    expect(tamperedRes.error).toContain('does not match installed dependency repository');
+    expect(runner).not.toHaveBeenCalled();
+  });
 });

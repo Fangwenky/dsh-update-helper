@@ -1818,11 +1818,19 @@ export function createHostHttpRoutes(
                 // Smoothly promote stale UI targetVersion when strictly between currentVersion
                 // and the verified latestCompatibleVersion (e.g. UI showed 1.89.2 while upstream
                 // published compatible 1.89.3). Versions above latestCompatibleVersion or below
-                // currentVersion remain strictly rejected.
+                // currentVersion remain strictly rejected. When the installed version is stable,
+                // never promote prerelease targets or promote onto a prerelease candidate.
+                const isCurrentStable =
+                  semver.valid(currentVersion) !== null &&
+                  semver.prerelease(currentVersion) === null;
+                const isTargetPrerelease = semver.prerelease(item.targetVersion) !== null;
+                const isLatestPrerelease =
+                  semver.prerelease(available.latestCompatibleVersion) !== null;
                 const canPromoteStaleUiVersion =
                   semver.valid(currentVersion) !== null &&
                   semver.valid(item.targetVersion) !== null &&
                   semver.valid(available.latestCompatibleVersion) !== null &&
+                  !(isCurrentStable && (isTargetPrerelease || isLatestPrerelease)) &&
                   semver.gt(item.targetVersion, currentVersion) &&
                   semver.lt(item.targetVersion, available.latestCompatibleVersion);
 

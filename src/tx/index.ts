@@ -292,7 +292,19 @@ async function restoreControlFileFromBackup(
       dirMode: 0o700,
       fileMode: 0o600,
     });
-  } else if (fs.existsSync(filePath)) {
+    return;
+  }
+  const entryExists = await fs.promises
+    .lstat(filePath)
+    .then(() => true)
+    .catch((error: unknown) => {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        return false;
+      }
+      throw error;
+    });
+  if (entryExists) {
     await fs.promises.unlink(filePath).catch(() => undefined);
   }
 }

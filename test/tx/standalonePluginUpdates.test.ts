@@ -566,4 +566,79 @@ describe('TransactionService.updatePlugins standalone safe plugin updater', () =
       { bin: 'pnpm', args: ['add', 'github:alice/plugin-codeload-nov#1.6.0'] },
     ]);
   });
+
+  it('[v0.2.4] cleans up dangling symlinks created during a failing batch step via lstat in restoreControlFileFromBackup', async () => {
+    const dshHomeDir = createTempHome();
+    seedProfile(
+      dshHomeDir,
+      'desktop',
+      {
+        'plugin-ok': '^1.0.0',
+        'plugin-dangling-fail': '^1.0.0',
+      },
+      {
+        'plugin-ok': '1.0.0',
+        'plugin-dangling-fail': '1.0.0',
+      },
+    );
+    const controlFiles = resolveProfileControlFiles(dshHomeDir, 'desktop');
+    // Ensure cordis.patch.yml does NOT exist before the batch starts (so backup is null).
+    expect(fs.existsSync(controlFiles.cordisPatch)).toBe(false);
+
+    let symlinkCreated = false;
+    const commandRunner: CommandRunner = vi.fn(async (_bin, args) => {
+      if (args.includes('plugin-ok@1.1.0')) {
+        fs.writeFileSync(
+          path.join(controlFiles.nodeModulesDir, 'plugin-ok', 'package.json'),
+          JSON.stringify({ name: 'plugin-ok', version: '1.1.0' }, null, 2),
+          'utf8',
+        );
+        return { stdout: 'ok', stderr: '', exitCode: 0 };
+      }
+      if (args.includes('plugin-dangling-fail@1.2.0')) {
+        // Simulate a failing step creating a dangling symlink at cordis.patch.yml
+        // (where fs.existsSync returns false, but lstat detects the dangling link!).
+        try {
+          fs.symlinkSync(
+            path.join(controlFiles.profileDir, 'nonexistent-target.yml'),
+            controlFiles.cordisPatch,
+          );
+          symlinkCreated = true;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException | null)?.code !== 'EPERM') {
+            throw err;
+          }
+        }
+        return { stdout: '', stderr: 'install failed mid-step', exitCode: 1 };
+      }
+      return { stdout: 'offline sync ok', stderr: '', exitCode: 0 };
+    });
+
+    const tx = createTransactionService({
+      dshHomeDir,
+      getEnvironment: () => makeEnv(dshHomeDir),
+      commandRunner,
+      platform: 'linux',
+    });
+
+    const result = await tx.updatePlugins?.({
+      profile: 'desktop',
+      plugins: [
+        { packageName: 'plugin-ok', targetVersion: '1.1.0', source: 'npm' },
+        { packageName: 'plugin-dangling-fail', targetVersion: '1.2.0', source: 'npm' },
+      ],
+      createSnapshot: true,
+      autoRollback: true,
+      approvedByUser: true,
+    });
+
+    expect(result?.success).toBe(true);
+    expect(result?.updated).toHaveLength(1);
+    expect(result?.failed).toHaveLength(1);
+
+    if (symlinkCreated) {
+      // Dangling symlink MUST be removed (lstat throws ENOENT), not left orphaned!
+      expect(() => fs.lstatSync(controlFiles.cordisPatch)).toThrow(/ENOENT/);
+    }
+  });
 });
