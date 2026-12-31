@@ -20,6 +20,7 @@ import {
   assertPathWithinRoot,
   atomicWriteFile,
   deriveGitHubUpdateSpec,
+  normalizeGitHubPluginSpec,
   resolvePlanFile,
   resolveProfileControlFiles,
   resolveUpdateHelperPaths,
@@ -286,11 +287,61 @@ export function validatePlanAction(action: UpgradePlanPluginAction): UpgradePlan
   };
 }
 
+function parseDependencySpecsFromPackageJson(raw: string): ReadonlyMap<string, string> {
+  const deps = new Map<string, string>();
+  const parsed = JSON.parse(raw) as {
+    readonly dependencies?: Record<string, unknown>;
+    readonly optionalDependencies?: Record<string, unknown>;
+  };
+  for (const section of [parsed.dependencies, parsed.optionalDependencies]) {
+    if (section && typeof section === 'object' && !Array.isArray(section)) {
+      for (const [depName, depSpec] of Object.entries(section)) {
+        if (typeof depSpec === 'string') {
+          deps.set(depName, depSpec);
+        }
+      }
+    }
+  }
+  return deps;
+}
+
+function extractNormalizedGitHubOwnerRepo(spec: string): string | null {
+  const normalized = normalizeGitHubPluginSpec(spec);
+  if (!normalized) {
+    return null;
+  }
+  const withoutPrefix = normalized.slice('github:'.length);
+  const hashIdx = withoutPrefix.indexOf('#');
+  const ownerRepo = hashIdx >= 0 ? withoutPrefix.slice(0, hashIdx) : withoutPrefix;
+  return ownerRepo.toLowerCase();
+}
+
+function assertGitHubSpecMatchesInstalledDep(
+  pkg: string,
+  validatedGitHubSpec: string,
+  installedDepSpec: string | undefined,
+): void {
+  if (installedDepSpec === undefined) {
+    return;
+  }
+  const installedOwnerRepo = extractNormalizedGitHubOwnerRepo(installedDepSpec);
+  const targetOwnerRepo = extractNormalizedGitHubOwnerRepo(validatedGitHubSpec);
+  if (
+    installedOwnerRepo === null ||
+    targetOwnerRepo === null ||
+    installedOwnerRepo !== targetOwnerRepo
+  ) {
+    throw new TransactionServiceError(
+      'INVALID_PLAN_ACTION',
+      `GitHub co-upgrade for "${pkg}" targets "${targetOwnerRepo ?? validatedGitHubSpec}", which does not match installed dependency repository "${installedOwnerRepo ?? 'non-github'}".`,
+    );
+  }
+}
+
 async function readProfileDependencySpecs(
   dshHomeDir: string,
   profile: string,
 ): Promise<ReadonlyMap<string, string>> {
-  const deps = new Map<string, string>();
   try {
     const controlFiles = resolveProfileControlFiles(dshHomeDir, profile);
     const raw = await safeReadRegularFileUtf8(controlFiles.packageJson, {
@@ -298,25 +349,13 @@ async function readProfileDependencySpecs(
       allowMissing: true,
     });
     if (raw === null) {
-      return deps;
+      return new Map<string, string>();
     }
-    const parsed = JSON.parse(raw) as {
-      readonly dependencies?: Record<string, unknown>;
-      readonly optionalDependencies?: Record<string, unknown>;
-    };
-    for (const section of [parsed.dependencies, parsed.optionalDependencies]) {
-      if (section && typeof section === 'object' && !Array.isArray(section)) {
-        for (const [depName, depSpec] of Object.entries(section)) {
-          if (typeof depSpec === 'string') {
-            deps.set(depName, depSpec);
-          }
-        }
-      }
-    }
+    return parseDependencySpecsFromPackageJson(raw);
   } catch {
     // Missing or unreadable profile package.json falls back to strict explicit github: spec validation.
+    return new Map<string, string>();
   }
-  return deps;
 }
 
 /**
@@ -338,24 +377,26 @@ export async function createUpgradePlan(
     ? validateSemverVersion(env.dshVersion)
     : env.dshVersion;
 
-  const needsGitHubSpecDerivation = input.actions.some(
-    (action) =>
-      action.action === 'co-upgrade' &&
-      action.source === 'github' &&
-      (!action.targetVersion || !action.targetVersion.startsWith('github:')),
+  const hasGitHubCoUpgrade = input.actions.some(
+    (action) => action.action === 'co-upgrade' && action.source === 'github',
   );
-  const profileDeps = needsGitHubSpecDerivation
+  const profileDeps = hasGitHubCoUpgrade
     ? await readProfileDependencySpecs(dshHomeDir, safeProfile)
     : null;
 
   const normalizedActions = input.actions.map((action) => {
-    if (
-      action.action === 'co-upgrade' &&
-      action.source === 'github' &&
-      (!action.targetVersion || !action.targetVersion.startsWith('github:'))
-    ) {
+    if (action.action === 'co-upgrade' && action.source === 'github') {
       const pkg = validateNpmPackageName(action.packageName);
       const depSpec = profileDeps?.get(pkg);
+      if (action.targetVersion?.startsWith('github:')) {
+        const validatedSpec = validateGitHubPluginSpec(action.targetVersion);
+        assertGitHubSpecMatchesInstalledDep(pkg, validatedSpec, depSpec);
+        return {
+          ...action,
+          packageName: pkg,
+          targetVersion: validatedSpec,
+        };
+      }
       if (depSpec !== undefined) {
         const semverTarget =
           action.targetVersion !== undefined
@@ -731,6 +772,37 @@ export async function runTransactionalPluginCoUpgrades(
       restoredManifests: false,
       error: `Failed to read pre-upgrade manifests safely: ${readErr instanceof Error ? readErr.message : String(readErr)}`,
     };
+  }
+
+  let preProfileDeps: ReadonlyMap<string, string> | null = null;
+  if (prePackageJson !== null && specs.some((entry) => entry.action.source === 'github')) {
+    try {
+      preProfileDeps = parseDependencySpecsFromPackageJson(prePackageJson.toString('utf8'));
+    } catch {
+      preProfileDeps = null;
+    }
+  }
+  if (preProfileDeps !== null) {
+    for (const entry of specs) {
+      if (entry.action.source !== 'github') {
+        continue;
+      }
+      try {
+        assertGitHubSpecMatchesInstalledDep(
+          entry.action.packageName,
+          entry.spec,
+          preProfileDeps.get(entry.action.packageName),
+        );
+      } catch (specError) {
+        return {
+          success: false,
+          updatedPlugins: [],
+          failedPlugins: [entry.action.packageName],
+          restoredManifests: false,
+          error: `Invalid plugin co-upgrade specification for "${entry.action.packageName}": ${specError instanceof Error ? specError.message : String(specError)}`,
+        };
+      }
+    }
   }
 
   const pmKind: PackageManagerKind =

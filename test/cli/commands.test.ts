@@ -256,7 +256,7 @@ describe('CLI commands & all 6 exit codes (0/1/2/3/4/5)', () => {
   it('supports --version and --help with exit code 0', async () => {
     const cap1 = createCaptureStreams();
     expect(await main(['--version'], { streams: cap1.streams })).toBe(CLI_EXIT_CODES.OK);
-    expect(cap1.getStdout()).toContain('dsh-update-helper 0.2.3');
+    expect(cap1.getStdout()).toContain('dsh-update-helper 0.2.4');
 
     const cap2 = createCaptureStreams();
     expect(await runCli(['--help'], { streams: cap2.streams })).toBe(CLI_EXIT_CODES.OK);
@@ -698,13 +698,13 @@ describe('CLI commands & all 6 exit codes (0/1/2/3/4/5)', () => {
     expect(await runCli(['check', '-v'], { preflight, tx, streams: capV.streams })).toBe(
       CLI_EXIT_CODES.OK,
     );
-    expect(capV.getStdout()).toContain('dsh-update-helper 0.2.3');
+    expect(capV.getStdout()).toContain('dsh-update-helper 0.2.4');
 
     const capVersion = createCaptureStreams();
     expect(
       await runCli(['check', '--version'], { preflight, tx, streams: capVersion.streams }),
     ).toBe(CLI_EXIT_CODES.OK);
-    expect(capVersion.getStdout()).toContain('dsh-update-helper 0.2.3');
+    expect(capVersion.getStdout()).toContain('dsh-update-helper 0.2.4');
   });
 
   it('fills missing default services and cliBinPath for partial deps in main() while preserving explicit degraded-mode undefined overrides', async () => {

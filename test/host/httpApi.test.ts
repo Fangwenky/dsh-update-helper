@@ -2916,4 +2916,123 @@ describe('Host HTTP API routes & auth contract', () => {
     );
     expect(updatePluginsSpy).toHaveBeenCalledTimes(2);
   });
+
+  it('[v0.2.4] refuses to promote prerelease targets when installed version is stable, while allowing stale prerelease promotion on prerelease installs', async () => {
+    const { preflight, tx } = createMockServices();
+    const state = createHostRuntimeState();
+    const baseReport = createMockReport('desktop');
+    const basePlugin = baseReport.plugins[0];
+    if (!basePlugin) {
+      throw new Error('Expected mock plugin');
+    }
+
+    const report: PreflightReport = {
+      ...baseReport,
+      reportId: 'rep-v024-prerelease-guard',
+      plugins: [
+        {
+          ...basePlugin,
+          id: 'stable-plugin',
+          packageName: 'stable-plugin',
+          currentVersion: '1.89.0',
+          source: 'npm',
+          availableUpdate: {
+            latestVersion: '1.90.0',
+            latestCompatibleVersion: '1.90.0',
+            compatibleWithCurrentDsh: true,
+            source: 'npm',
+          },
+        },
+        {
+          ...basePlugin,
+          id: 'stable-to-rc-plugin',
+          packageName: 'stable-to-rc-plugin',
+          currentVersion: '1.89.0',
+          source: 'npm',
+          availableUpdate: {
+            latestVersion: '1.90.0-rc.2',
+            latestCompatibleVersion: '1.90.0-rc.2',
+            compatibleWithCurrentDsh: true,
+            source: 'npm',
+          },
+        },
+        {
+          ...basePlugin,
+          id: 'rc-plugin',
+          packageName: 'rc-plugin',
+          currentVersion: '1.90.0-rc.1',
+          source: 'npm',
+          availableUpdate: {
+            latestVersion: '1.90.0-rc.3',
+            latestCompatibleVersion: '1.90.0-rc.3',
+            compatibleWithCurrentDsh: true,
+            source: 'npm',
+          },
+        },
+      ],
+    };
+    state.recordReport(report);
+
+    const updatePluginsSpy = vi.fn(async (input) => ({
+      success: true,
+      profile: input.profile ?? 'desktop',
+      updated: input.plugins.map(
+        (p: { packageName: string; targetVersion?: string; source?: 'npm' | 'github' }) => ({
+          packageName: p.packageName,
+          fromVersion: '1.90.0-rc.1',
+          toVersion: p.targetVersion ?? '1.90.0-rc.3',
+          source: p.source ?? ('npm' as const),
+        }),
+      ),
+      skipped: [],
+      failed: [],
+      rolledBack: false,
+      restartRecommended: true,
+    }));
+    const routes = createHostHttpRoutes({
+      preflight,
+      tx: { ...tx, updatePlugins: updatePluginsSpy },
+      state,
+    });
+
+    // 1. Installed is stable (1.89.0), latest is stable (1.90.0), request asks for prerelease 1.90.0-rc.1 -> MUST reject (409)!
+    const prereleaseReqRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.PLUGIN_UPDATE, {
+        profile: 'desktop',
+        plugins: [{ packageName: 'stable-plugin', targetVersion: '1.90.0-rc.1', source: 'npm' }],
+      }),
+    );
+    expect(prereleaseReqRes.status).toBe(409);
+    expect((prereleaseReqRes.body as { error: { code: string } }).error.code).toBe(
+      'INCOMPATIBLE_PLUGIN_UPDATE',
+    );
+
+    // 2. Installed is stable (1.89.0), latestCompatibleVersion is prerelease (1.90.0-rc.2), request asks for 1.89.2 -> MUST NOT promote stable user to prerelease (409)!
+    const stableToPrereleaseRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.PLUGIN_UPDATE, {
+        profile: 'desktop',
+        plugins: [{ packageName: 'stable-to-rc-plugin', targetVersion: '1.89.2', source: 'npm' }],
+      }),
+    );
+    expect(stableToPrereleaseRes.status).toBe(409);
+    expect(updatePluginsSpy).not.toHaveBeenCalled();
+
+    // 3. Installed is already prerelease (1.90.0-rc.1), stale UI sends 1.90.0-rc.2 while latest is 1.90.0-rc.3 -> promotes smoothly (200)!
+    const rcPromoteRes = await dispatchHostHttpRequest(
+      routes,
+      sameOriginReq('POST', API_ROUTES.PLUGIN_UPDATE, {
+        profile: 'desktop',
+        plugins: [{ packageName: 'rc-plugin', targetVersion: '1.90.0-rc.2', source: 'npm' }],
+      }),
+    );
+    expect(rcPromoteRes.status).toBe(200);
+    expect(updatePluginsSpy).toHaveBeenCalledTimes(1);
+    expect(updatePluginsSpy).toHaveBeenCalledWith({
+      profile: 'desktop',
+      plugins: [{ packageName: 'rc-plugin', targetVersion: '1.90.0-rc.3', source: 'npm' }],
+      approvedByUser: true,
+    });
+  });
 });
